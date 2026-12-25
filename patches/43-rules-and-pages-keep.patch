@@ -1,0 +1,635 @@
+The sheet editor's door, second round.
+
+- A rule for looks and the page setup keep what a deed does not name: other pages' headers, pictures, points of a scale.
+- A place on a sheet that is not there is refused.
+- A pivot table over whole rows has the columns that are filled, and sparklines and wrong values are looked for where they are.
+- Several marked cells in columns that were never used are looked up in the default column. The engine read behind the last
+  column there, and could stop when the sheet was protected.
+- The door tells how much a file holds that a CSV or an old XLS can't ("holds").
+- MODE and SUMPRODUCT look at a single cell as Excel does: a text there is #VALUE!, for MODE an empty cell too, and the
+  first of several errors counts.
+- A 9 that is pasted, imported or written through the door into a cell with percentages is 9%, as when it is typed.
+
+--- a/sc/source/core/data/table2.cxx
++++ b/sc/source/core/data/table2.cxx
+@@ -2374,8 +2374,21 @@
+     {
+         for (SCCOLROW j = aSpan.mnStart; j <= aSpan.mnEnd; ++j)
+         {
+-            if (aCol[j].HasAttribSelection(rMark, nMask))
+-              return true;
++            if (j < aCol.size())
++            {
++                if (aCol[j].HasAttribSelection(rMark, nMask))
++                    return true;
++                continue;
++            }
++            // A column that was never used has the attributes of all such columns.
++            if (!rMark.IsMultiMarked())
++                break;
++            ScMultiSelIter aRows(rMark.GetMultiSelData(), j);
++            SCROW nTop;
++            SCROW nBottom;
++            while (aRows.Next(nTop, nBottom))
++                if (aDefaultColData.HasAttrib(nTop, nBottom, nMask))
++                    return true;
+         }
+     }
+     return false;
+--- a/sc/source/core/inc/interpre.hxx
++++ b/sc/source/core/inc/interpre.hxx
+@@ -530,6 +530,11 @@
+     /// Whether a cell has a number that counts in SUM and the like, which TRUE does not in Excel.
+     /// What Excel counts of a matrix in SUM, COUNT, MAX and the like: TRUE and FALSE are left out there.
+     ScMatrixRef WithoutLogical( const ScMatrixRef& rMat ) const;
++    /** What Excel says of the topmost arguments where a function wants numbers or ranges: a text, also in a
++        range of one cell, is #VALUE!, and the first error counts. Does nothing in other documents.
++        @param bEmpty an empty cell is an error too.
++        @return true if there was one. It is the result then, and the arguments are gone. */
++    bool RefuseSingleArguments( short nParamCount, bool bEmpty );
+     bool IsNumberCell( const ScAddress& rPos, const ScRefCellValue& rCell ) const;
+     /** Makes numbers of the texts among the topmost arguments, as Excel does in
+         SUM("1";2). A text that is no number becomes the error #VALUE!. */
+--- a/sc/source/core/tool/interpr4.cxx
++++ b/sc/source/core/tool/interpr4.cxx
+@@ -2295,6 +2295,65 @@
+     return xResult;
+ }
+ 
++bool ScInterpreter::RefuseSingleArguments( short nParamCount, bool bEmpty )
++{
++    if (!mrDoc.IsExcelDocument())
++        return false;
++    for (short i = std::min<short>( nParamCount, sp); i > 0 && nGlobalError == FormulaError::NONE; --i)
++    {
++        const FormulaToken* p = pStack[sp - i];
++        FormulaError nErr = FormulaError::NONE;
++        bool bText = false;
++        switch (p->GetType())
++        {
++            case svString :
++                bText = true;
++            break;
++            case svError :
++                nErr = static_cast<const FormulaErrorToken*>(p)->GetError();
++            break;
++            case svSingleRef :
++            {
++                SCCOL nCol;
++                SCROW nRow;
++                SCTAB nTab;
++                SingleRefToVars( static_cast<const ScSingleRefToken*>(p)->GetSingleRef(), nCol, nRow, nTab);
++                if (nGlobalError != FormulaError::NONE)
++                    break;
++                ScRefCellValue aCell( mrDoc, ScAddress( nCol, nRow, nTab));
++                nErr = GetCellErrCode( aCell);
++                bText = aCell.hasString() || (bEmpty && aCell.isEmpty());
++            }
++            break;
++            case svMatrix :
++            {
++                // A range of one cell has become a matrix by now.
++                const ScMatrix* pMat = static_cast<const ScMatrixToken*>(p)->GetMatrix();
++                if (!pMat || pMat->GetElementCount() != 1)
++                    break;
++                nErr = pMat->GetError( 0, 0);
++                bText = pMat->IsEmpty( 0, 0) ? bEmpty : pMat->IsStringOrEmpty( 0, 0);
++            }
++            break;
++            default:
++                ;
++        }
++        if (nErr != FormulaError::NONE)
++            SetError( nErr);
++        else if (bText)
++            SetError( FormulaError::NoValue);
++    }
++    if (nGlobalError == FormulaError::NONE)
++        return false;
++    // Taking an argument that is an error would make that one the error.
++    const FormulaError nFirst = nGlobalError;
++    while (nParamCount-- > 0)
++        Pop();
++    nGlobalError = nFirst;
++    PushError( nFirst);
++    return true;
++}
++
+ bool ScInterpreter::GetBool()
+ {
+     const bool bOld = std::exchange( mbTextAsLogical, true);
+@@ -4211,6 +4270,7 @@
+         case ocIfs_MS:
+         case ocSwitch_MS:
+         case ocXLookup:
++        case ocModalValue:      // a text before the error comes first in Excel
+         case ocCountIf:         // may look for an error
+         case ocSumIf:
+         case ocAverageIf:
+@@ -4703,7 +4763,10 @@
+                     case ocModalValue       :
+                         // Excel gives the value that comes first among the most frequent.
+                         if (mrDoc.IsExcelDocument())
+-                            ScModalValue_MS( true );
++                        {
++                            if (!RefuseSingleArguments( GetByte(), true))
++                                ScModalValue_MS( true );
++                        }
+                         else
+                             ScModalValue();
+                         break;
+--- a/sc/source/core/tool/interpr5.cxx
++++ b/sc/source/core/tool/interpr5.cxx
+@@ -1753,6 +1753,9 @@
+     // array of references. We calculate the proper individual arrays if sizes
+     // match.
+ 
++    if (RefuseSingleArguments( nParamCount, false))
++        return;
++
+     size_t nInRefList = 0;
+     ScMatrixRef pMatLast;
+     ScMatrixRef pMat;
+--- a/sc/source/ui/docshell/impex.cxx
++++ b/sc/source/ui/docshell/impex.cxx
+@@ -45,6 +45,7 @@
+ #include <warnbox.hxx>
+ #include <clipparam.hxx>
+ #include <impex.hxx>
++#include <quillnest.hxx>
+ #include <editutil.hxx>
+ #include <patattr.hxx>
+ #include <docpool.hxx>
+@@ -989,7 +990,10 @@
+                         if (nRow>nEndRow) nEndRow = nRow;
+                     }
+                     if( bData && nCol <= nEndCol && nRow <= nEndRow )
+-                        rDoc.SetString( nCol, nRow, aRange.aStart.Tab(), aCell, &aSetStringParam );
++                    {
++                        const ScAddress aPos( nCol, nRow, aRange.aStart.Tab() );
++                        rDoc.SetString( aPos, sc::quillnest::percentage( rDoc, aPos, aCell ), &aSetStringParam );
++                    }
+                 }
+                 else                            // too many columns/rows
+                 {
+--- a/sc/source/ui/inc/quillnest.hxx
++++ b/sc/source/ui/inc/quillnest.hxx
+@@ -152,6 +152,8 @@
+ 
+ /// Excel takes the name of an error for the error itself and not for a text. The engine wants a formula for that.
+ OUString typed(const OUString& rText);
++/// A number of 1 or more in a cell that shows percentages is one already, as in Excel: 9 is 9% and not 900%.
++OUString percentage(const ScDocument& rDoc, const ScAddress& rCell, const OUString& rText);
+ /// Puts a text into a cell as if it was typed: numbers, dates and formulas are known as such. For use within a Change.
+ void put(const Desk& rDesk, const ScAddress& rCell, const OUString& rText);
+ /// The places of the pictures that are the values of these cells among all objects of the sheet, the last one first.
+--- a/sc/source/ui/quillnest/audit.cxx
++++ b/sc/source/ui/quillnest/audit.cxx
+@@ -11,12 +11,17 @@
+ 
+ #include <quillnest.hxx>
+ 
++#include <SparklineGroup.hxx>
++#include <SparklineList.hxx>
+ #include <attrib.hxx>
++#include <cellvalue.hxx>
++#include <conditio.hxx>
+ #include <dbdata.hxx>
+ #include <dociter.hxx>
+ #include <docfunc.hxx>
+ #include <docsh.hxx>
+ #include <document.hxx>
++#include <dpobject.hxx>
+ #include <drwlayer.hxx>
+ #include <formulacell.hxx>
+ #include <formulaiter.hxx>
+@@ -340,10 +345,68 @@
+                 tell(aRange, "header", pTable->GetName());
+             }
+ }
++
++/// Whether a look is more than the way a number is shown, which a text file keeps in the value itself.
++bool isDressed(const ScPatternAttr& rLook, const ScPatternAttr& rPlain)
++{
++    for (sal_uInt16 nWhich = ATTR_PATTERN_START; nWhich <= ATTR_PATTERN_END; ++nWhich)
++        if (nWhich != ATTR_VALUE_FORMAT && nWhich != ATTR_LANGUAGE_FORMAT && nWhich != ATTR_VALIDDATA && nWhich != ATTR_CONDITIONAL
++            && rLook.GetItem(nWhich) != rPlain.GetItem(nWhich))
++            return true;
++    return false;
++}
++
++/// How many things of each kind the workbook has beside the values of its cells.
++void holds(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    ScDocument& rDoc = rDesk.rDoc;
++    sal_Int32 nFormulas = 0, nNotes = 0, nRules = 0, nChecks = 0, nSparklines = 0, nCharts = 0, nObjects = 0;
++    bool bDressed = false;
++    const ScPatternAttr& rPlain = rDoc.getCellAttributeHelper().getDefaultCellAttribute();
++    for (SCTAB nTab = 0; nTab < rDoc.GetTableCount(); ++nTab)
++    {
++        ScCellIterator aCells(rDoc, ScRange(0, 0, nTab, rDoc.MaxCol(), rDoc.MaxRow(), nTab));
++        for (bool bMore = aCells.first(); bMore; bMore = aCells.next())
++            if (aCells.getType() == CELLTYPE_FORMULA)
++                ++nFormulas;
++        for (SCCOL nCol = 0; nCol <= rDoc.MaxCol(); ++nCol)
++            nNotes += rDoc.GetNoteCount(nTab, nCol);
++        if (const ScConditionalFormatList* pRules = rDoc.GetCondFormList(nTab))
++            for (const auto& pRule : *pRules)
++                nRules += pRule->size();
++        if (sc::SparklineList* pList = rDoc.GetSparklineList(nTab))
++            for (const auto& pGroup : pList->getSparklineGroups())
++                nSparklines += pList->getSparklinesFor(pGroup).size();
++        ScDocAttrIterator aLooks(rDoc, nTab, 0, 0, rDoc.MaxCol(), rDoc.MaxRow());
++        SCCOL nCol = 0;
++        SCROW nTop = 0, nBottom = 0;
++        while (const ScPatternAttr* pLook = aLooks.GetNext(nCol, nTop, nBottom))
++        {
++            if (pLook->GetItem(ATTR_VALIDDATA).GetValue())
++                ++nChecks;
++            bDressed = bDressed || isDressed(*pLook, rPlain);
++        }
++        const SdrPage* pPage = rDoc.GetDrawLayer() ? rDoc.GetDrawLayer()->GetPage(nTab) : nullptr;
++        for (size_t i = 0; pPage && i < pPage->GetObjCount(); ++i)
++            if (SdrObject* pObject = pPage->GetObj(i); !ScDrawLayer::IsNoteCaption(pObject))
++                ++(ScDocument::IsChart(pObject) ? nCharts : nObjects);
++    }
++    rAnswer.put("sheets", static_cast<sal_Int32>(rDoc.GetTableCount()));
++    rAnswer.put("formulas", nFormulas);
++    rAnswer.put("notes", nNotes);
++    rAnswer.put("rules", nRules);
++    rAnswer.put("checks", nChecks);
++    rAnswer.put("sparklines", nSparklines);
++    rAnswer.put("charts", nCharts);
++    rAnswer.put("objects", nObjects);
++    rAnswer.put("pivots", static_cast<sal_Int32>(rDoc.HasPivotTable() ? rDoc.GetDPCollection()->GetCount() : 0));
++    rAnswer.put("tables", static_cast<sal_Int32>(rDoc.GetDBCollection() ? rDoc.GetDBCollection()->getNamedDBs().size() : 0));
++    rAnswer.put("looks", bDressed);
++}
+ }
+ 
+ const std::initializer_list<Entry> aAuditDeeds = {
+-    { "leads", leads }, { "arrows", arrows }, { "findings", findings }, { "access", access },
++    { "leads", leads }, { "arrows", arrows }, { "findings", findings }, { "access", access }, { "holds", holds },
+ };
+ }
+ 
+--- a/sc/source/ui/quillnest/cells.cxx
++++ b/sc/source/ui/quillnest/cells.cxx
+@@ -321,7 +321,7 @@
+     const ScRange aRange(aStart, ScAddress(aStart.Col() + nWide - 1, aStart.Row() + aTexts.size() - 1, aStart.Tab()));
+     if (!rDesk.rDoc.ValidCol(aRange.aEnd.Col()) || !rDesk.rDoc.ValidRow(aRange.aEnd.Row()))
+         throw Refused("no room");
+-    const bool bSkips = rAsk.has("skip"), bPlain = rAsk.yes("plain");
++    const bool bSkips = rAsk.has("skip"), bPlain = rAsk.yes("plain"), bTyped = rAsk.yes("typed");
+     const OUString aSkip = rAsk.text("skip");
+     std::optional<OneStep> oStep;
+     if (!bSkips && !pictures(rDesk, ScRangeList(aRange)).empty())
+@@ -342,7 +342,7 @@
+             if (bPlain && !rText.isEmpty() && !ScStringUtil::isMultiline(rText))
+                 rDesk.rDoc.SetString(aCell, rText, &aPlain);
+             else
+-                put(rDesk, aCell, rText);
++                put(rDesk, aCell, bTyped ? percentage(rDesk.rDoc, aCell, rText) : rText);
+         }
+     aChange.done();
+     rAnswer.put("range", written(rDesk, aRange));
+--- a/sc/source/ui/quillnest/chart.cxx
++++ b/sc/source/ui/quillnest/chart.cxx
+@@ -14,6 +14,7 @@
+ #include <Sparkline.hxx>
+ #include <SparklineAttributes.hxx>
+ #include <SparklineGroup.hxx>
++#include <SparklineList.hxx>
+ #include <charthelper.hxx>
+ #include <chartuno.hxx>
+ #include <docfunc.hxx>
+@@ -1085,17 +1086,22 @@
+     rDesk.mayChange(aRange);
+     const OneStep aStep(rDesk, u"Sparklines"_ustr);
+     ScDocFunc& rFunc = rDesk.rShell.GetDocFunc();
+-    for (SCCOL nCol = aRange.aStart.Col(); nCol <= aRange.aEnd.Col(); ++nCol)
+-        for (SCROW nRow = aRange.aStart.Row(); nRow <= aRange.aEnd.Row(); ++nRow)
++    const SCTAB nTab = aRange.aStart.Tab();
++    sc::SparklineList* pList = rDesk.rDoc.GetSparklineList(nTab);
++    if (!pList)
++        return;
++    for (const std::shared_ptr<SparklineGroup>& pGroup : pList->getSparklineGroups())
++        for (const std::shared_ptr<Sparkline>& pOne : pList->getSparklinesFor(pGroup))
+         {
+-            const ScAddress aCell(nCol, nRow, aRange.aStart.Tab());
+-            const std::shared_ptr<Sparkline> pOne = rDesk.rDoc.GetSparkline(aCell);
+-            if (!pOne)
++            const ScAddress aCell(pOne->getColumn(), pOne->getRow(), nTab);
++            if (!aRange.Contains(aCell))
+                 continue;
+             if (rAsk.yes("group"))
+-                rFunc.DeleteSparklineGroup(pOne->getSparklineGroup(), aCell.Tab());
+-            else
+-                rFunc.DeleteSparkline(aCell);
++            {
++                rFunc.DeleteSparklineGroup(pGroup, nTab);
++                break;
++            }
++            rFunc.DeleteSparkline(aCell);
+         }
+ }
+ }
+--- a/sc/source/ui/quillnest/look.cxx
++++ b/sc/source/ui/quillnest/look.cxx
+@@ -12,6 +12,7 @@
+ #include <quillnest.hxx>
+ 
+ #include <attrib.hxx>
++#include <dociter.hxx>
+ #include <docpool.hxx>
+ #include <columnspanset.hxx>
+ #include <globstr.hrc>
+@@ -485,10 +486,12 @@
+  * One rule. "kind": "test" (with "test", "one", "two", "look"), "day" (with "day", "look"), "scale" (with 2 or 3 "points"),
+  * "bar" (with "colour", "negative", "plain", "only", "low", "high") or "icons" (with "icons", "reverse", "only", "points").
+  */
+-ScFormatEntry* makeRule(const Desk& rDesk, const Question& rAsk, const ScAddress& rPos)
++/// What is not asked for stays as it is in pOld, the rule that is changed. A file can hold more of a rule than any window shows.
++ScFormatEntry* makeRule(const Desk& rDesk, const Question& rAsk, const ScAddress& rPos, const ScFormatEntry* pOld)
+ {
+     ScDocument& rDoc = rDesk.rDoc;
+     const OUString aKind = rAsk.needed("kind");
++    const auto styleOf = [&](const OUString& rOld) { return rAsk.has("look") || rOld.isEmpty() ? styleFor(rDesk, rAsk.part("look")) : rOld; };
+     if (aKind == "test")
+     {
+         const ScConditionMode eMode = known(TESTS, rAsk.needed("test"));
+@@ -529,17 +532,21 @@
+             default:
+                 break;
+         }
+-        return new ScCondFormatEntry(eMode, aOne, aTwo, rDoc, rPos, styleFor(rDesk, rAsk.part("look")), OUString(), OUString(), rDoc.GetGrammar(), rDoc.GetGrammar());
++        const auto* pTest = dynamic_cast<const ScCondFormatEntry*>(pOld);
++        return new ScCondFormatEntry(eMode, aOne, aTwo, rDoc, rPos, styleOf(pTest ? pTest->GetStyle() : OUString()), OUString(), OUString(), rDoc.GetGrammar(), rDoc.GetGrammar());
+     }
+     if (aKind == "day")
+     {
+         auto* pRule = new ScCondDateFormatEntry(rDoc);
+         pRule->SetDateType(known(DAYS, rAsk.needed("day")));
+-        pRule->SetStyleName(styleFor(rDesk, rAsk.part("look")));
++        const auto* pDay = dynamic_cast<const ScCondDateFormatEntry*>(pOld);
++        pRule->SetStyleName(styleOf(pDay ? pDay->GetStyleName() : OUString()));
+         return pRule;
+     }
+     if (aKind == "scale")
+     {
++        if (pOld && pOld->GetType() == ScFormatEntry::Type::Colorscale && !rAsk.has("points"))
++            return pOld->Clone(rDoc);
+         const std::vector<Question> aPoints = rAsk.list("points");
+         if (aPoints.size() < 2 || aPoints.size() > 3)
+             throw Refused("missing points");
+@@ -550,39 +557,50 @@
+     }
+     if (aKind == "bar")
+     {
+-        auto* pData = new ScDataBarFormatData;
+-        pData->maPositiveColor = color(rAsk.needed("colour"));
+-        pData->mbGradient = !rAsk.yes("plain");
+-        pData->mbOnlyBar = rAsk.yes("only");
+-        pData->mxNegativeColor = color(rAsk.text("negative", u"#FF0000"_ustr));
+-        const auto limit = [&](const char* pName) {
++        const auto* pBar = pOld && pOld->GetType() == ScFormatEntry::Type::Databar ? static_cast<const ScDataBarFormat*>(pOld)->GetDataBarData() : nullptr;
++        std::unique_ptr<ScDataBarFormatData> pData(pBar ? new ScDataBarFormatData(*pBar) : new ScDataBarFormatData);
++        if (!pBar || rAsk.has("colour"))
++            pData->maPositiveColor = color(rAsk.needed("colour"));
++        pData->mbGradient = !rAsk.yes("plain", !pData->mbGradient);
++        pData->mbOnlyBar = rAsk.yes("only", pData->mbOnlyBar);
++        if (!pBar || rAsk.has("negative"))
++            pData->mxNegativeColor = color(rAsk.text("negative", u"#FF0000"_ustr));
++        const auto limit = [&](const char* pName, auto& rLimit) {
+             if (rAsk.has(pName))
+-                return point(rDesk, rAsk.part(pName), rPos);
+-            auto* pEntry = new ScColorScaleEntry;
+-            pEntry->SetType(COLORSCALE_AUTO);
+-            return pEntry;
++                rLimit.reset(point(rDesk, rAsk.part(pName), rPos));
++            else if (!pBar)
++                rLimit->SetType(COLORSCALE_AUTO);
+         };
+-        pData->mpLowerLimit.reset(limit("low"));
+-        pData->mpUpperLimit.reset(limit("high"));
++        limit("low", pData->mpLowerLimit);
++        limit("high", pData->mpUpperLimit);
+         auto* pRule = new ScDataBarFormat(rDoc);
+-        pRule->SetDataBarData(pData);
++        pRule->SetDataBarData(pData.release());
+         return pRule;
+     }
+     if (aKind == "icons")
+     {
+-        const ScIconSetType eType = icons(rAsk.needed("icons"));
+-        const sal_Int32 nCount = ScIconSetFormat::getIconSetElements(eType);
+-        auto* pData = new ScIconSetFormatData(eType);
+-        pData->mbReverse = rAsk.yes("reverse");
+-        pData->mbShowValue = !rAsk.yes("only");
++        const auto* pIcons = pOld && pOld->GetType() == ScFormatEntry::Type::Iconset ? static_cast<const ScIconSetFormat*>(pOld)->GetIconSetData() : nullptr;
++        const ScIconSetType eType = pIcons && !rAsk.has("icons") ? pIcons->eIconSetType : icons(rAsk.needed("icons"));
++        const size_t nCount = ScIconSetFormat::getIconSetElements(eType);
+         const std::vector<Question> aPoints = rAsk.list("points");
+-        for (sal_Int32 i = 0; i < nCount; ++i)
+-            if (static_cast<size_t>(i) < aPoints.size())
++        // The limits between the pictures stay when there are as many of them as before.
++        const bool bKeeps = pIcons && aPoints.empty() && pIcons->m_Entries.size() == nCount;
++        std::unique_ptr<ScIconSetFormatData> pData(bKeeps ? new ScIconSetFormatData(*pIcons) : new ScIconSetFormatData(eType));
++        if (pIcons && eType != pIcons->eIconSetType)
++        {
++            pData->eIconSetType = eType;
++            pData->mbCustom = false;
++            pData->maCustomVector.clear();
++        }
++        pData->mbReverse = rAsk.yes("reverse", pIcons && pIcons->mbReverse);
++        pData->mbShowValue = !rAsk.yes("only", pIcons && !pIcons->mbShowValue);
++        for (size_t i = pData->m_Entries.size(); i < nCount; ++i)
++            if (i < aPoints.size())
+                 pData->m_Entries.emplace_back(point(rDesk, aPoints[i], rPos));
+             else
+                 pData->m_Entries.emplace_back(new ScColorScaleEntry(std::round(100.0 * i / nCount), COL_AUTO, COLORSCALE_PERCENT));
+         auto* pRule = new ScIconSetFormat(rDoc);
+-        pRule->SetIconSetData(pData);
++        pRule->SetIconSetData(pData.release());
+         return pRule;
+     }
+     throw Refused("unknown kind");
+@@ -698,7 +716,7 @@
+ }
+ 
+ /**
+- * Makes a rule for "range" that comes before those that are there, or puts it in the place of rule "at" of "key". "remove"
++ * Makes a rule for "range" that comes before those that are there, or changes what is said of rule "at" of "key". "remove"
+  * takes that rule away, "earlier" puts it before the one above it for the same cells, "clear" takes away all rules of the
+  * range, or of the sheet with "all".
+  */
+@@ -749,7 +767,7 @@
+     const ScAddress aPos = aRanges.GetTopLeftCorner();
+     std::unique_ptr<ScFormatEntry> pRule;
+     if (!bRemove)
+-        pRule.reset(makeRule(rDesk, rAsk, aPos));
++        pRule.reset(makeRule(rDesk, rAsk, aPos, pOld && nAt >= 0 && nAt < static_cast<sal_Int32>(pOld->size()) ? pOld->GetEntry(nAt) : nullptr));
+     const OneStep aStep(rDesk, u"Conditional formatting"_ustr);
+     // Another range for one of several rules: it leaves the others and stands for itself.
+     const bool bLeaves = pOld && nAt >= 0 && pOld->size() > 1 && pOld->GetRange() != aRanges;
+@@ -895,21 +913,42 @@
+     rDoc.GetCellArea(nTab, nCols, nRows);
+     sal_Int32 nMany = 0;
+     const auto aAll = rAnswer.startArray("cells");
+-    for (SCCOL nCol = 0; nCol <= nCols; ++nCol)
+-        for (SCROW nRow = 0; nRow <= nRows; ++nRow)
++    // Says whether there is room for more.
++    const auto look = [&](const ScValidationData& rRule, const ScAddress& rCell, const ScRefCellValue& rValue)
++    {
++        if (!rRule.IsDataValid(rValue, rCell))
+         {
+-            const ScAddress aCell(nCol, nRow, nTab);
+-            const sal_uInt32 nKey = rDoc.GetAttr(aCell, ATTR_VALIDDATA).GetValue();
+-            const ScValidationData* pRule = nKey ? rDoc.GetValidationEntry(nKey) : nullptr;
+-            if (!pRule)
+-                continue;
+-            ScRefCellValue aValue(rDoc, aCell);
+-            if (pRule->IsDataValid(aValue, aCell))
+-                continue;
+-            rAnswer.putSimpleValue(quillnest::written(rDesk, aCell));
+-            if (++nMany == 1000)
+-                return;
++            rAnswer.putSimpleValue(quillnest::written(rDesk, rCell));
++            ++nMany;
+         }
++        return nMany < 1000;
++    };
++    ScDocAttrIterator aAttributes(rDoc, nTab, 0, 0, nCols, nRows);
++    SCCOL nCol = 0;
++    SCROW nFirst = 0;
++    SCROW nLast = 0;
++    while (const ScPatternAttr* pAttributes = aAttributes.GetNext(nCol, nFirst, nLast))
++    {
++        const sal_uInt32 nKey = pAttributes->GetItem(ATTR_VALIDDATA).GetValue();
++        const ScValidationData* pRule = nKey ? rDoc.GetValidationEntry(nKey) : nullptr;
++        if (!pRule)
++            continue;
++        if (pRule->IsIgnoreBlank())
++        {
++            // Empty cells are right, however many there are.
++            ScCellIterator aCells(rDoc, ScRange(nCol, nFirst, nTab, nCol, nLast, nTab));
++            for (bool bMore = aCells.first(); bMore; bMore = aCells.next())
++                if (!look(*pRule, aCells.GetPos(), aCells.getRefCellValue()))
++                    return;
++        }
++        else
++            for (SCROW nRow = nFirst; nRow <= nLast; ++nRow)
++            {
++                const ScAddress aCell(nCol, nRow, nTab);
++                if (!look(*pRule, aCell, ScRefCellValue(rDoc, aCell)))
++                    return;
++            }
++    }
+ }
+ 
+ // Printing
+@@ -1164,13 +1203,34 @@
+             return;
+         std::vector<OUString> aTexts = rAsk.texts(pName);
+         aTexts.resize(3);
+-        const bool bOn = std::any_of(aTexts.begin(), aTexts.end(), [](const OUString& rText) { return !rText.isEmpty(); });
++        const bool bWas = rSet.Get(nSetWhich).GetItemSet().Get(ATTR_PAGE_ON).GetValue();
++        const auto areas = [&](const ScPageHFItem& rItem) {
++            std::array<OUString, 3> aAll;
++            if (bWas)
++                aAll = { headerWritten(aEngine, rItem.GetLeftArea()), headerWritten(aEngine, rItem.GetCenterArea()), headerWritten(aEngine, rItem.GetRightArea()) };
++            return aAll;
++        };
++        const std::array<OUString, 3> aOld = areas(rSet.Get(nRight));
++        bool bOn = false;
+         for (const auto nWhich : { nRight, nLeft, nFirst })
+         {
+-            ScPageHFItem aItem(nWhich);
+-            aItem.SetLeftArea(*headerText(aEngine, aTexts[0]));
+-            aItem.SetCenterArea(*headerText(aEngine, aTexts[1]));
+-            aItem.SetRightArea(*headerText(aEngine, aTexts[2]));
++            // Only the texts of the usual page are shown. Where another page has its own, or nothing was changed, it stays, with its looks.
++            ScPageHFItem aItem(rSet.Get(nWhich));
++            const std::array<OUString, 3> aHere = areas(aItem);
++            for (size_t i = 0; i < aTexts.size(); ++i)
++            {
++                const bool bNew = !bWas || (aTexts[i] != aOld[i] && aHere[i] == aOld[i]);
++                bOn |= !(bNew ? aTexts[i] : aHere[i]).isEmpty();
++                if (!bNew)
++                    continue;
++                const std::unique_ptr<EditTextObject> pText = headerText(aEngine, aTexts[i]);
++                if (i == 0)
++                    aItem.SetLeftArea(*pText);
++                else if (i == 1)
++                    aItem.SetCenterArea(*pText);
++                else
++                    aItem.SetRightArea(*pText);
++            }
+             rSet.Put(aItem);
+         }
+         SvxSetItem aSwitch(rSet.Get(nSetWhich));
+--- a/sc/source/ui/quillnest/pivot.cxx
++++ b/sc/source/ui/quillnest/pivot.cxx
+@@ -167,6 +167,15 @@
+             rDesk.rDoc.GetDataArea(aRange.aStart.Tab(), nFirst, nTop, nLast, nBottom, false, false);
+             aRange = ScRange(nFirst, nTop, aRange.aStart.Tab(), nLast, nBottom, aRange.aStart.Tab());
+         }
++        else if (aRange.aEnd.Col() == rDesk.rDoc.MaxCol())
++        {
++            // Whole rows: each column would be a field, also the thousands of empty ones.
++            SCCOL nFirst = aRange.aStart.Col(), nLast = aRange.aEnd.Col();
++            SCROW nTop = aRange.aStart.Row(), nBottom = aRange.aEnd.Row();
++            bool bLess = false;
++            rDesk.rDoc.ShrinkToUsedDataArea(bLess, aRange.aStart.Tab(), nFirst, nTop, nLast, nBottom, true, true, true);
++            aRange.aEnd.SetCol(std::max(aRange.aStart.Col(), nLast));
++        }
+         aSource.SetSourceRange(aRange);
+     }
+     if (aSource.CheckSourceRange())
+--- a/sc/source/ui/quillnest/quillnest.cxx
++++ b/sc/source/ui/quillnest/quillnest.cxx
+@@ -157,6 +157,9 @@
+         aRange.aStart.SetTab(nTab);
+         aRange.aEnd.SetTab(nTab);
+     }
++    // The name of a sheet that is not there is read as a place on a sheet without a number.
++    if (!rDoc.HasTable(aRange.aStart.Tab()) || !rDoc.HasTable(aRange.aEnd.Tab()))
++        throw Refused("no such place");
+     aRange.PutInOrder();
+     return aRange;
+ }
+@@ -297,6 +300,34 @@
+     return std::any_of(std::begin(ERRORS), std::end(ERRORS), [&rText](std::u16string_view aError) { return rText.equalsIgnoreAsciiCase(aError); }) ? "=" + rText.toAsciiUpperCase() : rText;
+ }
+ 
++OUString percentage(const ScDocument& rDoc, const ScAddress& rCell, const OUString& rText)
++{
++    const OUString aText = rText.trim();
++    if (aText.isEmpty() || aText.getLength() > 64)
++        return rText;
++    sal_Int32 nPlace = aText[0] == '+' || aText[0] == '-' ? 1 : 0;
++    // A part of the whole, such as 0.09, stays one. Anything else than digits and one sign between them is no plain number.
++    bool bWhole = false;
++    sal_Int32 nSigns = 0;
++    for (; nPlace < aText.getLength(); ++nPlace)
++    {
++        const sal_Unicode c = aText[nPlace];
++        if ((c == '.' || c == ',') && ++nSigns == 1 && nPlace + 1 < aText.getLength())
++            continue;
++        if (!rtl::isAsciiDigit(c))
++            return rText;
++        if (!nSigns && c != '0')
++            bWhole = true;
++    }
++    SvNumberFormatter* pFormats = rDoc.GetFormatTable();
++    if (!bWhole || !(pFormats->GetType(rDoc.GetNumberFormat(ScRange(rCell))) & SvNumFormatType::PERCENT))
++        return rText;
++    sal_uInt32 nFormat = 0;
++    double fValue = 0;
++    const OUString aPercent = aText + "%";
++    return pFormats->IsNumberFormat(aPercent, nFormat, fValue) ? aPercent : rText;
++}
++
+ void put(const Desk& rDesk, const ScAddress& rCell, const OUString& rText)
+ {
+     ScDocument& rDoc = rDesk.rDoc;
