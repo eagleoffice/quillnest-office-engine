@@ -1,0 +1,118 @@
+Sorting a table by numbers knows amounts of money: "₹ 1,50,000", "Rs. 500/-", "1.6 lakh", "2 crore", "(₹ 2,000)".
+
+A number with anything before it counted as nothing, so amounts with a sign stayed in the order of their letters. Now the first number
+in the cell counts, as in Word, also with digits of Indian scripts, with commas after two or three digits and with lakh and crore.
+
+--- a/sw/source/core/doc/docsort.cxx
++++ b/sw/source/core/doc/docsort.cxx
+@@ -47,6 +47,10 @@
+ #include <frameformats.hxx>
+ #include <svl/numformat.hxx>
+ 
++#include <o3tl/string_view.hxx>
++#include <rtl/math.hxx>
++#include <unicode/uchar.h>
++
+ #include <set>
+ #include <utility>
+ 
+@@ -101,18 +105,92 @@
+ {
+ }
+ 
++namespace
++{
++/// The number at a digit is below zero: "-5", "-₹ 5", "₹ -5", "(5)", but not "A-5" or "Boxes (5)".
++bool lcl_IsNegative(std::u16string_view rStr, size_t nDigit)
++{
++    for (size_t i = nDigit; i-- > 0;)
++    {
++        const sal_Unicode c = rStr[i];
++        if (c == '(')
++            return o3tl::trim(rStr.substr(0, i)).empty();
++        if (c == '-' || c == 0x2212)
++            return i == 0 || !u_isalnum(rStr[i - 1]);
++        // The sign of the money, or its short form.
++        if (!u_isspace(c) && c != 0x00A0 && c != '.' && u_charType(c) != U_CURRENCY_SYMBOL && !u_isalpha(c) && !(U_GET_GC_MASK(c) & U_GC_M_MASK))
++            return false;
++    }
++    return false;
++}
++
++/// "1.5 lakh" is more than "2,000".
++double lcl_Times(std::u16string_view rStr, size_t nFrom)
++{
++    while (nFrom < rStr.size() && (u_isspace(rStr[nFrom]) || rStr[nFrom] == 0x00A0))
++        ++nFrom;
++    const OUString aRest = OUString(rStr.substr(nFrom)).toAsciiLowerCase();
++    for (const auto& [rWord, nTimes] : std::initializer_list<std::pair<OUString, double>>{
++             { u"lakh"_ustr, 1e5 }, { u"lac"_ustr, 1e5 }, { u"\u0932\u093E\u0916"_ustr, 1e5 }, { u"\u0D32\u0D15\u0D4D\u0D37\u0D02"_ustr, 1e5 },
++             { u"crore"_ustr, 1e7 }, { u"cr"_ustr, 1e7 }, { u"\u0915\u0930\u094B\u0921\u093C"_ustr, 1e7 }, { u"\u0915\u0930\u094B\u095C"_ustr, 1e7 }, { u"\u0D15\u0D4B\u0D1F\u0D3F"_ustr, 1e7 } })
++    {
++        if (!aRest.startsWith(rWord))
++            continue;
++        // "cr" also begins other words.
++        const bool bWhole = aRest.getLength() == rWord.getLength() || !u_isalpha(aRest[rWord.getLength()]);
++        if (bWhole || rWord.getLength() > 2)
++            return nTimes;
++    }
++    return 1;
++}
++}
++
++/// Quillnest: the first number in the text counts, as in Word, whatever stands round it: "₹ 1,50,000", "Rs. 500/-", "about 20 boxes".
+ double SwSortElement::StrToDouble( std::u16string_view rStr )
+ {
+     if( !pLclData )
+         pLclData = new LocaleDataWrapper( LanguageTag( *pLocale ));
+ 
+-    rtl_math_ConversionStatus eStatus;
+-    sal_Int32 nEnd;
+-    double nRet = pLclData->stringToDouble( rStr, true, &eStatus, &nEnd );
+-
+-    if( rtl_math_ConversionStatus_Ok != eStatus || nEnd == 0 )
+-        nRet = 0.0;
+-    return nRet;
++    // Digits of every script count, such as those of Hindi.
++    const auto digit = [&rStr](size_t i) { return i < rStr.size() ? u_charDigitValue(rStr[i]) : -1; };
++    size_t nFirst = 0;
++    while (nFirst < rStr.size() && digit(nFirst) < 0)
++        ++nFirst;
++    if (nFirst == rStr.size())
++        return 0.0;
++
++    size_t nEnd = nFirst;
++    sal_Int32 nPoints = 0, nCommas = 0;
++    size_t nLast = 0; // the last sign between digits
++    while (digit(nEnd) >= 0 || ((rStr[nEnd] == '.' || rStr[nEnd] == ',') && digit(nEnd + 1) >= 0))
++    {
++        if (digit(nEnd) < 0)
++        {
++            ++(rStr[nEnd] == '.' ? nPoints : nCommas);
++            nLast = nEnd;
++        }
++        if (++nEnd == rStr.size())
++            break;
++    }
++    // Of two kinds the last is the decimal one. A sign that comes twice parts thousands, and one alone means what it means in this language.
++    const OUString aDecimal = pLclData->getNumDecimalSep();
++    bool bDecimal = nLast != 0;
++    if (bDecimal && !(nPoints && nCommas))
++        bDecimal = nPoints + nCommas == 1 && (aDecimal[0] == rStr[nLast] || nEnd - nLast != 4);
++    else if (bDecimal && (rStr[nLast] == '.' ? nPoints : nCommas) > 1)
++        bDecimal = false;
++
++    OUStringBuffer aNumber;
++    // ".5", but not "Rs.5"
++    if (nFirst > 0 && rStr[nFirst - 1] == '.' && (nFirst == 1 || !u_isalpha(rStr[nFirst - 2])))
++        aNumber.append('.');
++    for (size_t i = nFirst; i < nEnd; ++i)
++        if (const sal_Int32 nDigit = digit(i); nDigit >= 0)
++            aNumber.append(sal_Unicode('0' + nDigit));
++        else if (bDecimal && i == nLast)
++            aNumber.append('.');
++    const double nRet = rtl::math::stringToDouble(aNumber, '.', ',') * lcl_Times(rStr, nEnd);
++    return lcl_IsNegative(rStr, nFirst) ? -nRet : nRet;
+ }
+ 
+ int SwSortElement::keycompare(const SwSortElement& rCmp, sal_uInt16 nKey) const

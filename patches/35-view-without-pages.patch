@@ -1,0 +1,321 @@
+In Writer the words can be shown without pages in the window of a client, for reading and writing on a phone.
+
+LibreOffice's own web view measured the words by the picture that was drawn last, laid the document out anew for each size of picture
+and moved frames as if nobody but its own window looked. For a client it now measures by the printer, as with pages, and keeps the
+lines as they are while pictures are drawn. The width comes from the client's window. How the user looks at the words is not written
+into the file, the number of pages stays the one from before, and page numbers in a table of contents come from the pages.
+
+--- a/sw/inc/viewsh.hxx
++++ b/sw/inc/viewsh.hxx
+@@ -556,6 +556,8 @@
+     void InvalidateLayout(bool bSizeChanged);
+ 
+     const Size& GetBrowseBorder() const;
++    /// Quillnest: the same in twips. A client draws at many sizes one after the other, so pixels would mean another width each time.
++    Size GetBrowseBorderOn(const vcl::RenderContext& rOut) const;
+     sal_Int32 GetBrowseWidth() const;
+     void SetBrowseBorder( const Size& rNew );
+ 
+
+--- a/sw/source/core/doc/DocumentStatisticsManager.cxx
++++ b/sw/source/core/doc/DocumentStatisticsManager.cxx
+@@ -29,6 +29,9 @@
+ #include <rootfrm.hxx>
+ #include <docufld.hxx>
+ #include <docstat.hxx>
++#include <viewopt.hxx>
++#include <viewsh.hxx>
++#include <comphelper/lok.hxx>
+ #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+ #include <com/sun/star/frame/XModel.hpp>
+ #include <com/sun/star/frame/XModel3.hpp>
+@@ -103,6 +106,7 @@
+ // returns true while there is more to do
+ bool DocumentStatisticsManager::IncrementalDocStatCalculate(tools::Long nChars, bool bFields)
+ {
++    const auto nPages = mpDocStat->nPage;
+     mpDocStat->Reset();
+     mpDocStat->nPara = 0; // default is 1!
+ 
+@@ -142,7 +146,12 @@
+         }
+     }
+ 
+-    mpDocStat->nPage     = m_rDoc.getIDocumentLayoutAccess().GetCurrentLayout() ? m_rDoc.getIDocumentLayoutAccess().GetCurrentLayout()->GetPageNum() : 0;
++    // While a client sees the words without pages, the number of pages stays the one from before.
++    const SwViewShell* pShell = m_rDoc.getIDocumentLayoutAccess().GetCurrentViewShell();
++    if (comphelper::LibreOfficeKit::isActive() && pShell && pShell->GetViewOptions()->getBrowseMode())
++        mpDocStat->nPage = nPages;
++    else
++        mpDocStat->nPage = m_rDoc.getIDocumentLayoutAccess().GetCurrentLayout() ? m_rDoc.getIDocumentLayoutAccess().GetCurrentLayout()->GetPageNum() : 0;
+     SetDocStatModified( false );
+ 
+     css::uno::Sequence < css::beans::NamedValue > aStat( mpDocStat->nPage ? 8 : 7);
+
+--- a/sw/source/core/draw/dflyobj.cxx
++++ b/sw/source/core/draw/dflyobj.cxx
+@@ -1099,7 +1099,7 @@
+             {
+                 nRelWidth  = pSh->GetBrowseWidth();
+                 nRelHeight = pSh->VisArea().Height();
+-                const Size aBorder = pSh->GetOut()->PixelToLogic( pSh->GetBrowseBorder() );
++                const Size aBorder = pSh->GetBrowseBorderOn(*pSh->GetOut());
+                 nRelHeight -= 2*aBorder.Height();
+             }
+             else
+
+--- a/sw/source/core/layout/calcmove.cxx
++++ b/sw/source/core/layout/calcmove.cxx
+@@ -869,7 +869,7 @@
+                            !pSh->GetViewOptions()->getDraftView())
+                 {
+                     // In BrowseView, we use fixed settings
+-                    const Size aBorder = pRenderContext->PixelToLogic( pSh->GetBrowseBorder() );
++                    const Size aBorder = pSh->GetBrowseBorderOn(*pRenderContext);
+                     const tools::Long nTop    = pAttrs->CalcTopLine()   + aBorder.Height();
+                     const tools::Long nBottom = pAttrs->CalcBottomLine()+ aBorder.Height();
+ 
+@@ -1238,7 +1238,7 @@
+                 }
+             }
+ 
+-            const Size aBorder = pSh->GetOut()->PixelToLogic( pSh->GetBrowseBorder() );
++            const Size aBorder = pSh->GetBrowseBorderOn(*pSh->GetOut());
+             tools::Long nWidth = nWidthArea - 2 * ( IsVertical() ? aBorder.Height() : aBorder.Width() );
+             nWidth -= aRectFnSet.GetLeft(getFramePrintArea());
+             nWidth -= rAttrs.CalcRightLine();
+
+--- a/sw/source/core/layout/fly.cxx
++++ b/sw/source/core/layout/fly.cxx
+@@ -3123,7 +3123,7 @@
+         {
+             nRelWidth  = pSh->GetBrowseWidth();
+             nRelHeight = pSh->VisArea().Height();
+-            Size aBorder = pSh->GetOut()->PixelToLogic( pSh->GetBrowseBorder() );
++            Size aBorder = pSh->GetBrowseBorderOn(*pSh->GetOut());
+             nRelWidth  = std::min( nRelWidth,  pRel->getFramePrintArea().Width() );
+             nRelHeight -= 2*aBorder.Height();
+             nRelHeight = std::min( nRelHeight, pRel->getFramePrintArea().Height() );
+
+--- a/sw/source/core/view/viewsh.cxx
++++ b/sw/source/core/view/viewsh.cxx
+@@ -2267,11 +2267,19 @@
+     return maBrowseBorder;
+ }
+ 
++Size SwViewShell::GetBrowseBorderOn(const vcl::RenderContext& rOut) const
++{
++    constexpr tools::Long constThreeMillimetres = o3tl::toTwips(3, o3tl::Length::mm);
++    if (comphelper::LibreOfficeKit::isActive())
++        return Size(constThreeMillimetres, constThreeMillimetres);
++    return rOut.PixelToLogic(maBrowseBorder);
++}
++
+ sal_Int32 SwViewShell::GetBrowseWidth() const
+ {
+     // Quillnest: VisArea() is the whole document here, so the client's window counts.
+     if (comphelper::LibreOfficeKit::isActive() && !maLOKVisibleArea.IsEmpty())
+-        return maLOKVisibleArea.GetWidth() - 2 * GetOut()->PixelToLogic(maBrowseBorder).Width();
++        return maLOKVisibleArea.GetWidth() - 2 * GetBrowseBorderOn(*GetOut()).Width();
+     const SwPostItMgr* pPostItMgr = GetPostItMgr();
+     if ( pPostItMgr && pPostItMgr->HasNotes() && pPostItMgr->ShowNotes() )
+     {
+@@ -2511,7 +2519,7 @@
+         pMyWin->SetMapMode( aMode );
+         // if not a reference device (printer) is used for formatting,
+         // but the screen, new formatting is needed for zoomfactor changes.
+-        if (mpOpt->getBrowseMode() || mpOpt->IsWhitespaceHidden())
++        if ((mpOpt->getBrowseMode() && !mpOpt->IsPrtFormat()) || mpOpt->IsWhitespaceHidden())
+             bReformat = true;
+     }
+ 
+
+--- a/sw/source/filter/ww8/docxexport.cxx
++++ b/sw/source/filter/ww8/docxexport.cxx
+@@ -97,6 +97,7 @@
+ 
+ #include "ww8scan.hxx"
+ #include <oox/token/properties.hxx>
++#include <comphelper/lok.hxx>
+ #include <comphelper/memorystream.hxx>
+ #include <comphelper/processfactory.hxx>
+ #include <comphelper/sequence.hxx>
+@@ -1300,8 +1301,8 @@
+         }
+     }
+ 
+-    // View
+-    if (pViewShell && pViewShell->GetViewOptions()->getBrowseMode())
++    // View. How a client looks at the words just now is not a part of the file.
++    if (pViewShell && pViewShell->GetViewOptions()->getBrowseMode() && !comphelper::LibreOfficeKit::isActive())
+     {
+         pFS->singleElementNS(XML_w, XML_view, FSNS(XML_w, XML_val), "web");
+     }
+
+--- a/sw/source/filter/xml/xmlexp.cxx
++++ b/sw/source/filter/xml/xmlexp.cxx
+@@ -25,6 +25,7 @@
+ #include <com/sun/star/lang/XMultiServiceFactory.hpp>
+ 
+ #include <comphelper/indexedpropertyvalues.hxx>
++#include <comphelper/lok.hxx>
+ #include <osl/diagnose.h>
+ #include <o3tl/any.hxx>
+ #include <sax/tools/converter.hxx>
+@@ -414,7 +415,9 @@
+     pValue[5].Value <<= bShowRedlineChanges;
+ 
+     pValue[6].Name = "InBrowseMode";
+-    pValue[6].Value <<= pDoc->getIDocumentSettingAccess().get(DocumentSettingId::BROWSE_MODE);
++    // How a client looks at the words just now is not a part of the file.
++    pValue[6].Value <<= !comphelper::LibreOfficeKit::isActive()
++                        && pDoc->getIDocumentSettingAccess().get(DocumentSettingId::BROWSE_MODE);
+ }
+ 
+ void SwXMLExport::GetConfigurationSettings( Sequence < PropertyValue >& rProps)
+
+--- a/sw/source/uibase/inc/quillnest.hxx
++++ b/sw/source/uibase/inc/quillnest.hxx
+@@ -26,6 +26,7 @@
+ 
+ class SwDoc;
+ class SwDocShell;
++struct SwDocStat;
+ class SwPaM;
+ class SwView;
+ class SwWrtShell;
+@@ -118,6 +119,8 @@
+ /// Whether these values give the page style "xOn" a header or footer that it hasn't got, or take one away.
+ bool turnsHeads(const css::uno::Reference<css::beans::XPropertySet>& xOn, const Question& rValues);
+ void putRects(const Desk& rDesk, const SwPaM& rText, Answer& rAnswer);
++/// Counts words and pages. The engine alone does not do it again when there is only a new page.
++const SwDocStat& counted(SwWrtShell& rWriter);
+ 
+ // One list for each file.
+ extern const std::initializer_list<Entry> aReachDeeds;
+
+--- a/sw/source/uibase/quillnest/parts.cxx
++++ b/sw/source/uibase/quillnest/parts.cxx
+@@ -40,6 +40,7 @@
+ #include <unofldmid.h>
+ #include <unotxdoc.hxx>
+ #include <view.hxx>
++#include <viewopt.hxx>
+ #include <wrtsh.hxx>
+ 
+ #include <com/sun/star/container/XEnumerationAccess.hpp>
+@@ -396,8 +397,45 @@
+ }
+ 
+ /// Brings contents, indexes, captions, references and page numbers up to date.
++/// Lays the document out in pages as long as it lives, also when the user sees the words without them.
++class OnPages
++{
++    SwWrtShell& m_rWriter;
++    const bool m_bFlowing;
++
++    void show(bool bFlowing)
++    {
++        SwViewOption aView(*m_rWriter.GetViewOptions());
++        aView.setBrowseMode(bFlowing);
++        m_rWriter.ApplyViewOptions(aView);
++        m_rWriter.GetView().RecheckBrowseMode();
++    }
++
++public:
++    explicit OnPages(SwWrtShell& rWriter)
++        : m_rWriter(rWriter)
++        , m_bFlowing(rWriter.GetViewOptions()->getBrowseMode())
++    {
++        if (!m_bFlowing)
++            return;
++        show(false);
++        m_rWriter.CalcLayout();
++    }
++    ~OnPages()
++    {
++        if (!m_bFlowing)
++            return;
++        counted(m_rWriter);
++        show(true);
++    }
++    OnPages(const OnPages&) = delete;
++    OnPages& operator=(const OnPages&) = delete;
++};
++
+ void refresh(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
+ {
++    // The numbers in a table of contents are those of the pages.
++    const OnPages aPages(rDesk.rWriter);
+     const OneStep aStep(rDesk, rAsk, u"Update"_ustr);
+     uno::Reference<util::XRefreshable>(rDesk.xModel->getTextFields(), uno::UNO_QUERY_THROW)->refresh();
+     const auto xAll = rDesk.xModel->getDocumentIndexes();
+
+--- a/sw/source/uibase/quillnest/words.cxx
++++ b/sw/source/uibase/quillnest/words.cxx
+@@ -11,6 +11,7 @@
+ 
+ #include <quillnest.hxx>
+ 
++#include <IDocumentStatistics.hxx>
+ #include <doc.hxx>
+ #include <docsh.hxx>
+ #include <docstat.hxx>
+@@ -51,7 +52,7 @@
+ {
+     {
+         const auto aAll = rAnswer.startNode("all");
+-        const SwDocStat& rAll = rDesk.rWriter.GetUpdatedDocStat();
++        const SwDocStat& rAll = counted(rDesk.rWriter);
+         put(rAnswer, rAll);
+         rAnswer.put("pages", sal_Int64(rAll.nPage));
+         rAnswer.put("tables", sal_Int64(rAll.nTable));
+@@ -233,6 +234,15 @@
+ }
+ }
+ 
++const SwDocStat& counted(SwWrtShell& rWriter)
++{
++    IDocumentStatistics& rCounts = rWriter.GetDoc()->getIDocumentStatistics();
++    SwDocStat aStat(rCounts.GetDocStat());
++    aStat.bModified = true;
++    rCounts.SetDocStat(aStat);
++    return rWriter.GetUpdatedDocStat();
++}
++
+ const std::initializer_list<Entry> aWordDeeds = { { "count", count }, { "spelling", spelling }, { "suggest", suggest }, { "synonyms", synonyms },
+                                                   { "languages", languages }, { "know", know }, { "correct", correct } };
+ }
+
+--- a/sw/source/uibase/uiview/view0.cxx
++++ b/sw/source/uibase/uiview/view0.cxx
+@@ -43,6 +43,7 @@
+ #include <unotxdoc.hxx>
+ #include <avmedia/mediaplayer.hxx>
+ #include <swmodule.hxx>
++#include <comphelper/lok.hxx>
+ #include <com/sun/star/linguistic2/XLinguProperties.hpp>
+ #include <comphelper/servicehelper.hxx>
+ #include <osl/diagnose.h>
+@@ -55,6 +56,7 @@
+ #include <view.hxx>
+ #include <docsh.hxx>
+ #include <doc.hxx>
++#include <quillnest.hxx>
+ #include <globals.hrc>
+ #include <cmdid.h>
+ #include <globdoc.hxx>
+@@ -499,6 +501,13 @@
+         bDraftViewChanged = pOpt->getDraftView();
+         pOpt->setBrowseMode(true );
+         pOpt->setDraftView( false );
++        if (comphelper::LibreOfficeKit::isActive())
++        {
++            // A client gets pictures in many sizes, so the words must not be measured by the one that is drawn just now.
++            pOpt->SetPrtFormat( true );
++            // The last chance to count the pages.
++            sw::quillnest::counted(GetWrtShell());
++        }
+         break;
+ 
+     case FN_PRINT_LAYOUT:
