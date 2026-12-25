@@ -1,0 +1,18 @@
+A picture in a line of a DOCX has no space beside it when the file names none. The engine took 3.19 mm on both sides, the
+space Word gives to pictures that stand free. Files made with python-docx name none, so their pictures stood too far to
+the right until the file was saved for the first time.
+
+--- a/sw/source/writerfilter/dmapper/GraphicImport.cxx
++++ b/sw/source/writerfilter/dmapper/GraphicImport.cxx
+@@ -343,8 +343,9 @@
+ , m_bBehindDoc(false)
+ , m_bContour(false)
+ , m_bContourOutside(true)
+-, m_nLeftMargin(319)
+-, m_nRightMargin(319)
++, // Quillnest: a picture in the line has no space beside it unless the file names one. python-docx writes no distL and distR.
++  m_nLeftMargin(rImportType == IMPORT_AS_DETECTED_INLINE ? 0 : 319)
++, m_nRightMargin(rImportType == IMPORT_AS_DETECTED_INLINE ? 0 : 319)
+ , m_nTopMargin(0)
+ , m_nBottomMargin(0)
+ , m_bShadow(false)

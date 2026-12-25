@@ -1,0 +1,36 @@
+No question that nobody sees.
+
+LibreOffice asks some things in a window of its own, such as whether only the sheet on the screen shall be saved as CSV. In the
+app no such window is shown, and the engine waited for its answer until the app gave up on it. From the first file on the engine now
+closes every such window as it opens, which is the answer no. Passwords are asked for through the app and are not touched.
+
+--- a/desktop/source/lib/init.cxx
++++ b/desktop/source/lib/init.cxx
+@@ -2890,10 +2890,10 @@
+         }
+ 
+         const OUString aBatch = extractParameter(aOptions, u"Batch");
+-        if (!aBatch.isEmpty())
+-        {
+-             Application::SetDialogCancelMode(DialogCancelMode::LOKSilent);
+-        }
++        // Nobody sees the engine's own windows. One that waits for an answer would hold up the app for good, so each is closed as
++        // it opens, which means no. Passwords are asked for in another way and are not touched. Not when the office starts,
++        // because the start sets it once more.
++        Application::SetDialogCancelMode(DialogCancelMode::LOKSilent);
+ 
+         bool const remoteDocument = extractParameter(aOptions, u"RemoteDocument") == "true";
+         OUString const remoteOrigin = extractParameter(aOptions, u"RemoteOrigin");
+--- a/vcl/source/window/dialog.cxx
++++ b/vcl/source/window/dialog.cxx
+@@ -1059,6 +1059,10 @@
+             mbInSyncExecute = false;
+         });
+ 
++    // Those that let the user work on beside them were not closed by this mode, and waited for good all the same.
++    if (Application::GetDialogCancelMode() == DialogCancelMode::LOKSilent)
++        return 0;
++
+     if ( !ImplStartExecute(false) )
+         return 0;
+ 

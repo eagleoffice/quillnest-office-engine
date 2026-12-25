@@ -1,0 +1,182 @@
+Values as in Excel, in files and when typed.
+
+- A text cell with nothing in it stays a text. It became an empty cell, and a sum that Excel refuses gave 0.
+- T and N take the first cell of a block, as Excel does, also where the formula stands beside another one.
+- In the English of India a comma parts thousands only when a full group follows: 5,25 became 525. It stays a text.
+- A cell of a web page keeps the number format that the page gives it (sdnum). It was one of another list too.
+- Money in a text file keeps its own sign. The import used the numbers of a format list that is not the document's, and rupees
+  were shown as pounds in Oman and as dollars in America.
+
+This patch needs patches 36, 40 and 41.
+
+--- a/sc/source/core/data/column3.cxx
++++ b/sc/source/core/data/column3.cxx
+@@ -2097,6 +2097,26 @@
+ 
+ namespace {
+ 
++/** A text file or web page in another language is read with a formatter of its own, whose formats have other numbers than those of
++    the document. An amount of money, or another format that not every formatter has, is put into the document with its whole code:
++    else the amounts in pounds of a file showed the sign of the device's own money.
++    @return nIndex where the format is the same one in both. */
++sal_uInt32 lcl_FormatOfOtherFormatter( SvNumberFormatter* pOther, sal_uInt32 nIndex, SvNumberFormatter& rOwn )
++{
++    const SvNumberformat* pFound = pOther == &rOwn ? nullptr : pOther->GetEntry( nIndex );
++    if (!pFound)
++        return nIndex;
++    const bool bMoney = bool( pFound->GetMaskedType() & SvNumFormatType::CURRENCY );
++    if (!bMoney && nIndex % SV_COUNTRY_LANGUAGE_OFFSET <= SV_MAX_COUNT_STANDARD_FORMATS)
++        return nIndex;
++    OUString aCode = pFound->GetFormatstring();
++    sal_Int32 nCheck = 0;
++    SvNumFormatType nType = SvNumFormatType::ALL;
++    sal_uInt32 nOwn = NUMBERFORMAT_ENTRY_NOT_FOUND;
++    rOwn.PutEntry( aCode, nCheck, nType, nOwn, pFound->GetLanguage() );
++    return nCheck || nOwn == NUMBERFORMAT_ENTRY_NOT_FOUND ? rOwn.GetStandardIndex() : nOwn;
++}
++
+ void applyTextNumFormat( ScColumn& rCol, SCROW nRow, SvNumberFormatter* pFormatter )
+ {
+     sal_uInt32 nFormat = pFormatter->GetStandardFormat(SvNumFormatType::TEXT);
+@@ -2227,6 +2247,7 @@
+                 }
+ 
+                 const bool bIsNumberFormat = aParam.mpNumFormatter->IsNumberFormat(rString, nIndex, nVal);
++                bool bOwnFormat = false;
+ 
+                 if (bForceFormatDate)
+                     aParam.mpNumFormatter->SetEvalDateFormat( eEvalDateFormat);
+@@ -2242,6 +2263,13 @@
+                 {
+                     nIndex = nOldIndex;
+                 }
++                else if (const sal_uInt32 nOwn = lcl_FormatOfOtherFormatter(aParam.mpNumFormatter, nIndex, *GetDoc().GetFormatTable()); nOwn != nIndex)
++                {
++                    nIndex = nOwn;
++                    bOwnFormat = true;
++                    if (!pOldFormat)
++                        pOldFormat = aParam.mpNumFormatter->GetEntry( nOldIndex );
++                }
+                 else
+                 {
+                     // convert back to the original language if a built-in format was detected
+@@ -2273,7 +2301,7 @@
+                             }
+                         }
+                     }
+-                    if ( !bOverwrite && aParam.mpNumFormatter->GetType( nIndex ) == SvNumFormatType::LOGICAL )
++                    if ( !bOverwrite && !bOwnFormat && aParam.mpNumFormatter->GetType( nIndex ) == SvNumFormatType::LOGICAL )
+                     {
+                         bOverwrite = true; // overwrite anything if boolean was detected
+                     }
+--- a/sc/source/core/inc/interpre.hxx
++++ b/sc/source/core/inc/interpre.hxx
+@@ -712,6 +712,7 @@
+     void ScProper();
+     void ScLower();
+     void ScLen();
++    void TakeFirstOfBlock();
+     void ScT();
+     void ScValue();
+     void ScNumberValue();
+--- a/sc/source/core/tool/compiler.cxx
++++ b/sc/source/core/tool/compiler.cxx
+@@ -6882,6 +6882,10 @@
+         if (nNumParams != 1)
+             return false;
+ 
++        // Excel's N and T take the first cell of a block, also where the formula stands beside another one.
++        if ((nOpCode == ocN || nOpCode == ocT) && rDoc.IsExcelDocument())
++            return false;
++
+         if( !ParameterMayBeImplicitIntersection( token, 0 ))
+             return false;
+         if (SkipImplicitIntersectionOptimization(token))
+--- a/sc/source/core/tool/interpr1.cxx
++++ b/sc/source/core/tool/interpr1.cxx
+@@ -3292,6 +3292,7 @@
+ 
+ void ScInterpreter::ScN()
+ {
++    TakeFirstOfBlock();
+     FormulaError nErr = nGlobalError;
+     nGlobalError = FormulaError::NONE;
+     // Temporarily override the ConvertStringToValue() error for
+@@ -3372,8 +3373,19 @@
+     PushDouble( nCnt );
+ }
+ 
++/** Excel's N and T take the first cell of a block, and not the one in line with the formula. */
++void ScInterpreter::TakeFirstOfBlock()
++{
++    if (GetStackType() != svDoubleRef || bMatrixFormula || pJumpMatrix || !mrDoc.IsExcelDocument())
++        return;
++    ScRange aRange;
++    PopDoubleRef( aRange );
++    PushSingleRef( aRange.aStart.Col(), aRange.aStart.Row(), aRange.aStart.Tab() );
++}
++
+ void ScInterpreter::ScT()
+ {
++    TakeFirstOfBlock();
+     switch ( GetStackType() )
+     {
+         case svDoubleRef :
+--- a/sc/source/filter/oox/sheetdatabuffer.cxx
++++ b/sc/source/filter/oox/sheetdatabuffer.cxx
+@@ -111,9 +111,9 @@
+ 
+ void SheetDataBuffer::setStringCell( const CellModel& rModel, const OUString& rText )
+ {
+-    if (!rText.isEmpty())
+-        getDocImport().setStringCell(rModel.maCellAddr, rText);
+-    else
++    // Also a text without letters: Excel counts it, and it is not 0 in a formula
++    getDocImport().setStringCell(rModel.maCellAddr, rText);
++    if (rText.isEmpty())
+     {
+         auto [it, bNew] = maEmptyTexts.try_emplace(rModel.maCellAddr.Col(), rModel.maCellAddr.Row(), rModel.maCellAddr.Row());
+         if (!bNew)
+--- a/sc/source/filter/rtf/eeimpars.cxx
++++ b/sc/source/filter/rtf/eeimpars.cxx
+@@ -209,11 +209,12 @@
+             LanguageType eNumLang = LANGUAGE_NONE;
+             if ( pE->pNumStr )
+             {   // SDNUM needs to be if SDVAL
++                // The cell counts with the formats of the document. Those of pFormatter have other numbers.
+                 aNumStr = *pE->pNumStr;
+                 if ( pE->pValStr )
+                     aValStr = *pE->pValStr;
+                 fVal = SfxHTMLParser::GetTableDataOptionsValNum(
+-                    nNumForm, eNumLang, aValStr, aNumStr, *pFormatter );
++                    nNumForm, eNumLang, aValStr, aNumStr, *mrDoc.GetFormatTable() );
+             }
+ 
+             // Set attributes
+--- a/svl/source/numbers/zforfind.cxx
++++ b/svl/source/numbers/zforfind.cxx
+@@ -531,14 +531,16 @@
+ 
+     utl::DigitGroupingIterator aGrouping( mrCurrentLanguageData.GetLocaleData()->getDigitGrouping());
+     // Match ,### in {3} or ,## in {3,2}
+-    /* FIXME: this could be refined to match ,## in {3,2} only if ,##,## or
+-     * ,##,### and to match ,### in {3,2} only if it's the last. However,
+-     * currently there is no track kept where group separators occur. In {3,2}
+-     * #,###,### and #,##,## would be valid input, which maybe isn't even bad
+-     * for #,###,###. Other combinations such as #,###,## maybe not. */
+-    sal_Int32 nLen = sStrArray[ nStringPos + 1 ].getLength();
+-    if (nLen == aGrouping.get() ||                  // with 3 (or so) digits
+-        nLen == aGrouping.advance().get() ||        // or with 2 (or 3 or so) digits
++    const sal_Int32 nLen = sStrArray[ nStringPos + 1 ].getLength();
++    const sal_Int32 nLast = aGrouping.get();
++    // In {3,2} two digits must be followed by another group: 1,23,456 is a
++    // number, but 5,25 and 1,234,56 are written with a decimal comma or by
++    // mistake, and leaving the comma out would make 525 of the first. The last
++    // group of three digits was appended to the digits before it, so a
++    // separator that is still there is followed by two digits or by such a string.
++    const bool bMore = nStringPos + 3 < nStringsCnt && sStrArray[ nStringPos + 2 ] == rSep && IsNum[ nStringPos + 3 ];
++    if (nLen == nLast ||                            // with 3 (or so) digits
++        (nLen == aGrouping.advance().get() && (nLen == nLast || bMore)) || // or with 2 digits before others
+         nPosThousandString == nStringPos + 1 )      // or concatenated
+     {
+         nPos = nPos + rSep.getLength();

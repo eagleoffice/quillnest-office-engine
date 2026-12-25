@@ -3,18 +3,31 @@ and its page stayed empty (standard LibreOffice does this since 24.8.4). It was 
 of a millimetre, so its letters were too large. The words of a shape in a group take the color from the style of the shape,
 as they do outside of a group: white on Word's blue shapes, and not black.
 
+A chart that was built before it had any data is built anew. Otherwise one that did not change is not: when the update of a chart
+unlocked its shapes, what they told was taken for a change of the chart, so while an old PPT or DOC loads, each question about a
+chart built it again, up to a hundred times.
+
 --- a/chart2/inc/ChartView.hxx
 +++ b/chart2/inc/ChartView.hxx
-@@ -165,6 +165,9 @@
+@@ -165,6 +165,10 @@
      virtual void SAL_CALL updateSoft() override;
      virtual void SAL_CALL updateHard() override;
  
-+    /** Quillnest: the model changed, so the next update builds the shapes anew. Nobody is told. */
-+    void setOutdated();
++    /** Quillnest: the model changed while its document loads. If the shapes were built before it had any data, the next update
++        builds them anew. */
++    void changedInLoading();
 +
      // css::beans::XPropertySet
      virtual css::uno::Reference< css::beans::XPropertySetInfo > SAL_CALL getPropertySetInfo(  ) override;
      virtual void SAL_CALL setPropertyValue( const OUString& aPropertyName, const css::uno::Any& aValue ) override;
+@@ -252,6 +256,7 @@
+                         m_aModeChangeListeners;
+ 
+     bool m_bViewDirty; //states whether the view needs to be rebuild
++    bool m_bBuiltEmpty; //the shapes were built before the chart had any data
+     bool m_bInViewUpdate;
+     bool m_bViewUpdatePending;
+     bool m_bRefreshAddIn;
 --- a/chart2/source/model/main/ChartModel_Persistence.cxx
 +++ b/chart2/source/model/main/ChartModel_Persistence.cxx
 @@ -20,6 +20,7 @@
@@ -33,7 +46,7 @@ as they do outside of a group: white on Word's blue shapes, and not black.
 +            // Quillnest: while a document loads, a chart in a group of shapes is asked for its size before it has any
 +            // content. It must be drawn anew afterwards, or the page shows an empty one.
 +            if (mxChartView.is())
-+                mxChartView->setOutdated();
++                mxChartView->changedInLoading();
              return;
 +        }
      }
@@ -41,14 +54,56 @@ as they do outside of a group: white on Word's blue shapes, and not black.
      apphelper::LifeTimeGuard aGuard(m_aLifeTimeManager);
 --- a/chart2/source/view/main/ChartView.cxx
 +++ b/chart2/source/view/main/ChartView.cxx
-@@ -1723,6 +1723,13 @@
+@@ -165,6 +165,7 @@
+     : m_xCC(std::move(xContext))
+     , mrChartModel(rModel)
+     , m_bViewDirty(true)
++    , m_bBuiltEmpty(false)
+     , m_bInViewUpdate(false)
+     , m_bViewUpdatePending(false)
+     , m_bRefreshAddIn(true)
+@@ -1439,6 +1440,8 @@
+     const ::comphelper::ScopeGuard aGuard( [this]() { this->impl_refreshAddIn(); } );
+ 
+     m_aResultingDiagramRectangleExcludingAxes = awt::Rectangle(0,0,0,0);
++    const rtl::Reference<Diagram> xFilled = mrChartModel.getFirstChartDiagram();
++    m_bBuiltEmpty = !xFilled.is() || xFilled->getDataSeries().empty();
+     impl_deleteCoordinateSystems();
+     if( m_pDrawModelWrapper )
+     {
+@@ -1569,20 +1572,21 @@
+ 
+         m_bViewDirty = m_bViewUpdatePending;
+         m_bViewUpdatePending = false;
+-        m_bInViewUpdate = false;
+     }
+     catch( const uno::Exception& )
+     {
+         DBG_UNHANDLED_EXCEPTION("chart2" );
+         m_bViewDirty = m_bViewUpdatePending;
+         m_bViewUpdatePending = false;
+-        m_bInViewUpdate = false;
+     }
+ 
+     {
+         SolarMutexGuard aSolarGuard;
+         m_pDrawModelWrapper->unlockControllers();
+     }
++    // Quillnest: only now, because the unlocking tells of all shapes that the update made. Taken for a change of the chart, that made
++    // every question about it, such as for the scale of an axis, build the chart anew.
++    m_bInViewUpdate = false;
+ 
+     impl_notifyModeChangeListener(u"valid"_ustr);
+ 
+@@ -1723,6 +1727,14 @@
      impl_updateView(false);
  }
  
-+void ChartView::setOutdated()
++void ChartView::changedInLoading()
 +{
-+    // Changes that the update itself makes must not ask for another one.
-+    if( !m_bInViewUpdate )
++    // Changes that the update itself makes must not ask for another one. A chart that has its data is not built anew: an old file
++    // asks for sizes between all changes, and that takes long.
++    if( m_bBuiltEmpty && !m_bInViewUpdate )
 +        m_bViewDirty = true;
 +}
 +
