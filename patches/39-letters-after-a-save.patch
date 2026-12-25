@@ -1,0 +1,15 @@
+A saved DOCX names an empty language for complex scripts. It stood for the language of the computer, so the letters of
+India lost the font that patch 16 gives them once the file was opened again, and its lines were lower.
+
+--- a/sw/source/writerfilter/dmapper/ThemeHandler.cxx
++++ b/sw/source/writerfilter/dmapper/ThemeHandler.cxx
+@@ -322,6 +322,9 @@
+ 
+ OUString fromLocaleToScriptTag(const OUString& sLocale)
+ {
++    // An empty name is no language. It would stand for the one of this computer.
++    if (sLocale.isEmpty())
++        return OUString();
+     return fromLCIDToScriptTag(LanguageTag::convertToLanguageType(sLocale));
+ }
+ 

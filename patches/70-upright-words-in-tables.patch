@@ -1,0 +1,60 @@
+A cell of a table with upright words needs no more height than what lets its lines fill the width. It took the length of
+all its words in one line, and the row pushed those below it off the slide.
+
+--- a/svx/source/table/cell.cxx
++++ b/svx/source/table/cell.cxx
+@@ -697,7 +697,10 @@
+     aSize.setHeight(0x0FFFFFFF );
+ 
+     SdrOutliner* pEditOutliner = rTableObj.GetCellTextEditOutliner( *this );
+-    if(pEditOutliner)
++    std::optional<OutlinerParaObject> oUpright;     // what is being written in a cell with upright words
++    if(pEditOutliner && pEditOutliner->IsVertical())
++        oUpright = pEditOutliner->CreateParaObject();
++    if(pEditOutliner && !oUpright)
+     {
+         pEditOutliner->SetMaxAutoPaperSize(aSize);
+         nMinimumHeight = pEditOutliner->GetTextHeight()+1;
+@@ -708,16 +711,40 @@
+         rOutliner.SetPaperSize(aSize);
+         ForceOutlinerParaObject( OutlinerMode::TextObject );
+ 
+-        if( GetOutlinerParaObject() )
++        if( oUpright || GetOutlinerParaObject() )
+         {
+             rOutliner.SetFixedCellHeight(
+                 GetItemSet().Get(SDRATTR_TEXT_USEFIXEDCELLHEIGHT).GetValue());
+-            rOutliner.SetText(*GetOutlinerParaObject());
++            rOutliner.SetText(oUpright ? *oUpright : *GetOutlinerParaObject());
+         }
+ 
+         rOutliner.SetUpdateLayout(true);
+         nMinimumHeight=rOutliner.GetTextHeight()+1;
+ 
++        // Words that stand upright run along the height: they need no more of it than what lets their lines, side by
++        // side, fill the width. As one long line they pushed the rows below off the slide.
++        const sal_Int32 nWidth = aSize.Width();
++        if (rOutliner.IsVertical() && nWidth > 0)
++        {
++            const auto fits = [&](sal_Int32 nHeight)
++            {
++                rOutliner.SetPaperSize(Size(nWidth, nHeight));
++                return static_cast<sal_Int32>(
++                           const_cast<EditEngine&>(rOutliner.GetEditEngine()).CalcTextWidth()) <= nWidth;
++            };
++            sal_Int32 nLow = 0;
++            sal_Int32 nHigh = nMinimumHeight;
++            while (nHigh - nLow > 20)
++            {
++                const sal_Int32 nMiddle = nLow + (nHigh - nLow) / 2;
++                (fits(nMiddle) ? nHigh : nLow) = nMiddle;
++            }
++            nMinimumHeight = nHigh;
++            if (oUpright)
++                pEditOutliner->SetMaxAutoPaperSize(
++                    Size(nWidth, std::max<tools::Long>(nMinimumHeight, aTextRect.GetHeight())));
++        }
++
+         // cleanup outliner
+         rOutliner.Clear();
+         rOutliner.SetFixedCellHeight(false);

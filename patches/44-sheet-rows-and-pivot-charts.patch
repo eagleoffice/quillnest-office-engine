@@ -1,0 +1,594 @@
+Sheets on paper as in Excel, measured from Excel's own pages. Rows: the height of the default font on paper for the fonts
+that are known, the heights in the file stand (Excel measures them anew only when the default height in the file is not the
+one of its default font), the letters of the columns stand in a row like the others, and the numbers beside their rows. The
+colour of a merged cell ends with the page. The chart of a pivot table leaves the totals out, also on the screen.
+A page that holds only the rows every page repeats is printed, and so is one where only the rows have a colour. A number is shown as long as it stays inside its column.
+Words that break into lines and the button of a filter ask for no further page. Whatever the program opened before, a sheet
+on paper is measured in the same way. The scale of a stock chart over days comes from its prices, not from their count.
+
+--- a/chart2/source/view/charttypes/VSeriesPlotter.cxx
++++ b/chart2/source/view/charttypes/VSeriesPlotter.cxx
+@@ -2015,11 +2015,15 @@
+                 // Outside specified X range.  Skip it.
+                 continue;
+ 
+-            double fY = pSeries->getYValue(i);
+-            if (std::isnan(fY))
++            // Quillnest: a stock chart keeps its values in several roles, so ask for the range of
++            // all of them. The infinities say that this point has no value.
++            double fYMin = pSeries->getMinimumofAllDifferentYValues(i);
++            double fYMax = pSeries->getMaximumofAllDifferentYValues(i);
++            if (!std::isfinite(fYMin) || !std::isfinite(fYMax))
+                 continue;
+ 
+-            aRangeCalc.setValue(fX, fY);
++            aRangeCalc.setValue(fX, fYMin);
++            aRangeCalc.setValue(fX, fYMax);
+         }
+         aRangeCalc.nextSeries();
+     }
+--- a/include/oox/drawingml/chart/chartconverter.hxx
++++ b/include/oox/drawingml/chart/chartconverter.hxx
+@@ -94,7 +94,13 @@
+             const DataSequenceModel& rDataSeq, const OUString& rRole,
+             const OUString& aRoleQualifier ) const;
+ 
++protected:
++    /** True while a chart of a pivot table is converted. */
++    bool                isPivotChart() const { return mbPivotChart; }
++
+ private:
++    mutable bool        mbPivotChart = false;
++
+                         ChartConverter( const ChartConverter& ) = delete;
+     ChartConverter&     operator=( const ChartConverter& ) = delete;
+ };
+--- a/oox/source/drawingml/chart/chartconverter.cxx
++++ b/oox/source/drawingml/chart/chartconverter.cxx
+@@ -87,6 +87,7 @@
+         const Reference< XShapes >& rxExternalPage, const awt::Point& rChartPos,
+         const awt::Size& rChartSize ) const
+ {
++    mbPivotChart = rChartModel.mbPivotChart;
+     OSL_ENSURE( rxChartDoc.is(), "ChartConverter::convertFromModel - missing chart document" );
+     if( rxChartDoc.is() )
+     {
+--- a/sc/source/core/data/column2.cxx
++++ b/sc/source/core/data/column2.cxx
+@@ -474,7 +474,7 @@
+ 
+             // space for AutoFilter button:  20 * nZoom/100
+             constexpr tools::Long nFilterButtonWidthPix = 20; // Autofilter pixel width at 100% zoom.
+-            if ( pFlag->HasAutoFilter() && !bTextWysiwyg )
++            if ( pFlag->HasAutoFilter() && !bTextWysiwyg && !rDocument.IsExcelPages() )   // the button isn't printed
+                 nDocWidth -= bInPrintTwips ? o3tl::convert(nFilterButtonWidthPix, o3tl::Length::px,
+                                                            o3tl::Length::twip)
+                                            : tools::Long(fZoomX * nFilterButtonWidthPix);
+@@ -618,7 +618,7 @@
+         //      Conditional formatting is not interesting here
+         constexpr tools::Long nFilterButtonWidthPix = 20; // Autofilter pixel width at 100% zoom.
+         ScMF nFlags = pPattern->GetItem(ATTR_MERGE_FLAG).GetValue();
+-        if (nFlags & ScMF::Auto)
++        if ((nFlags & ScMF::Auto) && !rDocument.IsExcelPages())   // the button is not printed
+             nValue += bInPrintTwips ? o3tl::convert(nFilterButtonWidthPix, o3tl::Length::px,
+                                                     o3tl::Length::twip)
+                                     : tools::Long(fZoomX * nFilterButtonWidthPix);
+--- a/sc/source/core/data/documen8.cxx
++++ b/sc/source/core/data/documen8.cxx
+@@ -200,7 +200,7 @@
+ {
+     // Create printer like ref device, see Writer...
+     OutputDevice* pRefDevice = nullptr;
+-    if (!bForceVirtDev && ScModule::get()->GetInputOptions().GetTextWysiwyg())
++    if (!bForceVirtDev && !IsExcelPages() && ScModule::get()->GetInputOptions().GetTextWysiwyg())
+     {
+         pRefDevice = GetPrinter();
+         SAL_WARN_IF(!pRefDevice, "sc", "unable to get a printer, fallback to virdev");
+--- a/sc/source/core/data/documen9.cxx
++++ b/sc/source/core/data/documen9.cxx
+@@ -485,11 +485,10 @@
+         }
+     }
+ 
+-    if (const std::pair<SCCOL, SCROW>* pLast = GetExcelLastCell(nTab))
++    if (GetExcelLastCell(nTab))
+     {
+-        // Excel prints a page of coloured cells without words
+-        ScDocAttrIterator aIter(const_cast<ScDocument&>(*this), nTab, nStartCol, nStartRow,
+-                                std::min(nEndCol, pLast->first), std::min(nEndRow, pLast->second));
++        // Excel prints a page of coloured cells without words, also where only the row has the colour
++        ScDocAttrIterator aIter(const_cast<ScDocument&>(*this), nTab, nStartCol, nStartRow, nEndCol, nEndRow);
+         SCCOL nCol;
+         SCROW nRow1, nRow2;
+         while (const ScPatternAttr* pPattern = aIter.GetNext(nCol, nRow1, nRow2))
+--- a/sc/source/core/data/table1.cxx
++++ b/sc/source/core/data/table1.cxx
+@@ -160,6 +160,10 @@
+ 
+     virtual bool operator() (SCROW nStartRow, SCROW nEndRow, sal_uInt16 nHeight, bool bApi) override
+     {
++        // For the pages of a sheet from Excel the rows without high content have their exact heights already: one twip
++        // more or less by turns, because a height on paper is not a whole number of twips.
++        if (mpTab->GetDoc().IsExcelPages() && nHeight == mpTab->GetOptimalMinRowHeight())
++            return false;
+         return mpTab->SetRowHeightRange(nStartRow, nEndRow, nHeight, mnPPTY, bApi);
+     }
+ };
+@@ -2241,6 +2245,11 @@
+     if (!aCell.hasString())
+         return;
+ 
++    // Words that break into lines stay in their column
++    if (rDocument.IsExcelPages()
++        && GetPattern(rCol, nRow)->GetItem(ATTR_LINEBREAK, rDocument.GetCondResult(rCol, nRow, nTab)).GetValue())
++        return;
++
+     tools::Long nPixel = rColumn.GetTextWidth(nRow);
+ 
+     // Width already calculated in Idle-Handler ?
+--- a/sc/source/filter/inc/unitconverter.hxx
++++ b/sc/source/filter/inc/unitconverter.hxx
+@@ -73,6 +73,11 @@
+         @param fDefHeight  default row height of the sheet in points
+         @param bCustom  the default row height was set by hand, so it says nothing about the font */
+     double              getRowFactor( double fDefHeight, bool bCustom ) const;
++    /** Default row height of a sheet as Excel uses it: the one of the default font, when that of the file can't be. */
++    double              getDefaultRow( double fDefHeight, bool bCustom ) const;
++    /** True when Excel takes the row heights in the file as they are. It measures the rows anew when the default row
++        height in the file isn't the one its default font has here, as in files from a Mac or from other programs. */
++    bool                hasExcelRows( double fDefHeight, bool bCustom ) const;
+ 
+     /** Converts the passed value between the passed units. */
+     double              scaleValue( double fValue, Unit eFromUnit, Unit eToUnit ) const;
+@@ -100,6 +105,7 @@
+     std::map<OUString, sal_uInt8>     maOoxErrCodes;      /// Maps error code strings to BIFF error constants.
+     bool                mbForPages;         /// Sizes as on paper.
+     double              mfPrintedRow;       /// Height in points of a row in the default font on paper, or 0.
++    double              mfScreenRow;        /// Height in points of a row in the default font on the screen, or 0.
+     double              mfKnownRowFactor;   /// Measured row factor of the default font, or 0.
+     double              mfScreenDigit;      /// Width of a digit of the default font on the screen in dots.
+     sal_Int32           mnNullDate;         /// Nulldate of this workbook (number of days since 0000-01-01).
+--- a/sc/source/filter/oox/excelchartconverter.cxx
++++ b/sc/source/filter/oox/excelchartconverter.cxx
+@@ -31,6 +31,8 @@
+ #include <oox/drawingml/chart/datasourcemodel.hxx>
+ #include <oox/helper/containerhelper.hxx>
+ #include <formulaparser.hxx>
++#include <document.hxx>
++#include <rtl/math.hxx>
+ 
+ namespace oox::xls {
+ 
+@@ -40,6 +42,59 @@
+ 
+ using ::oox::drawingml::chart::DataSequenceModel;
+ 
++namespace {
++
++/** The cells of a pivot table that its chart shows. The chart names all rows of the table, but Excel leaves the totals
++    out: what it has drawn is in the values and names kept in the file, and those are looked for from the top. */
++OUString lclGetPivotCells( const ScDocument& rDoc, const DataSequenceModel& rDataSeq )
++{
++    const ScAddress::Details aDetails( formula::FormulaGrammar::CONV_XL_OOX );
++    ScRange aRange;
++    const ScRefFlags nFlags = aRange.Parse( rDataSeq.maFormula, rDoc, aDetails );
++    const sal_Int32 nPoints = rDataSeq.mnPointCount;
++    if( !(nFlags & ScRefFlags::VALID) || aRange.aStart.Tab() != aRange.aEnd.Tab() || nPoints <= 0
++        || nPoints > 10000 || aRange.aEnd.Row() - aRange.aStart.Row() + 1 <= nPoints )
++        return rDataSeq.maFormula;
++
++    // of names in several columns the last holds the finest, and those come first in the file
++    std::vector< ScRange > aParts;
++    ScAddress aCell( aRange.aEnd.Col(), aRange.aStart.Row(), aRange.aStart.Tab() );
++    for( sal_Int32 nPoint = 0; nPoint < nPoints; ++nPoint, aCell.IncRow() )
++    {
++        const auto aIt = rDataSeq.maData.find( nPoint );
++        const auto isPoint = [&]()
++        {
++            if( aIt == rDataSeq.maData.end() )
++                return rDoc.GetString( aCell ).isEmpty();
++            double fValue = 0.0;
++            if( aIt->second >>= fValue )
++                return rDoc.HasValueData( aCell ) && rtl::math::approxEqual( rDoc.GetValue( aCell ), fValue );
++            OUString aText;
++            aIt->second >>= aText;
++            return rDoc.GetString( aCell ) == aText || rDoc.GetInputString( aCell.Col(), aCell.Row(), aCell.Tab() ) == aText;
++        };
++        while( aCell.Row() <= aRange.aEnd.Row() && !isPoint() )
++            aCell.IncRow();
++        if( aCell.Row() > aRange.aEnd.Row() )
++            return rDataSeq.maFormula;  // the cells have changed since
++        if( !aParts.empty() && aParts.back().aEnd.Row() + 1 == aCell.Row() )
++            aParts.back().aEnd.SetRow( aCell.Row() );
++        else
++            aParts.emplace_back( aRange.aStart.Col(), aCell.Row(), aCell.Tab(), aRange.aEnd.Col(), aCell.Row(), aCell.Tab() );
++    }
++
++    OUStringBuffer aFormula;
++    for( const ScRange& rPart : aParts )
++    {
++        if( !aFormula.isEmpty() )
++            aFormula.append( ',' );
++        aFormula.append( rPart.Format( rDoc, ScRefFlags::RANGE_ABS_3D, aDetails ) );
++    }
++    return aParts.size() == 1 ? aFormula.makeStringAndClear() : "(" + aFormula + ")";
++}
++
++} // namespace
++
+ ExcelChartConverter::ExcelChartConverter( const WorkbookHelper& rHelper ) :
+     WorkbookHelper( rHelper )
+ {
+@@ -81,7 +136,8 @@
+         // parse the formula string, create a token sequence
+         FormulaParser& rParser = getFormulaParser();
+         ScAddress aBaseAddr( SCCOL( 0 ), SCROW( 0 ), SCTAB( getCurrentSheetIndex() ) );
+-        ApiTokenSequence aTokens = rParser.importFormula( aBaseAddr, rDataSeq.maFormula );
++        ApiTokenSequence aTokens = rParser.importFormula( aBaseAddr,
++            isPivotChart() ? lclGetPivotCells( getScDocument(), rDataSeq ) : rDataSeq.maFormula );
+ 
+         try
+         {
+--- a/sc/source/filter/oox/unitconverter.cxx
++++ b/sc/source/filter/oox/unitconverter.cxx
+@@ -96,20 +96,32 @@
+ {
+     const char* pName;
+     double fDigit;  /// Width of a digit in 2048ths of the size. Another font stands in where this one is missing.
+-    double fRow;    /// Row heights on paper against those in the file, measured from Excel's own pages, or 0.
++    double fLine;   /// Height of a line against the size, or 0.
++    double fScreen; /// Height of a row on the screen against the size, before it is rounded to whole dots, or 0.
++    double fRow;    /// Row heights on paper against those in the file where the two before don't say it, or 0.
+ };
+ 
+ const KnownFont aKnownFonts[] = {
+-    { "Calibri", 1038, 121.0 / 125.0 },
+-    { "Verdana", 1302, 108.0 / 106.25 },
+-    { "Century Gothic", 1134, 146.0 / 175.0 },
+-    { "Cambria", 1135, 0 },
+-    { "Georgia", 1257, 0 },
+-    { "Segoe UI", 1104, 0 },
+-    { "Tahoma", 1118, 0 },
+-    { "Trebuchet MS", 1074, 0 },
++    // Lines and rows measured from Excel's own pages: Calibri 11 and 12, Arial 10 and 11, the others in one size.
++    { "Calibri", 1038, 1.224, 1.33, 0 },
++    { "Arial", 1139, 1.148, 1.285, 0 },
++    { "Times New Roman", 1024, 1.18, 1.3, 0 },
++    { "Verdana", 1302, 1.21, 1.275, 0 },
++    { "Tahoma", 1118, 1.207, 1.275, 0 },
++    { "Century Gothic", 1134, 0, 0, 146.0 / 175.0 },
++    { "Cambria", 1135, 0, 0, 0 },
++    { "Georgia", 1257, 0, 0, 0 },
++    { "Segoe UI", 1104, 0, 0, 0 },
++    { "Trebuchet MS", 1074, 0, 0, 0 },
+ };
+ 
++/** Whether a height in points is one of whole dots on the screen, as Excel on Windows writes them. */
++bool lclIsWholeDots( double fHeight )
++{
++    const double fDots = fHeight * 96.0 / 72.0;
++    return fHeight > 0.0 && std::abs( fDots - std::round( fDots ) ) < 0.01;
++}
++
+ bool lclIsForPages( const comphelper::SequenceAsHashMap& rDescriptor )
+ {
+     const OUString aOptions = rDescriptor.getUnpackedValueOrDefault( u"FilterOptions"_ustr, OUString() );
+@@ -126,6 +138,7 @@
+     WorkbookHelper( rHelper ),
+     mbForPages( lclIsForPages( getBaseFilter().getMediaDescriptor() ) ),
+     mfPrintedRow( 0.0 ),
++    mfScreenRow( 0.0 ),
+     mfKnownRowFactor( 0.0 ),
+     mfScreenDigit( 7.0 ),
+     mnNullDate( lclGetDays( util::Date( 30, 12, 1899 ) ) )
+@@ -153,6 +166,9 @@
+ 
+ void UnitConverter::finalizeImport()
+ {
++    if( mbForPages )
++        getScDocument().SetExcelPages();   // before anything is measured
++
+     PropertySet aDocProps(( Reference< css::beans::XPropertySet >(getDocument()) ));
+     Reference< XDevice > xDevice( aDocProps.getAnyProperty( PROP_ReferenceDevice ), UNO_QUERY );
+     if( !xDevice.is() )
+@@ -184,7 +200,6 @@
+ 
+     if( !mbForPages )
+         return;
+-    getScDocument().SetExcelPages();
+ 
+     /*  Excel lays a sheet out anew for the printer, in whole dots of 600 dpi: a column has its number of characters times
+         the dots of the widest digit, and a row grows or shrinks as the line height of the default font does. */
+@@ -199,19 +214,27 @@
+     for( sal_Unicode cChar = '0'; cChar <= '9'; ++cChar )
+         nWidest = std::max< sal_Int32 >( nWidest, xLarge->getCharWidth( cChar ) );
+     double fDigit = nWidest / 20000.0;
++    double fLine = 0.0;
+     for( const KnownFont& rFont : aKnownFonts )
+         if( aDesc.Name.equalsIgnoreAsciiCaseAscii( rFont.pName ) )
+         {
+             fDigit = rFont.fDigit / 2048.0;
++            fLine = rFont.fLine;
++            mfScreenRow = std::round( rFont.fScreen * fPoints * 96.0 / 72.0 ) * 72.0 / 96.0;
+             mfKnownRowFactor = rFont.fRow;
+         }
+     mfScreenDigit = std::max( 1.0, std::round( fDigit * fPoints * 96.0 / 72.0 ) );
+     const double fDigitDots = std::round( fDigit * fDots );
+     if( fDigitDots > 0.0 )
+         maCoeffs[ Unit::Digit ] = fDigitDots * o3tl::convert( 1.0, o3tl::Length::in, o3tl::Length::emu ) / 600.0;
+-    const SimpleFontMetric aMetric = xLarge->getFontMetric();
+-    // 1.074: measured from Excel's own pages in Calibri 11 and Verdana 10.
+-    mfPrintedRow = std::round( 1.074 * ( aMetric.Ascent + aMetric.Descent ) * fDots / 20000.0 ) * 72.0 / 600.0;
++    if( fLine > 0.0 )
++        // A line and eight dots. Excel gives one row in about fifty a dot more.
++        mfPrintedRow = ( std::round( fLine * fDots + 8.0 ) + 0.02 ) * 72.0 / 600.0;
++    else
++    {
++        const SimpleFontMetric aMetric = xLarge->getFontMetric();
++        mfPrintedRow = std::round( 1.074 * ( aMetric.Ascent + aMetric.Descent ) * fDots / 20000.0 ) * 72.0 / 600.0;
++    }
+ 
+     // The text keeps 17 dots from the sides of its cell and 5 from its bottom, measured in Calibri 11.
+     if( fDigitDots > 0.0 )
+@@ -239,6 +262,8 @@
+         return 1.0;
+     if( mfKnownRowFactor > 0.0 )
+         return mfKnownRowFactor;
++    if( mfScreenRow > 0.0 )
++        return mfPrintedRow / mfScreenRow;
+     if( bCustom || fDefHeight <= 0.0 || mfPrintedRow <= 0.0 )
+         return 1.0;
+     const double fFactor = mfPrintedRow / fDefHeight;
+@@ -246,6 +271,23 @@
+     return ( fFactor > 0.8 && fFactor < 1.2 ) ? fFactor : 1.0;
+ }
+ 
++double UnitConverter::getDefaultRow( double fDefHeight, bool bCustom ) const
++{
++    if( !mbForPages || bCustom || mfScreenRow <= 0.0 || lclIsWholeDots( fDefHeight ) )
++        return fDefHeight;
++    return mfScreenRow;
++}
++
++bool UnitConverter::hasExcelRows( double fDefHeight, bool bCustom ) const
++{
++    if( !mbForPages )
++        return false;
++    if( bCustom )
++        return true;
++    // one dot more or less can come from the scale of the screen
++    return lclIsWholeDots( fDefHeight ) && ( mfScreenRow <= 0.0 || std::abs( fDefHeight - mfScreenRow ) < 0.8 );
++}
++
+ void UnitConverter::finalizeNullDate( const util::Date& rNullDate )
+ {
+     // convert the nulldate to number of days since 0000-Jan-01
+--- a/sc/source/filter/oox/worksheethelper.cxx
++++ b/sc/source/filter/oox/worksheethelper.cxx
+@@ -389,6 +389,7 @@
+     ColumnModel         maDefColModel;      /// Default column formatting.
+     ColumnModelRangeMap maColModels;        /// Ranges of columns sorted by first column index.
+     RowModel            maDefRowModel;      /// Default row formatting.
++    bool                mbExcelRows = false; /// Row heights of the file are used as they are, for pages only.
+     RowModelRangeMap    maRowModels;        /// Ranges of rows sorted by first row index.
+     std::vector< HyperlinkModel > maHyperlinks;       /// Cell ranges containing hyperlinks.
+     std::vector< ValidationModel > maValidations;      /// Cell ranges containing data validation settings.
+@@ -942,13 +943,8 @@
+ {
+     lclUpdateProgressBar( mxRowProgress, 1.0 );
+ 
+-    // Rows for which the file gives no height at all are as high as Excel makes them for its own default font.
+-    if( maDefRowModel.mfHeight <= 0.0 && getUnitConverter().isForPages() )
+-    {
+-        const FontModel& rFont = getStyles().getDefaultFontModel();
+-        if( rFont.maName == "Calibri" && rFont.mfHeight == 11.0 )
+-            maDefRowModel.mfHeight = 15.0;
+-    }
++    mbExcelRows = getUnitConverter().hasExcelRows( maDefRowModel.mfHeight, maDefRowModel.mbCustomHeight );
++    maDefRowModel.mfHeight = getUnitConverter().getDefaultRow( maDefRowModel.mfHeight, maDefRowModel.mbCustomHeight );
+ 
+     maSheetData.finalizeImport();
+ 
+@@ -1282,6 +1278,9 @@
+ {
+     // row height: convert points to row height in twips
+     double fHeight = (rModel.mfHeight >= 0.0) ? rModel.mfHeight : fDefHeight;
++    const bool bOwnHeight = &rModel != &maDefRowModel && rModel.mfHeight > 0.0;
++    if( bOwnHeight && getUnitConverter().isForPages() && !mbExcelRows && !rModel.mbCustomHeight && fDefHeight > 0.0 )
++        fHeight = fDefHeight;   // measured anew later, from the content
+     if( fHeight > 0.0 )
+         fHeight *= getUnitConverter().getRowFactor( maDefRowModel.mfHeight, maDefRowModel.mbCustomHeight );
+     sal_Int32 nHeight = std::round(o3tl::toTwips( fHeight, o3tl::Length::pt ));
+@@ -1308,7 +1307,8 @@
+         }
+         else
+             rDoc.SetRowHeightOnly(nStartRow, nEndRow, nTab, nHeight);
+-        if(rModel.mbCustomHeight)
++        // A height that Excel takes from the file is not measured again, although nobody set it by hand.
++        if( rModel.mbCustomHeight || ( mbExcelRows && bOwnHeight ) )
+             rDoc.SetManualHeight( nStartRow, nEndRow, nTab, true );
+     }
+ 
+--- a/sc/source/ui/docshell/docsh3.cxx
++++ b/sc/source/ui/docshell/docsh3.cxx
+@@ -385,7 +385,7 @@
+         return;
+     }
+ 
+-    bool bTextWysiwyg = ScModule::get()->GetInputOptions().GetTextWysiwyg();
++    bool bTextWysiwyg = !m_pDocument->IsExcelPages() && ScModule::get()->GetInputOptions().GetTextWysiwyg();
+     if (bTextWysiwyg)
+     {
+         m_nPrtToScreenFactor = 1.0;
+--- a/sc/source/ui/docshell/sizedev.cxx
++++ b/sc/source/ui/docshell/sizedev.cxx
+@@ -28,7 +28,8 @@
+ 
+ ScSizeDeviceProvider::ScSizeDeviceProvider( ScDocShell& rDocSh )
+ {
+-    bool bTextWysiwyg = ScModule::get()->GetInputOptions().GetTextWysiwyg();
++    // Pages like Excel's are measured in the same way whatever the program opened before
++    bool bTextWysiwyg = !rDocSh.GetDocument().IsExcelPages() && ScModule::get()->GetInputOptions().GetTextWysiwyg();
+     if ( bTextWysiwyg )
+     {
+         pDevice = rDocSh.GetPrinter();
+--- a/sc/source/ui/inc/printfun.hxx
++++ b/sc/source/ui/inc/printfun.hxx
+@@ -178,7 +178,7 @@
+ 
+     void calculate(ScDocument& rDoc, PrintPageRangesInput const& rInput);
+     /// Quillnest: the pages after the last one with something on it
+-    void hideLastEmptyPages(const ScDocument& rDoc);
++    void hideLastEmptyPages(ScDocument& rDoc);
+ };
+ 
+ } // end sc namespace
+@@ -416,6 +416,7 @@
+                                     tools::Long nScrX, tools::Long nScrY, bool bRepCol, bool bRepRow,
+                                     ScPreviewLocationData& rLocationData );
+     void            PrintColHdr( SCCOL nX1, SCCOL nX2, tools::Long nScrX, tools::Long nScrY );
++    tools::Long         GetColHdrHeight() const;
+     void            PrintRowHdr( SCROW nY1, SCROW nY2, tools::Long nScrX, tools::Long nScrY );
+     void            LocateColHdr( SCCOL nX1, SCCOL nX2, tools::Long nScrX, tools::Long nScrY,
+                                 bool bRepCol, ScPreviewLocationData& rLocationData );
+--- a/sc/source/ui/view/output.cxx
++++ b/sc/source/ui/view/output.cxx
+@@ -1177,8 +1177,8 @@
+                     for (SCCOL nMerged = 0; nMerged < nMergedCols; ++nMerged)
+                     {
+                         SCCOL nCol = nX+nOldMerged+nMerged;
+-                        if (nCol > mnX2+2)
+-                            break;
++                        if (nCol > mnX2+1)
++                            break;  // what a merged cell has beyond the last column is not on this page
+                         nNewPosX += mpRowInfo[0].basicCellInfo(nCol-1).nWidth * nLayoutSign;
+                     }
+ 
+--- a/sc/source/ui/view/output2.cxx
++++ b/sc/source/ui/view/output2.cxx
+@@ -1925,7 +1925,12 @@
+             static_cast<tools::Long>(aVars.GetLeftTotal() * mnPPTX) +
+             static_cast<tools::Long>(aVars.GetMargin()->GetRightMargin() * mnPPTX);
+ 
+-        nNeededWidth = aVars.GetTextSize().Width() + nTotalMargin;
++        // On paper Excel shows a number as long as it stays inside its column, however close to the other side it comes.
++        // A number of the General format loses decimals instead.
++        tools::Long nFitMargin = nTotalMargin;
++        if ( bCellIsValue && mpDoc->IsExcelPages() && ( aVars.GetResultValueFormat() % SV_COUNTRY_LANGUAGE_OFFSET ) != 0 )
++            nFitMargin -= static_cast<tools::Long>(aVars.GetMargin()->GetLeftMargin() * mnPPTX);
++        nNeededWidth = aVars.GetTextSize().Width() + nFitMargin;
+ 
+         // GetOutputArea gives justified rectangles
+         GetOutputArea( nX, nArrY, nPosX, nPosY, nCellX, nCellY, nNeededWidth,
+--- a/sc/source/ui/view/printfun.cxx
++++ b/sc/source/ui/view/printfun.cxx
+@@ -1424,7 +1424,7 @@
+     tools::Long nOneY = aOnePixel.Height();
+     SCCOL nCol;
+ 
+-    tools::Long nHeight = static_cast<tools::Long>(PRINT_HEADER_HEIGHT * nScaleY);
++    tools::Long nHeight = static_cast<tools::Long>(GetColHdrHeight() * nScaleY);
+     tools::Long nEndY = nScrY + nHeight - nOneY;
+ 
+     tools::Long nPosX = nScrX;
+@@ -1463,6 +1463,12 @@
+     }
+ }
+ 
++tools::Long ScPrintFunc::GetColHdrHeight() const
++{
++    // On the pages of Excel the letters of the columns stand in a row like the others.
++    return rDoc.IsExcelPages() ? rDoc.GetSheetOptimalMinRowHeight(nPrintTab) : tools::Long(PRINT_HEADER_HEIGHT);
++}
++
+ void ScPrintFunc::PrintRowHdr( SCROW nY1, SCROW nY2, tools::Long nScrX, tools::Long nScrY )
+ {
+     Size aOnePixel = pDev->PixelToLogic(Size(1,1));
+@@ -1481,13 +1487,16 @@
+     }
+     tools::Long nPosY = nScrY - nOneY;
+     OUString aText;
++    double fRest = 0.0;     // what the rows so far lost in rounding, as in FillInfo: a number stands beside its row
+ 
+     for (SCROW nRow=nY1; nRow<=nY2; nRow++)
+     {
+         sal_uInt16 nDocH = rDoc.GetRowHeight( nRow, nPrintTab );
+         if (nDocH)
+         {
+-            tools::Long nHeight = static_cast<tools::Long>(nDocH * nScaleY);
++            const double fHeight = nDocH * nScaleY + fRest;
++            tools::Long nHeight = static_cast<tools::Long>(fHeight);
++            fRest = fHeight - nHeight;
+             tools::Long nEndY = nPosY + nHeight;
+ 
+             pDev->DrawRect( tools::Rectangle( nPosX,nPosY,nEndX,nEndY ) );
+@@ -1511,7 +1520,7 @@
+     tools::Long nOneX = aOnePixel.Width();
+     tools::Long nOneY = aOnePixel.Height();
+ 
+-    tools::Long nHeight = static_cast<tools::Long>(PRINT_HEADER_HEIGHT * nScaleY);
++    tools::Long nHeight = static_cast<tools::Long>(GetColHdrHeight() * nScaleY);
+     tools::Long nEndY = nScrY + nHeight - nOneY;
+ 
+     tools::Long nPosX = nScrX - nOneX;
+@@ -2199,7 +2208,7 @@
+             nDataHeight += rDoc.GetRowHeight( nRepeatStartRow,
+                     nRepeatEndRow, nPrintTab);
+         if (aTableParam.bHeaders)
+-            nDataHeight += tools::Long(PRINT_HEADER_HEIGHT);
++            nDataHeight += GetColHdrHeight();
+         if (pBorderItem)
+             nDataHeight += pBorderItem->GetDistance(SvxBoxItemLine::TOP) +
+                            pBorderItem->GetDistance(SvxBoxItemLine::BOTTOM);       //! Line width?
+@@ -2223,7 +2232,7 @@
+     if (aTableParam.bHeaders)
+     {
+         nHeaderWidth  = static_cast<tools::Long>(PRINT_HEADER_WIDTH * nScaleX);
+-        nHeaderHeight = static_cast<tools::Long>(PRINT_HEADER_HEIGHT * nScaleY);
++        nHeaderHeight = static_cast<tools::Long>(GetColHdrHeight() * nScaleY);
+     }
+     if (bDoRepCol)
+         for (SCCOL i=nRepeatStartCol; i<=nRepeatEndCol; i++)
+@@ -3027,7 +3036,7 @@
+     if (aTableParam.bHeaders)
+     {
+         aDocPageSize.AdjustWidth( -(tools::Long(PRINT_HEADER_WIDTH)) );
+-        aDocPageSize.AdjustHeight( -(tools::Long(PRINT_HEADER_HEIGHT)) );
++        aDocPageSize.AdjustHeight( -GetColHdrHeight() );
+     }
+     if (pBorderItem)
+     {
+@@ -3256,13 +3265,15 @@
+         hideLastEmptyPages(rDoc);
+ }
+ 
+-void PrintPageRanges::hideLastEmptyPages(const ScDocument& rDoc)
++void PrintPageRanges::hideLastEmptyPages(ScDocument& rDoc)
+ {
+     const SCTAB nTab = m_aInput.getPrintTab();
+     bool bTopDown = true;
+     if (SfxStyleSheetBase* pStyle = rDoc.GetStyleSheetPool()->Find(rDoc.GetPageStyle(nTab), SfxStyleFamily::Page))
+         bTopDown = pStyle->GetItemSet().Get(ATTR_PAGE_TOPDOWN).GetValue();
+ 
++    const std::optional<ScRange> oRepeatRows = rDoc.GetRepeatRowRange(nTab);
++    const std::optional<ScRange> oRepeatCols = rDoc.GetRepeatColRange(nTab);
+     const size_t nPages = m_nPagesX * m_nPagesY;
+     for (size_t nPage = nPages; nPage > 0; --nPage)
+     {
+@@ -3270,7 +3281,15 @@
+         const size_t nY = bTopDown ? (nPage - 1) % m_nPagesY : (nPage - 1) / m_nPagesX;
+         auto& rPageRow = (*m_xPageRows)[nY];
+         const SCCOL nStartCol = nX == 0 ? m_aInput.getStartColumn() : (*m_xPageEndX)[nX - 1] + 1;
+-        if (!rDoc.IsPrintEmpty(nStartCol, rPageRow.GetStartRow(), (*m_xPageEndX)[nX], rPageRow.GetEndRow(), nTab))
++        const SCCOL nEndCol = (*m_xPageEndX)[nX];
++        if (!rDoc.IsPrintEmpty(nStartCol, rPageRow.GetStartRow(), nEndCol, rPageRow.GetEndRow(), nTab))
++            break;
++        // rows and columns that every page repeats fill a page too
++        if (oRepeatRows && oRepeatRows->aStart.Row() < rPageRow.GetStartRow()
++            && !rDoc.IsPrintEmpty(nStartCol, oRepeatRows->aStart.Row(), nEndCol, oRepeatRows->aEnd.Row(), nTab))
++            break;
++        if (oRepeatCols && oRepeatCols->aStart.Col() < nStartCol
++            && !rDoc.IsPrintEmpty(oRepeatCols->aStart.Col(), rPageRow.GetStartRow(), oRepeatCols->aEnd.Col(), rPageRow.GetEndRow(), nTab))
+             break;
+         rPageRow.SetHidden(nX);
+     }
