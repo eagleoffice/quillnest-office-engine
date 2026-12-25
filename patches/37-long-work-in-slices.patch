@@ -1,0 +1,131 @@
+A key does not wait for the spelling of a whole document, or for other work that the engine does by itself.
+
+The spelling of all pages was looked at in one go with the first key, which then took 0.3 to 0.5 s in long documents. Now it begins
+soon after opening, goes on in slices of 3 ms, and between two slices and after each key there are 12 ms for the app, which draws in
+them what the key has changed. Only for LibreOfficeKit.
+
+--- a/sw/source/core/doc/DocumentTimerManager.cxx
++++ b/sw/source/core/doc/DocumentTimerManager.cxx
+@@ -68,12 +68,7 @@
+     m_bWaitForLokInit = false;
+     m_bStartOnUnblock = true;
+     if (0 == m_nIdleBlockCount)
+-    {
+-        if (!m_aDocIdle.IsActive())
+-            m_aDocIdle.Start();
+-        else
+-            Scheduler::Wakeup();
+-    }
++        StartSoon();
+ }
+ 
+ void DocumentTimerManager::StopIdling()
+@@ -94,18 +89,30 @@
+     --m_nIdleBlockCount;
+ 
+     if ((0 == m_nIdleBlockCount) && m_bStartOnUnblock)
++        StartSoon();
++}
++
++void DocumentTimerManager::StartSoon()
++{
++    if (m_aDocIdle.IsActive())
++        Scheduler::Wakeup();
++    else if (!comphelper::LibreOfficeKit::isActive())
++        m_aDocIdle.Start();
++    else if (!m_aFireIdleJobsTimer.IsActive())
+     {
+-        if (!m_aDocIdle.IsActive())
+-            m_aDocIdle.Start();
+-        else
+-            Scheduler::Wakeup();
++        // Quillnest: the client draws what a key has changed first, and gets a turn between two
++        // slices of long work. Otherwise it waits for the lock that the idle jobs hold.
++        m_aFireIdleJobsTimer.SetTimeout(12);
++        m_aFireIdleJobsTimer.Start();
+     }
+ }
+ 
+ IMPL_LINK(DocumentTimerManager, FireIdleJobsTimeout, Timer*, , void)
+ {
+     // Now we can run the idle jobs, assuming we finished LOK initialization.
+-    StartIdling();
++    m_bStartOnUnblock = true;
++    if (0 == m_nIdleBlockCount && !m_aDocIdle.IsActive())
++        m_aDocIdle.Start();
+ }
+ 
+ DocumentTimerManager::IdleJob DocumentTimerManager::GetNextIdleJob() const
+
+--- a/sw/source/core/inc/DocumentTimerManager.hxx
++++ b/sw/source/core/inc/DocumentTimerManager.hxx
+@@ -69,6 +69,8 @@
+ 
+     IdleJob GetNextIdleJob() const;
+ 
++    void StartSoon();
++
+     SwDoc& m_rDoc;
+ 
+     sal_uInt32 m_nIdleBlockCount; ///< Don't run the Idle, if > 0
+
+--- a/sw/source/core/inc/layact.hxx
++++ b/sw/source/core/inc/layact.hxx
+@@ -24,8 +24,10 @@
+ #include <vcl/inputtypes.hxx>
+ #include <tools/color.hxx>
+ 
++#include <chrono>
+ #include <ctime>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include <swrect.hxx>
+@@ -210,6 +212,10 @@
+     SwContentNode *m_pContentNode;    // The current cursor position is saved here
+     sal_Int32  m_nTextPos;
+     bool        m_bPageValid;     // Were we able to evaluate everything on the whole page?
++    /// Quillnest: when the work on the pages that nobody sees has to stop, so that a key does not
++    /// wait until a long document is done. The next idle goes on with it.
++    std::optional<std::chrono::steady_clock::time_point> m_oEnd;
++    bool        m_bDidWork = false;  // one paragraph at least, however long the way to it was
+ #ifdef DBG_UTIL
+     bool m_bIndicator;
+ 
+
+--- a/sw/source/core/layout/layact.cxx
++++ b/sw/source/core/layout/layact.cxx
+@@ -2144,6 +2144,9 @@
+ 
+     if( bProcess )
+     {
++        if (m_oEnd && m_bDidWork && std::chrono::steady_clock::now() > *m_oEnd)
++            return true;
++        m_bDidWork = m_oEnd.has_value();
+         assert(pTextNode);
+         SwViewShell &rSh = m_pImp->GetShell();
+         if( COMPLETE_STRING == m_nTextPos )
+@@ -2549,6 +2552,8 @@
+ 
+         if (!bInterrupt)
+         {
++            if (comphelper::LibreOfficeKit::isActive())
++                m_oEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+             if (!DoIdleJob(IdleJobType::WORD_COUNT, IdleJobArea::ALL))
+                 if (!DoIdleJob(IdleJobType::SMART_TAGS, IdleJobArea::ALL))
+                     if (!DoIdleJob(IdleJobType::ONLINE_SPELLING, IdleJobArea::ALL))
+
+--- a/sw/source/uibase/uno/unotxdoc.cxx
++++ b/sw/source/uibase/uno/unotxdoc.cxx
+@@ -3973,6 +3973,10 @@
+     // document needs to be adjusted
+     pViewShell->GetLayout()->CheckViewLayout( pViewShell->GetViewOptions(), nullptr );
+ 
++    // Quillnest: the spelling is looked at soon after opening, not with the first key.
++    if (aViewOption.IsOnlineSpell())
++        pViewShell->GetLayout()->SetIdleFlags();
++
+     // Disable map mode, so that it's possible to send mouse event coordinates
+     // directly in twips.
+     SwEditWin& rEditWin = m_pDocShell->GetView()->GetEditWin();

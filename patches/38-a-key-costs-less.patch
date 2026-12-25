@@ -1,0 +1,101 @@
+A key costs less in long paragraphs and in long documents.
+
+After every key the engine looked at the spelling of the whole rest of the paragraph; now of some words more than what has changed. It
+went through all paragraphs of the document for signed ones, also when none can be signed. And for every piece that is drawn it applied
+all its view options twice to change the scale of its window; now it changes the scale alone.
+
+The accessibility check tells words as they are read, with the number of a caption in place of the field's mark.
+
+--- a/sw/source/core/edit/edfcol.cxx
++++ b/sw/source/core/edit/edfcol.cxx
+@@ -1880,6 +1880,9 @@
+     if (!xParagraphs.is())
+         return;
+     uno::Sequence<uno::Reference<css::rdf::XURI>> aGraphNames = SwRDFHelper::getGraphNames(pDocShell->GetBaseModel(), MetaNS);
++    // Quillnest: without them no paragraph is signed, and this runs after every key.
++    if (!aGraphNames.hasElements())
++        return;
+     while (xParagraphs->hasMoreElements())
+     {
+         uno::Reference<text::XTextContent> xParagraph(xParagraphs->nextElement(), uno::UNO_QUERY);
+
+--- a/sw/source/core/txtnode/txtedt.cxx
++++ b/sw/source/core/txtnode/txtedt.cxx
+@@ -1371,7 +1371,13 @@
+         nBegin = pNode->GetWrong()->GetBeginInv();
+         if( COMPLETE_STRING != nBegin )
+         {
+-            nEnd = std::max(pNode->GetWrong()->GetEndInv(), pNode->GetText().getLength());
++            // Quillnest: not the whole rest of a long paragraph for every key. Some words more than
++            // what has changed, because pairs of words are looked at too, up to the end of a word.
++            const sal_Int32 nLen = pNode->GetText().getLength();
++            const sal_Int32 nInv = std::max(nBegin, pNode->GetWrong()->GetEndInv());
++            nEnd = nInv < nLen - 64 ? pNode->GetText().indexOf(' ', nInv + 64) : nLen;
++            if (nEnd < 0)
++                nEnd = nLen;
+         }
+ 
+         // get word around nBegin, we start at nBegin - 1
+
+--- a/sw/source/core/view/viewsh.cxx
++++ b/sw/source/core/view/viewsh.cxx
+@@ -2185,13 +2185,29 @@
+ 
+     // Update scaling of SwEditWin and its sub-widgets, needed for comments.
+     sal_uInt16 nOldZoomValue = 0;
++    // Quillnest: for every piece that is drawn all options were applied twice to all views. Where the words
++    // are not measured by the window, another zoom changes nothing but the window's scale.
++    const bool bOnlyScale = comphelper::LibreOfficeKit::isActive() && !IsPreview()
++        && (!mpOpt->getBrowseMode() || mpOpt->IsPrtFormat()) && !mpOpt->IsWhitespaceHidden();
++    auto const zoomTo = [this, bOnlyScale](sal_uInt16 nZoom)
++    {
++        if (!bOnlyScale)
++        {
++            SwViewOption aOption(*GetViewOptions());
++            aOption.SetZoom(nZoom);
++            ApplyViewOptions(aOption);
++            return;
++        }
++        mpOpt->SetZoom(nZoom);
++        MapMode aMode(GetWin()->GetMapMode());
++        aMode.SetScaleX(double(nZoom) / 100);
++        aMode.SetScaleY(double(nZoom) / 100);
++        GetWin()->SetMapMode(aMode);
++    };
+     if (GetWin() && GetWin()->GetMapMode().GetScaleX() != scaleX)
+     {
+-        double fScale = scaleX;
+-        SwViewOption aOption(*GetViewOptions());
+-        nOldZoomValue = aOption.GetZoom();
+-        aOption.SetZoom(fScale * 100);
+-        ApplyViewOptions(aOption);
++        nOldZoomValue = GetViewOptions()->GetZoom();
++        zoomTo(scaleX * 100);
+         // Make sure the map mode (disabled in SwXTextDocument::initializeForTiledRendering()) is still disabled.
+         GetWin()->EnableMapMode(false);
+     }
+@@ -2230,9 +2246,7 @@
+     // for passing the correct mouse position to an edited chart (if any).
+     if (nOldZoomValue !=0)
+     {
+-        SwViewOption aOption(*GetViewOptions());
+-        aOption.SetZoom(nOldZoomValue);
+-        ApplyViewOptions(aOption);
++        zoomTo(nOldZoomValue);
+ 
+         // Changing the zoom value doesn't always trigger the updating of
+         // the client ole object area, so we call it directly.
+
+--- a/sw/source/uibase/quillnest/review.cxx
++++ b/sw/source/uibase/quillnest/review.cxx
+@@ -219,7 +219,9 @@
+         {
+             if (const SwTextNode* pText = pOurs->getNode() ? pOurs->getNode()->GetTextNode() : nullptr)
+             {
+-                rAnswer.put("text", pText->GetText().copy(0, std::min<sal_Int32>(80, pText->GetText().getLength())));
++                // As it is read on the page: a field holds a mark in the text of the file.
++                const OUString aShown = pText->GetExpandText(rDesk.rWriter.GetLayout());
++                rAnswer.put("text", aShown.copy(0, std::min<sal_Int32>(80, aShown.getLength())));
+                 rAnswer.put("node", sal_Int32(pText->GetIndex().get()));
+                 rAnswer.put("start", pOurs->getStart());
+                 rAnswer.put("end", pOurs->getEnd());
