@@ -1,0 +1,554 @@
+The title, the legend, the labels and the plot of a chart from an Office file stand where Office puts them: at fixed
+distances in points, measured in pages of Word, Excel and PowerPoint. A chart without a series has no title of its own.
+An axis with the format General follows the cells.
+
+--- a/chart2/inc/ChartModel.hxx
++++ b/chart2/inc/ChartModel.hxx
+@@ -520,6 +520,10 @@
+ 
+     void triggerRangeHighlighting();
+ 
++    /** Quillnest: the chart came out of a file of Microsoft Office, so its parts
++        get the distances they have there. */
++    bool isOfficeLayout() const;
++
+     bool isIncludeHiddenCells();
+     bool setIncludeHiddenCells( bool bIncludeHiddenCells );
+ 
+--- a/chart2/source/model/main/ChartModel.cxx
++++ b/chart2/source/model/main/ChartModel.cxx
+@@ -228,6 +228,11 @@
+         }
+ #endif
+         xListener.clear();
++
++        // the mark of Office's distances is a property of the document
++        uno::Reference<util::XCloneable> xProperties(rOther.m_xDocumentProperties, uno::UNO_QUERY);
++        if (xProperties.is() && rOther.isOfficeLayout())
++            m_xDocumentProperties.set(xProperties->createClone(), uno::UNO_QUERY);
+     }
+     osl_atomic_decrement(&m_refCount);
+ }
+@@ -1470,6 +1475,17 @@
+     return bIncluded;
+ }
+ 
++bool ChartModel::isOfficeLayout() const
++{
++    // A property of the document, because it is kept when an embedded chart is
++    // written to its storage and read again.
++    if (!m_xDocumentProperties.is())
++        return false;
++    uno::Reference<beans::XPropertySet> xProps(
++        m_xDocumentProperties->getUserDefinedProperties(), uno::UNO_QUERY);
++    return xProps.is() && xProps->getPropertySetInfo()->hasPropertyByName(u"OfficeLayout"_ustr);
++}
++
+ bool ChartModel::setIncludeHiddenCells( bool bIncludeHiddenCells )
+ {
+     bool bChanged = false;
+--- a/chart2/source/view/axes/Tickmarks.cxx
++++ b/chart2/source/view/axes/Tickmarks.cxx
+@@ -20,6 +20,7 @@
+ #include "Tickmarks.hxx"
+ #include "Tickmarks_Equidistant.hxx"
+ #include "Tickmarks_Dates.hxx"
++#include <OfficeLayout.hxx>
+ #include <ViewDefines.hxx>
+ #include "VAxisProperties.hxx"
+ #include <osl/diagnose.h>
+@@ -285,7 +286,19 @@
+     if (rAxisProperties.maLabelAlignment.mfInnerTickDirection != rAxisProperties.maLabelAlignment.mfLabelDirection)
+         aOrthoLabelDirection*=-1.0;
+     aOrthoLabelDirection.normalize();
+-    if( bIncludeSpaceBetweenTickAndText )
++    if (bIncludeSpaceBetweenTickAndText && rAxisProperties.m_fOfficeLabelSize > 0.0)
++    {
++        // Quillnest: in Office the size of the text alone gives the distance,
++        // and the labels beside an axis stand a little higher than its marks
++        const bool bBeside = std::abs(aOrthoLabelDirection.getX()) > std::abs(aOrthoLabelDirection.getY());
++        const double fDistance = rAxisProperties.m_fOfficeLabelSize
++            * (bBeside ? officelayout::VALUE_LABEL_TO_AXIS : officelayout::CATEGORY_LABEL_TO_AXIS);
++        aLabelDirection = aOrthoLabelDirection * std::max(fDistance, aLabelDirection.getLength());
++        if (bBeside)
++            aLabelDirection.setY(aLabelDirection.getY()
++                                 - rAxisProperties.m_fOfficeLabelSize * officelayout::VALUE_LABEL_RAISED);
++    }
++    else if( bIncludeSpaceBetweenTickAndText )
+         aLabelDirection += aOrthoLabelDirection*AXIS2D_TICKLABELSPACING;
+     if( bFarAwayLabels && bIncludeFarAwayDistanceIfSo )
+         aLabelDirection += m_aAxisLineToLabelLineShift;
+--- a/chart2/source/view/axes/VAxisProperties.hxx
++++ b/chart2/source/view/axes/VAxisProperties.hxx
+@@ -141,6 +141,9 @@
+ 
+     bool                                m_bLimitSpaceForLabels;
+ 
++    /// Quillnest: height of the labels' font in 1/100 mm in a chart of Office, else 0
++    double                              m_fOfficeLabelSize = 0.0;
++
+     rtl::Reference<::chart::DataTable> m_xDataTableModel;
+ 
+     //methods:
+--- a/chart2/source/view/axes/VCartesianCoordinateSystem.cxx
++++ b/chart2/source/view/axes/VCartesianCoordinateSystem.cxx
+@@ -26,6 +26,7 @@
+ #include <Diagram.hxx>
+ #include <AxisHelper.hxx>
+ #include <cppuhelper/implbase.hxx>
++#include <o3tl/unit_conversion.hxx>
+ #include <ChartModel.hxx>
+ #include <com/sun/star/chart2/data/XTextualDataSequence.hpp>
+ #include <com/sun/star/chart2/AxisType.hpp>
+@@ -138,6 +139,12 @@
+             aAxisProperties.m_bSwapXAndY = bSwapXAndY;
+             aAxisProperties.m_bIsMainAxis = (nAxisIndex==0);
+             aAxisProperties.m_bLimitSpaceForLabels = bLimitSpaceForLabels;
++            if (xChartDoc->isOfficeLayout())
++            {
++                float fHeight = 0.0;
++                xAxis->getPropertyValue(u"CharHeight"_ustr) >>= fHeight;
++                aAxisProperties.m_fOfficeLabelSize = o3tl::convert(fHeight, o3tl::Length::pt, o3tl::Length::mm100);
++            }
+             rtl::Reference< Axis > xCrossingMainAxis = AxisHelper::getCrossingMainAxis( xAxis, m_xCooSysModel );
+             if( xCrossingMainAxis.is() )
+             {
+--- /dev/null
++++ b/chart2/source/view/inc/OfficeLayout.hxx
+@@ -0,0 +1,47 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++#pragma once
++
++#include <sal/types.h>
++
++// Quillnest: the distances in a chart of Microsoft Office, measured in PDFs of
++// Word, Excel and PowerPoint. They are the same in charts of every size. Those
++// to text count from the line of text, without the inset of the shape around it.
++namespace chart::officelayout
++{
++constexpr sal_Int32 fromPoints(double fPoints)
++{
++    return static_cast<sal_Int32>(fPoints * 2540.0 / 72.0 + 0.5);
++}
++
++// from the edge of the chart
++constexpr sal_Int32 EDGE_TITLE = fromPoints(7.55);
++constexpr sal_Int32 EDGE_AXIS_TITLE = fromPoints(12.5);
++constexpr sal_Int32 EDGE_LEGEND = fromPoints(9.45);
++constexpr sal_Int32 EDGE_LEGEND_SIDE = fromPoints(9.9);
++constexpr sal_Int32 EDGE_LABELS_LEFT = fromPoints(6.5);
++constexpr sal_Int32 EDGE_LABELS_TOP = fromPoints(4.7);
++constexpr sal_Int32 EDGE_LABELS_RIGHT = fromPoints(11.0);
++constexpr sal_Int32 EDGE_LABELS_BOTTOM = fromPoints(6.5);
++
++// between two parts
++constexpr sal_Int32 TITLE_TO_LABELS = fromPoints(6.2);
++constexpr sal_Int32 AXIS_TITLE_TO_LABELS = fromPoints(3.0);
++constexpr sal_Int32 LEGEND_TO_LABELS = fromPoints(8.85);
++constexpr sal_Int32 LEGEND_TO_PLOT = fromPoints(16.0);
++
++// in heights of the font
++constexpr double VALUE_LABEL_TO_AXIS = 0.928;
++constexpr double CATEGORY_LABEL_TO_AXIS = 0.637;
++constexpr double VALUE_LABEL_RAISED = 0.05;
++constexpr double LEGEND_SYMBOL = 0.55;
++constexpr double LEGEND_SYMBOL_TO_TEXT = 0.248;
++constexpr double LEGEND_BETWEEN_ENTRIES = 0.935;
++constexpr double LEGEND_ROW_SHIFT = 0.38;
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/chart2/source/view/main/ChartView.cxx
++++ b/chart2/source/view/main/ChartView.cxx
+@@ -28,6 +28,7 @@
+ #include <DataSeries.hxx>
+ #include <NumberFormatterWrapper.hxx>
+ #include <VDiagram.hxx>
++#include <OfficeLayout.hxx>
+ #include "VTitle.hxx"
+ #include "VButton.hxx"
+ #include <ShapeFactory.hxx>
+@@ -919,7 +920,8 @@
+ constexpr sal_Int32 constPageLayoutFixedDistance = 350;
+ 
+ bool getAvailablePosAndSizeForDiagram(
+-    CreateShapeParam2D& rParam, const awt::Size & rPageSize, rtl::Reference<Diagram> const& xDiagram)
++    CreateShapeParam2D& rParam, const awt::Size & rPageSize, rtl::Reference<Diagram> const& xDiagram,
++    bool bOfficeLayout)
+ {
+     rParam.mbUseFixedInnerSize = false;
+ 
+@@ -938,10 +940,42 @@
+         nYDistance = constPageLayoutFixedDistance;
+     }
+ 
+-    rParam.maRemainingSpace.X += nXDistance;
+-    rParam.maRemainingSpace.Width -= 2*nXDistance;
+-    rParam.maRemainingSpace.Y += nYDistance;
+-    rParam.maRemainingSpace.Height -= 2*nYDistance;
++    if (bOfficeLayout)
++    {
++        // a title or a legend has already left its distance
++        awt::Rectangle& rSpace = rParam.maRemainingSpace;
++        const sal_Int32 nLeft = rSpace.X <= 0 ? officelayout::EDGE_LABELS_LEFT : 0;
++        const sal_Int32 nTop = rSpace.Y <= 0 ? officelayout::EDGE_LABELS_TOP : 0;
++        const sal_Int32 nRight = rSpace.X + rSpace.Width >= rPageSize.Width ? officelayout::EDGE_LABELS_RIGHT : 0;
++        const sal_Int32 nBottom = rSpace.Y + rSpace.Height >= rPageSize.Height ? officelayout::EDGE_LABELS_BOTTOM : 0;
++        rSpace.X += nLeft;
++        rSpace.Width -= nLeft + nRight;
++        rSpace.Y += nTop;
++        rSpace.Height -= nTop + nBottom;
++
++        // Above lying bars Office leaves the room that half a value label takes above standing
++        // ones, although no label stands there.
++        bool bDummy = false;
++        rtl::Reference<Axis> xAxis;
++        if (xDiagram && xDiagram->getVertical(bDummy, bDummy))
++            xAxis = AxisHelper::getAxis(0, true, xDiagram);
++        if (xAxis)
++        {
++            float fHeight = 0.0;
++            xAxis->getPropertyValue(u"CharHeight"_ustr) >>= fHeight;
++            const sal_Int32 nHalfLabel
++                = o3tl::convert(fHeight * 0.61, o3tl::Length::pt, o3tl::Length::mm100);
++            rSpace.Y += nHalfLabel;
++            rSpace.Height -= nHalfLabel;
++        }
++    }
++    else
++    {
++        rParam.maRemainingSpace.X += nXDistance;
++        rParam.maRemainingSpace.Width -= 2*nXDistance;
++        rParam.maRemainingSpace.Y += nYDistance;
++        rParam.maRemainingSpace.Height -= 2*nYDistance;
++    }
+ 
+     bool bPosSizeExcludeAxes = false;
+     if( xDiagram.is() )
+@@ -993,7 +1027,8 @@
+ enum class TitleAlignment { ALIGN_LEFT, ALIGN_TOP, ALIGN_RIGHT, ALIGN_BOTTOM, ALIGN_Z };
+ 
+ void changePositionOfAxisTitle( VTitle* pVTitle, TitleAlignment eAlignment
+-                               , awt::Rectangle const & rDiagramPlusAxesRect, const awt::Size & rPageSize )
++                               , awt::Rectangle const & rDiagramPlusAxesRect, const awt::Size & rPageSize
++                               , bool bOfficeLayout )
+ {
+     if(!pVTitle)
+         return;
+@@ -1002,6 +1037,8 @@
+     awt::Size aTitleSize = pVTitle->getFinalSize();
+     sal_Int32 nYDistance = static_cast<sal_Int32>(rPageSize.Height * constPageLayoutDistancePercentage);
+     sal_Int32 nXDistance = static_cast<sal_Int32>(rPageSize.Width * constPageLayoutDistancePercentage);
++    if (bOfficeLayout)
++        nXDistance = nYDistance = officelayout::AXIS_TITLE_TO_LABELS - pVTitle->getTextInset();
+     switch (eAlignment)
+     {
+     case TitleAlignment::ALIGN_TOP:
+@@ -1102,6 +1139,21 @@
+     awt::Size aTitleUnrotatedSize = apVTitle->getUnrotatedSize();
+     awt::Size aTitleSize = apVTitle->getFinalSize();
+ 
++    // Quillnest: the distances of Office count from the line of text
++    const bool bOfficeLayout = rModel.isOfficeLayout();
++    const sal_Int32 nInset = bOfficeLayout ? apVTitle->getTextInset() : 0;
++    const bool bMainTitle = eType == TitleHelper::MAIN_TITLE || eType == TitleHelper::SUB_TITLE;
++    if (bOfficeLayout)
++    {
++        const bool bAtEdge
++            = eAlignment == TitleAlignment::ALIGN_TOP ? rRemainingSpace.Y <= 0
++            : eAlignment == TitleAlignment::ALIGN_BOTTOM ? rRemainingSpace.Y + rRemainingSpace.Height >= rPageSize.Height
++            : eAlignment == TitleAlignment::ALIGN_LEFT ? rRemainingSpace.X <= 0
++            : rRemainingSpace.X + rRemainingSpace.Width >= rPageSize.Width;
++        nXDistance = nYDistance
++            = (!bAtEdge ? 0 : bMainTitle ? officelayout::EDGE_TITLE : officelayout::EDGE_AXIS_TITLE) - nInset;
++    }
++
+     //position
+     rbAutoPosition = true;
+     awt::Point aNewPosition(0,0);
+@@ -1160,6 +1212,14 @@
+     }
+     apVTitle->changePosition( aNewPosition );
+ 
++    if (bOfficeLayout)
++    {
++        const sal_Int32 nToLabels
++            = (bMainTitle ? officelayout::TITLE_TO_LABELS : officelayout::AXIS_TITLE_TO_LABELS) - nInset;
++        nXDistance += nToLabels;
++        nYDistance += nToLabels;
++    }
++
+     //remaining space
+     switch( eAlignment )
+     {
+@@ -1974,7 +2034,8 @@
+     bool bDummy = false;
+     bool bIsVertical = xDiagram && xDiagram->getVertical(bDummy, bDummy);
+ 
+-    if (getAvailablePosAndSizeForDiagram(aParam, rPageSize, xDiagram))
++    const bool bOfficeLayout = mrChartModel.isOfficeLayout();
++    if (getAvailablePosAndSizeForDiagram(aParam, rPageSize, xDiagram, bOfficeLayout))
+     {
+         awt::Rectangle aUsedOuterRect = impl_createDiagramAndContent(aParam, rPageSize);
+ 
+@@ -1987,15 +2048,15 @@
+         //correct axis title position
+         awt::Rectangle aDiagramPlusAxesRect( aUsedOuterRect );
+         if (aParam.mbAutoPosTitleX)
+-            changePositionOfAxisTitle(aParam.mpVTitleX.get(), TitleAlignment::ALIGN_BOTTOM, aDiagramPlusAxesRect, rPageSize);
++            changePositionOfAxisTitle(aParam.mpVTitleX.get(), TitleAlignment::ALIGN_BOTTOM, aDiagramPlusAxesRect, rPageSize, bOfficeLayout);
+         if (aParam.mbAutoPosTitleY)
+-            changePositionOfAxisTitle(aParam.mpVTitleY.get(), TitleAlignment::ALIGN_LEFT, aDiagramPlusAxesRect, rPageSize);
++            changePositionOfAxisTitle(aParam.mpVTitleY.get(), TitleAlignment::ALIGN_LEFT, aDiagramPlusAxesRect, rPageSize, bOfficeLayout);
+         if (aParam.mbAutoPosTitleZ)
+-            changePositionOfAxisTitle(aParam.mpVTitleZ.get(), TitleAlignment::ALIGN_Z, aDiagramPlusAxesRect, rPageSize);
++            changePositionOfAxisTitle(aParam.mpVTitleZ.get(), TitleAlignment::ALIGN_Z, aDiagramPlusAxesRect, rPageSize, bOfficeLayout);
+         if (aParam.mbAutoPosSecondTitleX)
+-            changePositionOfAxisTitle(aParam.mpVTitleSecondX.get(), bIsVertical? TitleAlignment::ALIGN_RIGHT : TitleAlignment::ALIGN_TOP, aDiagramPlusAxesRect, rPageSize);
++            changePositionOfAxisTitle(aParam.mpVTitleSecondX.get(), bIsVertical? TitleAlignment::ALIGN_RIGHT : TitleAlignment::ALIGN_TOP, aDiagramPlusAxesRect, rPageSize, bOfficeLayout);
+         if (aParam.mbAutoPosSecondTitleY)
+-            changePositionOfAxisTitle(aParam.mpVTitleSecondY.get(), bIsVertical? TitleAlignment::ALIGN_TOP : TitleAlignment::ALIGN_RIGHT, aDiagramPlusAxesRect, rPageSize);
++            changePositionOfAxisTitle(aParam.mpVTitleSecondY.get(), bIsVertical? TitleAlignment::ALIGN_TOP : TitleAlignment::ALIGN_RIGHT, aDiagramPlusAxesRect, rPageSize, bOfficeLayout);
+     }
+ 
+     //cleanup: remove all empty group shapes to avoid grey border lines:
+--- a/chart2/source/view/main/VLegend.cxx
++++ b/chart2/source/view/main/VLegend.cxx
+@@ -20,6 +20,7 @@
+ #include "VLegend.hxx"
+ #include "VButton.hxx"
+ #include <Legend.hxx>
++#include <OfficeLayout.hxx>
+ #include <PropertyMapper.hxx>
+ #include <ChartModel.hxx>
+ #include <ObjectIdentifier.hxx>
+@@ -273,7 +274,8 @@
+     sal_Int32 nYStartPosition,
+     const awt::Size& rPageSize,
+     bool bIsPivotChart,
+-    awt::Size& rDefaultLegendSize)
++    awt::Size& rDefaultLegendSize,
++    bool bOfficeLayout)
+ {
+     bool bIsCustomSize = (eExpansion == css::chart::ChartLegendExpansion_CUSTOM);
+     awt::Size aResultingLegendSize(0,0);
+@@ -286,10 +288,14 @@
+     // #i109336# Improve auto positioning in chart
+     sal_Int32 nXPadding = static_cast< sal_Int32 >( std::max( 100.0, fViewFontSize * 0.33 ) );
+     sal_Int32 nXOffset  = static_cast< sal_Int32 >( std::max( 100.0, fViewFontSize * 0.66 ) );
++    if (bOfficeLayout)
++        nXOffset = static_cast<sal_Int32>(fViewFontSize * officelayout::LEGEND_BETWEEN_ENTRIES);
+     sal_Int32 nYPadding = static_cast< sal_Int32 >( std::max( 100.0, fViewFontSize * 0.2 ) );
+     sal_Int32 nYOffset  = static_cast< sal_Int32 >( std::max( 100.0, fViewFontSize * 0.2 ) );
+ 
+-    const sal_Int32 nSymbolToTextDistance = static_cast< sal_Int32 >( std::max( 100.0, fViewFontSize * 0.22 ) );//minimum 1mm
++    const sal_Int32 nSymbolToTextDistance = bOfficeLayout
++        ? static_cast<sal_Int32>(fViewFontSize * officelayout::LEGEND_SYMBOL_TO_TEXT)
++        : static_cast< sal_Int32 >( std::max( 100.0, fViewFontSize * 0.22 ) );//minimum 1mm
+     const sal_Int32 nSymbolPlusDistanceWidth = rMaxSymbolExtent.Width + nSymbolToTextDistance;
+     sal_Int32 nMaxTextWidth = rRemainingSpace.Width - nSymbolPlusDistanceWidth;
+     uno::Any* pFrameWidthAny = PropertyMapper::getValuePointer( rTextProperties.second, rTextProperties.first, u"TextMaximumFrameWidth");
+@@ -571,6 +577,8 @@
+     }
+ 
+     sal_Int32 nCurrentXPos = bSymbolsLeftSide ? nXPadding : -nXPadding;
++    if (bOfficeLayout && bSymbolsLeftSide && eExpansion == css::chart::ChartLegendExpansion_WIDE)
++        nCurrentXPos += static_cast<sal_Int32>(fViewFontSize * officelayout::LEGEND_ROW_SHIFT);
+ 
+     // place entries into column and rows
+     sal_Int32 nMaxYPos = 0;
+@@ -878,6 +886,48 @@
+     return aButtons;
+ }
+ 
++/** Quillnest: the place of a legend in a chart of Office, and the space that is left. */
++awt::Point lcl_placeAsInOffice(awt::Rectangle& rSpace, const awt::Size& rPageSize,
++                               LegendPosition ePos, const awt::Size& rSize, double fFontSize, bool bOverlay)
++{
++    // the empty edge around the entries, see lcl_placeLegendEntries
++    const sal_Int32 nPadX = static_cast<sal_Int32>(std::max(100.0, fFontSize * 0.33));
++    const sal_Int32 nPadY = static_cast<sal_Int32>(std::max(100.0, fFontSize * 0.2));
++    const sal_Int32 nRight = rSpace.X + rSpace.Width;
++    const sal_Int32 nBottom = rSpace.Y + rSpace.Height;
++    awt::Rectangle aLeft(rSpace);
++    awt::Point aPos;
++    switch (ePos)
++    {
++        case LegendPosition_LINE_START:
++            aPos.X = rSpace.X + officelayout::EDGE_LEGEND_SIDE - nPadX;
++            aPos.Y = rSpace.Y + (rSpace.Height - rSize.Height) / 2;
++            aLeft.X = aPos.X + rSize.Width - nPadX + officelayout::LEGEND_TO_PLOT;
++            aLeft.Width = nRight - aLeft.X;
++            break;
++        case LegendPosition_PAGE_START:
++            aPos.X = (rPageSize.Width - rSize.Width) / 2;
++            aPos.Y = rSpace.Y + (rSpace.Y <= 0 ? officelayout::EDGE_TITLE : 0) - nPadY;
++            aLeft.Y = aPos.Y + rSize.Height - nPadY + officelayout::TITLE_TO_LABELS;
++            aLeft.Height = nBottom - aLeft.Y;
++            break;
++        case LegendPosition_PAGE_END:
++            aPos.X = (rPageSize.Width - rSize.Width) / 2;
++            aPos.Y = nBottom - officelayout::EDGE_LEGEND + nPadY - rSize.Height;
++            aLeft.Height = aPos.Y + nPadY - officelayout::LEGEND_TO_LABELS - rSpace.Y;
++            break;
++        case LegendPosition_LINE_END:
++        default:
++            aPos.X = nRight - officelayout::EDGE_LEGEND_SIDE + nPadX - rSize.Width;
++            aPos.Y = rSpace.Y + (rSpace.Height - rSize.Height) / 2;
++            aLeft.Width = aPos.X + nPadX - officelayout::LEGEND_TO_PLOT - rSpace.X;
++            break;
++    }
++    if (!bOverlay)
++        rSpace = aLeft;
++    return aPos;
++}
++
+ } // anonymous namespace
+ 
+ VLegend::VLegend(
+@@ -968,7 +1018,8 @@
+             // create entries
+             double fViewFontSize = lcl_CalcViewFontSize( m_xLegend, rPageSize );//todo
+             // #i109336# Improve auto positioning in chart
+-            sal_Int32 nSymbolHeight = static_cast< sal_Int32 >( fViewFontSize * 0.6  );
++            sal_Int32 nSymbolHeight = static_cast< sal_Int32 >(
++                fViewFontSize * (mrModel.isOfficeLayout() ? officelayout::LEGEND_SYMBOL : 0.6) );
+             sal_Int32 nSymbolWidth = nSymbolHeight;
+ 
+             for (LegendEntryProvider* pLegendEntryProvider : m_aLegendEntryProviderList)
+@@ -1022,7 +1073,8 @@
+                 // place the legend entries
+                 aLegendSize = lcl_placeLegendEntries(aViewEntries, eExpansion, bSymbolsLeftSide, fViewFontSize,
+                                                      aMaxSymbolExtent, aTextProperties, xLegendContainer,
+-                                                     aLegendSize, nUsedButtonHeight, rPageSize, bIsPivotChart, rDefaultLegendSize);
++                                                     aLegendSize, nUsedButtonHeight, rPageSize, bIsPivotChart, rDefaultLegendSize,
++                                                     mrModel.isOfficeLayout());
+ 
+                 uno::Reference<beans::XPropertySet> xModelPage(mrModel.getPageBackground());
+ 
+@@ -1075,7 +1127,12 @@
+         bool bOverlay = false;
+         m_xLegend->getPropertyValue(u"Overlay"_ustr) >>= bOverlay;
+         //calculate position
+-        if( bAutoPosition )
++        if (bAutoPosition && mrModel.isOfficeLayout() && ePos != LegendPosition::LegendPosition_MAKE_FIXED_SIZE)
++        {
++            m_xShape->setPosition(lcl_placeAsInOffice(rOutAvailableSpace, rPageSize, ePos, aLegendSize,
++                                                      lcl_CalcViewFontSize(m_xLegend, rPageSize), bOverlay));
++        }
++        else if( bAutoPosition )
+         {
+             // auto position: relative to remaining space
+             aRelativePosition = lcl_getDefaultPosition( ePos, rOutAvailableSpace, rPageSize );
+--- a/chart2/source/view/main/VTitle.cxx
++++ b/chart2/source/view/main/VTitle.cxx
+@@ -70,6 +70,14 @@
+          *m_xShape, m_fRotationAngleDegree );
+ }
+ 
++sal_Int32 VTitle::getTextInset() const
++{
++    sal_Int32 nInset = 0;
++    if (m_xShape.is())
++        m_xShape->SvxShape::getPropertyValue(u"TextUpperDistance"_ustr) >>= nInset;
++    return nInset;
++}
++
+ void VTitle::changePosition( const awt::Point& rPos )
+ {
+     if(!m_xShape.is())
+--- a/chart2/source/view/main/VTitle.hxx
++++ b/chart2/source/view/main/VTitle.hxx
+@@ -49,6 +49,9 @@
+ 
+     double getRotationAnglePi() const;
+     css::awt::Size getUnrotatedSize() const;
++    /// Quillnest: how far the text is from the edge of its shape, above and below
++    sal_Int32 getTextInset() const;
++
+     css::awt::Size getFinalSize() const;
+     void    changePosition( const css::awt::Point& rPos );
+     static bool isVisible(
+--- a/oox/source/drawingml/chart/chartspaceconverter.cxx
++++ b/oox/source/drawingml/chart/chartspaceconverter.cxx
+@@ -19,6 +19,9 @@
+ 
+ #include <drawingml/chart/chartspaceconverter.hxx>
+ 
++#include <algorithm>
++
++#include <com/sun/star/beans/PropertyAttribute.hpp>
+ #include <com/sun/star/chart/MissingValueTreatment.hpp>
+ #include <com/sun/star/chart/XChartDocument.hpp>
+ #include <com/sun/star/chart2/XChartDocument.hpp>
+@@ -27,8 +30,10 @@
+ #include <com/sun/star/chart2/XCoordinateSystemContainer.hpp>
+ #include <com/sun/star/chart2/XDataSeriesContainer.hpp>
+ #include <com/sun/star/chart2/XTitled.hpp>
++#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+ #include <com/sun/star/drawing/XDrawPageSupplier.hpp>
+ #include <com/sun/star/util/DateTime.hpp>
++#include <comphelper/diagnose_ex.hxx>
+ #include <oox/core/xmlfilterbase.hxx>
+ #include <oox/drawingml/chart/chartconverter.hxx>
+ #include <oox/token/properties.hxx>
+@@ -37,6 +42,7 @@
+ #include <drawingml/chart/chartspacemodel.hxx>
+ #include <drawingml/chart/plotareaconverter.hxx>
+ #include <drawingml/chart/titleconverter.hxx>
++#include <drawingml/chart/typegroupmodel.hxx>
+ #include <ooxresid.hxx>
+ #include <strings.hrc>
+ #include <drawingml/textbody.hxx>
+@@ -197,7 +203,12 @@
+                 && mrModel.mxTitle->mxText->mxTextBody.is()
+                 && mrModel.mxTitle->mxText->mxTextBody->isEmpty();
+ 
+-            if (aAutoTitle.isEmpty() && !bShowEmptyTitle && !bEmptyRichText)
++            // a chart without any series shows no title of its own in Office
++            const bool bHasSeries = std::any_of(
++                mrModel.mxPlotArea->maTypeGroups.begin(), mrModel.mxPlotArea->maTypeGroups.end(),
++                [](const auto& rxTypeGroup) { return rxTypeGroup && !rxTypeGroup->maSeries.empty(); });
++
++            if (aAutoTitle.isEmpty() && !bShowEmptyTitle && !bEmptyRichText && bHasSeries)
+                 aAutoTitle = OoxResId(STR_DIAGRAM_TITLE);
+             Reference< XTitled > xTitled( getChartDocument(), UNO_QUERY_THROW );
+             TitleConverter aTitleConv( *this, mrModel.mxTitle.getOrCreate() );
+@@ -251,6 +262,18 @@
+         }
+     }
+ 
++    // Quillnest: chart2 gives the parts the distances they have in Office
++    try
++    {
++        Reference<document::XDocumentPropertiesSupplier> xSupplier(getChartDocument(), UNO_QUERY_THROW);
++        xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
++            u"OfficeLayout"_ustr, beans::PropertyAttribute::REMOVABLE, Any(true));
++    }
++    catch (const Exception&)
++    {
++        TOOLS_WARN_EXCEPTION("oox", "no mark for the layout of the chart");
++    }
++
+     /*  Following all conversions needing the old Chart1 API that involves full
+         initialization of the chart view. */
+     namespace cssc = css::chart;
+--- a/oox/source/drawingml/chart/objectformatter.cxx
++++ b/oox/source/drawingml/chart/objectformatter.cxx
+@@ -1144,7 +1144,10 @@
+     if (!bAxis)
+         rPropSet.setProperty(PROP_LinkNumberFormatToSource, Any(rNumberFormat.mbSourceLinked));
+     else
+-        rPropSet.setProperty(PROP_LinkNumberFormatToSource, Any(rNumberFormat.maFormatCode.isEmpty()));
++        // Quillnest: "General" that follows the cells stands for their format, as in
++        // the files of programs that write a chart without looking at its cells
++        rPropSet.setProperty(PROP_LinkNumberFormatToSource,
++            Any(rNumberFormat.maFormatCode.isEmpty() || (bGeneral && rNumberFormat.mbSourceLinked)));
+ }
+ 
+ void ObjectFormatter::convertAutomaticFill( PropertySet& rPropSet, ObjectType eObjType, sal_Int32 nSeriesIdx )

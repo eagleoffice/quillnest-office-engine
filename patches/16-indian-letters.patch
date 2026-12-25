@@ -1,0 +1,81 @@
+Indian letters without a font of their own are those of Nirmala UI in Office. Our Noto letters stand in for them at its size;
+Malayalam came out a fifth too small.
+
+--- a/vcl/source/font/fontcache.cxx
++++ b/vcl/source/font/fontcache.cxx
+@@ -19,6 +19,9 @@
+ 
+ #include <sal/config.h>
+ 
++#include <cmath>
++#include <string_view>
++
+ #include <sal/log.hxx>
+ 
+ #include <font/PhysicalFontCollection.hxx>
+@@ -214,6 +217,25 @@
+     return pFontInstance;
+ }
+ 
++namespace
++{
++// Quillnest: letters of India that a font lacks come from Nirmala UI in Windows.
++// Ours are drawn smaller at the same size, most of all those of Malayalam, so
++// they get the height and the width that Word gives them. Measured in its PDFs.
++struct SizeOfStandIn
++{
++    std::u16string_view aFamily;
++    double fHeight;
++    double fWidth;
++};
++
++constexpr SizeOfStandIn aSizesOfStandIns[] = {
++    { u"Noto Sans Devanagari", 1.19, 1.047 },
++    { u"Noto Sans Malayalam", 1.28, 1.135 },
++    { u"Noto Sans Tamil", 1.07, 1.04 },
++};
++}
++
+ rtl::Reference<LogicalFontInstance> ImplFontCache::GetGlyphFallbackFont( PhysicalFontCollection const * pFontCollection,
+     vcl::font::FontSelectPattern& rFontSelData, LogicalFontInstance* pFontInstance, int nFallbackLevel, OUString& rMissingCodes )
+ {
+@@ -243,6 +265,24 @@
+         rFontSelData.SetFamilyName( pFallbackData->GetFamilyName() );
+         // clear the cached normalized name
+         rFontSelData.maSearchName.clear();
++
++        for (const SizeOfStandIn& rSize : aSizesOfStandIns)
++        {
++            if (!pFallbackData->GetFamilyName().equalsIgnoreAsciiCase(rSize.aFamily))
++                continue;
++            // a pattern of its own: the next level starts from the size that was asked for
++            vcl::font::FontSelectPattern aSized(rFontSelData);
++#ifdef _WIN32
++            // counts in average letters there, 0 keeps the shape of the letters
++            aSized.mnWidth = static_cast<int>(std::lround(aSized.mnWidth * rSize.fWidth));
++#else
++            const double fWidth = aSized.mnWidth ? aSized.mnWidth : aSized.mnHeight;
++            aSized.mnWidth = static_cast<int>(std::lround(fWidth * rSize.fWidth));
++#endif
++            aSized.mnHeight = static_cast<int>(std::lround(aSized.mnHeight * rSize.fHeight));
++            aSized.mfExactHeight = static_cast<float>(aSized.mfExactHeight * rSize.fHeight);
++            return GetFontInstance(pFontCollection, aSized);
++        }
+     }
+ 
+     rtl::Reference<LogicalFontInstance> pFallbackFont = GetFontInstance( pFontCollection, rFontSelData );
+--- a/sw/source/writerfilter/dmapper/ThemeHandler.cxx
++++ b/sw/source/writerfilter/dmapper/ThemeHandler.cxx
+@@ -415,6 +415,12 @@
+     if (!aSupplementalTypeFace.isEmpty())
+         return aSupplementalTypeFace;
+     OUString aTypeFace = resolveMajorMinorTypeFace(rFontScheme, id);
++    // Quillnest: a theme without a font for complex scripts, in a file that names
++    // no such language. Word takes Nirmala UI for the letters of India there, and
++    // its lines are higher than those of our default font.
++    if (aTypeFace.isEmpty() && maThemeFontLangBidi.isEmpty()
++        && (id == NS_ooxml::LN_Value_ST_Theme_majorBidi || id == NS_ooxml::LN_Value_ST_Theme_minorBidi))
++        return u"Nirmala UI"_ustr;
+     return aTypeFace;
+ }
+ 

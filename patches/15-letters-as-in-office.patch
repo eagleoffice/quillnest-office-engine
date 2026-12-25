@@ -1,0 +1,139 @@
+Letters are not joined (fi, ti) unless asked for, as in Office. In a PDF the letters of a line no longer drift by rounding.
+Lines have the height of the font that the file names, also when another font stands in for it.
+
+--- a/vcl/source/gdi/CommonSalLayout.cxx
++++ b/vcl/source/gdi/CommonSalLayout.cxx
+@@ -462,6 +462,14 @@
+ 
+     ParseFeatures(rFontSelData.maTargetName);
+ 
++    // Quillnest: Word, Excel and PowerPoint join no letters of Latin, Greek and Cyrillic, unless the text asks for it.
++    // A feature in the name of the font comes later in the list and wins.
++    std::vector<hb_feature_t> aApartFeatures{
++        { HB_TAG('l','i','g','a'), 0, 0, static_cast<unsigned int>(-1) },
++        { HB_TAG('c','l','i','g'), 0, 0, static_cast<unsigned int>(-1) },
++        { HB_TAG('c','a','l','t'), 0, 0, static_cast<unsigned int>(-1) } };
++    aApartFeatures.insert(aApartFeatures.end(), maFeatures.begin(), maFeatures.end());
++
+     double nXScale = 0;
+     double nYScale = 0;
+     GetFont().GetScale(&nXScale, &nYScale);
+@@ -588,6 +596,10 @@
+             hb_buffer_set_direction(pHbBuffer, aSubRun.maDirection);
+             hb_buffer_set_script(pHbBuffer, aSubRun.maScript);
+ 
++            const bool bApart = aSubRun.maScript == HB_SCRIPT_LATIN || aSubRun.maScript == HB_SCRIPT_GREEK
++                || aSubRun.maScript == HB_SCRIPT_CYRILLIC || aSubRun.maScript == HB_SCRIPT_COMMON;
++            const std::vector<hb_feature_t>& rFeatures = bApart ? aApartFeatures : maFeatures;
++
+             hb_language_t oHbLanguage = nullptr;
+             if (!msLanguage.isEmpty())
+             {
+@@ -610,14 +622,14 @@
+             // The shapers that we want HarfBuzz to use, in the order of
+             // preference.
+             const char*const pHbShapers[] = { "graphite2", "ot", "fallback", nullptr };
+-            if (!hb_shape_full(pHbFont, pHbBuffer, maFeatures.data(), maFeatures.size(), pHbShapers))
++            if (!hb_shape_full(pHbFont, pHbBuffer, rFeatures.data(), rFeatures.size(), pHbShapers))
+             {
+                 SAL_WARN("vcl.harfbuzz", "hb_shape_full failed");
+                 hb_buffer_set_length(pHbBuffer, 0);
+             }
+ 
+             // Populate glyph cluster remapping data
+-            stClusterMapper.ShapeSubRun(pStr, nLength, aSubRun, pHbFont, maFeatures, oHbLanguage);
++            stClusterMapper.ShapeSubRun(pStr, nLength, aSubRun, pHbFont, rFeatures, oHbLanguage);
+ 
+             int nRunGlyphCount = hb_buffer_get_length(pHbBuffer);
+             hb_glyph_info_t *pHbGlyphInfos = hb_buffer_get_glyph_infos(pHbBuffer, nullptr);
+--- a/vcl/source/pdf/pdfwriter_impl.cxx
++++ b/vcl/source/pdf/pdfwriter_impl.cxx
+@@ -5812,20 +5812,24 @@
+ 
+         aMat.invert();
+         bool bNeedKern = false;
++        // Quillnest: where a reader of the PDF is, in thousandths of the font. Each glyph is brought to its own place from
++        // there. Rounding every step by itself made a justified line end up to a point before the margin.
++        const basegfx::B2DPoint aFirstPos = aMat.transform( rGlyphs[nBeginRun].m_aPos );
++        double fPen = 0.0;
+         for( sal_uInt32 nPos = nBeginRun+1; nPos < aRunEnds[nRun]; nPos++ )
+         {
+             COSWriter::appendHex( rGlyphs[nPos].m_nMappedGlyphId, aUnkernedLine );
+             // check if default glyph positioning is sufficient
+             const basegfx::B2DPoint aThisPos = aMat.transform( rGlyphs[nPos].m_aPos );
+-            const basegfx::B2DPoint aPrevPos = aMat.transform( rGlyphs[nPos-1].m_aPos );
+-            double fAdvance = aThisPos.getX() - aPrevPos.getX();
+-            fAdvance *= 1000.0 / nPixelFontHeight;
+-            const double fAdjustment = rGlyphs[nPos-1].m_nNativeWidth - fAdvance + 0.5;
++            const double fTarget = (aThisPos.getX() - aFirstPos.getX()) * 1000.0 / nPixelFontHeight;
++            fPen += rGlyphs[nPos-1].m_nNativeWidth;
++            const double fAdjustment = std::round(fPen - fTarget);
+             SAL_WARN_IF(
+                 fAdjustment < SAL_MIN_INT32 || fAdjustment > SAL_MAX_INT32, "vcl.pdfwriter",
+                 "adjustment " << fAdjustment << " outside 32-bit int");
+             const sal_Int32 nAdjustment = static_cast<sal_Int32>(
+                 std::clamp(fAdjustment, double(SAL_MIN_INT32), double(SAL_MAX_INT32)));
++            fPen -= nAdjustment;
+             if( nAdjustment != 0 )
+             {
+                 // apply individual glyph positioning
+--- a/vcl/source/font/fontmetric.cxx
++++ b/vcl/source/font/fontmetric.cxx
+@@ -431,6 +431,43 @@
+ constexpr auto DESCENT_HHEA = static_cast<hb_ot_metrics_tag_t>(HB_TAG('H', 'd', 's', 'c'));
+ constexpr auto LINEGAP_HHEA = static_cast<hb_ot_metrics_tag_t>(HB_TAG('H', 'l', 'g', 'p'));
+ 
++namespace
++{
++/// Quillnest: how high fonts of Windows and Office are, in 2048ths, read from the fonts inside PDFs that Word and Excel made.
++/// Another font that stands in for one of them takes its height, so that lines and pages end where they do there.
++struct HeightOf
++{
++    std::u16string_view aFamily;
++    int nAscent;
++    int nDescent;
++};
++
++constexpr HeightOf aHeights[] = {
++    { u"cambria", 1946, 455 },
++    { u"century gothic", 1989, 451 },
++    { u"georgia", 1878, 449 },
++    { u"nirmala ui", 2210, 514 },
++    { u"segoe ui", 2210, 514 },
++    { u"symbol", 2059, 450 },
++    { u"verdana", 2059, 430 },
++};
++
++const HeightOf* lcl_HeightOfMissing(const LogicalFontInstance& rInstance)
++{
++    OUString aWanted = rInstance.GetFontSelectPattern().maTargetName;
++    const sal_Int32 nEnd = aWanted.indexOf(':');
++    if (nEnd >= 0)
++        aWanted = aWanted.copy(0, nEnd);
++    aWanted = aWanted.trim();
++    if (aWanted.equalsIgnoreAsciiCase(rInstance.GetFontFace()->GetFamilyName()))
++        return nullptr;
++    for (const HeightOf& rHeight : aHeights)
++        if (aWanted.equalsIgnoreAsciiCase(rHeight.aFamily))
++            return &rHeight;
++    return nullptr;
++}
++}
++
+ void FontMetricData::ImplCalcLineSpacing(LogicalFontInstance* pFontInstance)
+ {
+     mnAscent = mnDescent = mnExtLeading = mnIntLeading = 0;
+@@ -536,6 +573,13 @@
+         }
+     }
+ 
++    if (const HeightOf* pHeight = lcl_HeightOfMissing(*pFontInstance))
++    {
++        fAscent = pHeight->nAscent * mnHeight / 2048.0;
++        fDescent = pHeight->nDescent * mnHeight / 2048.0;
++        fExtLeading = 0;
++    }
++
+     mnAscent = round(fAscent);
+     mnDescent = round(fDescent);
+     mnExtLeading = round(fExtLeading);

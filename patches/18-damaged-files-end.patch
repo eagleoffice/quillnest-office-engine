@@ -1,0 +1,70 @@
+A damaged workbook that is taken for text ends at once: the question how the text is to be read waited in a window that
+nobody sees, until the time was up. An unexpected error while a file is read refuses the file. It stopped the whole engine.
+
+--- a/sfx2/source/doc/objstor.cxx
++++ b/sfx2/source/doc/objstor.cxx
+@@ -2700,9 +2700,15 @@
+             SetError(ErrCodeMsg(ERRCODE_SFX_DOLOADFAILED,
+                 sError, DialogMask::ButtonsOk | DialogMask::MessageError));
+         }
++        catch (const css::uno::Exception& e)
++        {
++            // A damaged file can bring up any of them. That is a reason to refuse it, not to stop.
++            SetError(ErrCodeMsg(ERRCODE_SFX_DOLOADFAILED,
++                e.Message, DialogMask::ButtonsOk | DialogMask::MessageError));
++        }
+         catch (...)
+         {
+-            std::abort(); // cannot happen
++            SetError(ERRCODE_SFX_DOLOADFAILED);
+         }
+     }
+ 
+--- a/desktop/source/lib/lokinteractionhandler.cxx
++++ b/desktop/source/lib/lokinteractionhandler.cxx
+@@ -151,9 +151,6 @@
+     if (document::BrokenPackageRequest aStruct; request >>= aStruct)
+         return true;
+ 
+-    if (document::FilterOptionsRequest aStruct; request >>= aStruct)
+-        return true;
+-
+     if (document::FontsDisallowEditingRequest aStruct; request >>= aStruct)
+         return true;
+ 
+@@ -165,6 +162,25 @@
+     return false;
+ }
+ 
++/// The question how a text table is to be read would wait in a window that nobody sees. It comes up
++/// when a damaged workbook is taken for text. Who opens a real table gives the answers with it.
++bool AbortFilterOptions(const uno::Reference<task::XInteractionRequest>& xRequest)
++{
++    document::FilterOptionsRequest aStruct;
++    if (!(xRequest->getRequest() >>= aStruct))
++        return false;
++
++    for (auto const& c : xRequest->getContinuations())
++    {
++        if (uno::Reference<task::XInteractionAbort> xAbort(c, uno::UNO_QUERY); xAbort.is())
++        {
++            xAbort->select();
++            break;
++        }
++    }
++    return true;
++}
++
+ bool FallbackToStandard(const uno::Reference<task::XInteractionRequest>& xRequest)
+ {
+     auto xInteraction(task::InteractionHandler::createWithParent(
+@@ -386,6 +402,9 @@
+     if (handlePasswordRequest(aContinuations, request))
+         return true;
+ 
++    if (AbortFilterOptions(xRequest))
++        return true;
++
+     if (ShouldFallbackToStandard(xRequest))
+         return FallbackToStandard(xRequest);
+ 

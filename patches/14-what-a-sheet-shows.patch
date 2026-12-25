@@ -1,0 +1,321 @@
+Names and numbers that a chart holds itself are shown. Boxes that are hidden or not to be printed are not printed and make
+no page. A data bar whose end is a name or a formula has the right length, and fills all rows of a merged cell.
+
+--- a/sc/source/ui/unoobj/chart2uno.cxx
++++ b/sc/source/ui/unoobj/chart2uno.cxx
+@@ -2226,6 +2226,7 @@
+             break;
+             case svIndex:
+             case svString:
++            case svDouble:
+             case svSingleRef:
+             case svDoubleRef:
+             case svExternalSingleRef:
+@@ -2596,6 +2597,24 @@
+         {
+             nDataCount += FillCacheFromExternalRef(rxToken);
+         }
++        // Quillnest: a chart's own texts and numbers. One text alone is a label
++        // and stays with getTextualData().
++        else if (rxToken->GetType() == svDouble
++                 || (rxToken->GetType() == svString && m_aTokens.size() > 1))
++        {
++            Item aItem;
++            aItem.mAddress.SetInvalid();
++            if (rxToken->GetType() == svDouble)
++            {
++                aItem.mfValue = static_cast<const FormulaDoubleToken*>(rxToken.get())->GetDouble();
++                aItem.mbIsValue = true;
++                aItem.maString = OUString::number(aItem.mfValue);
++            }
++            else
++                aItem.maString = static_cast<const FormulaStringToken*>(rxToken.get())->GetString().getString();
++            m_xDataArray->push_back(aItem);
++            ++nDataCount;
++        }
+         else
+         {
+             ScRange aRange;
+@@ -3031,7 +3050,7 @@
+         {
+             if (rItem.mbIsValue)
+                 *pArr <<= rItem.mfValue;
+-            else if (rItem.maString.isEmpty())
++            else if (rItem.maString.isEmpty() && rItem.mAddress.IsValid())
+             {
+                 ScRefCellValue aCell(*m_pDocument, rItem.mAddress);
+                 if (aCell.isEmpty())
+@@ -3264,6 +3283,8 @@
+         // TODO: use nicer heuristic
+         for (const Item& rItem : *m_xDataArray)
+         {
++            if (!rItem.mAddress.IsValid())
++                continue;
+             ScRefCellValue aCell(*m_pDocument, rItem.mAddress);
+             if (!aCell.isEmpty() && aCell.hasNumeric())
+             {
+@@ -3281,6 +3302,9 @@
+         return 0;
+     }
+ 
++    if (!m_xDataArray->at(nIndex).mAddress.IsValid())
++        return 0;
++
+     return static_cast<sal_Int32>(getDisplayNumberFormat(m_pDocument, m_xDataArray->at(nIndex).mAddress));
+ }
+ 
+--- a/sc/source/filter/oox/excelchartconverter.cxx
++++ b/sc/source/filter/oox/excelchartconverter.cxx
+@@ -25,6 +25,7 @@
+ #include <com/sun/star/chart2/data/XDataReceiver.hpp>
+ #include <com/sun/star/chart2/data/XSheetDataProvider.hpp>
+ 
++#include <comphelper/diagnose_ex.hxx>
+ #include <osl/diagnose.h>
+ #include <oox/core/filterbase.hxx>
+ #include <oox/drawingml/chart/datasourcemodel.hxx>
+@@ -94,6 +95,33 @@
+     }
+     else if (!rDataSeq.maData.empty())
+     {
++        // Quillnest: texts and numbers that the chart holds itself (c:strLit,
++        // c:numLit) go to the data provider as tokens. It takes no arrays, so
++        // the names of the categories were lost.
++        const ApiOpCodes& rOpCodes = getFormulaParser().getOpCodes();
++        std::vector<ApiToken> aLiterals;
++        for (const auto& rEntry : rDataSeq.maData)
++        {
++            OUString aText;
++            double fValue = 0.0;
++            if (!(rEntry.second >>= aText) && !(rEntry.second >>= fValue))
++                continue;
++            if (!aLiterals.empty())
++                aLiterals.emplace_back(rOpCodes.OPCODE_SEP, Any());
++            aLiterals.emplace_back(rOpCodes.OPCODE_PUSH, rEntry.second);
++        }
++        if (!aLiterals.empty()) try
++        {
++            xDataSeq = xSheetProvider->createDataSequenceByFormulaTokens(
++                ApiTokenSequence(aLiterals.data(), aLiterals.size()));
++        }
++        catch (Exception&)
++        {
++            TOOLS_WARN_EXCEPTION("sc.filter", "no data sequence for the chart's own data");
++        }
++        if (xDataSeq.is())
++            return xDataSeq;
++
+         // create a single-row array from constant source data
+         Matrix< Any > aMatrix( rDataSeq.maData.size(), 1 );
+         Matrix< Any >::iterator aMIt = aMatrix.begin();
+--- a/sc/source/core/data/drwlayer.cxx
++++ b/sc/source/core/data/drwlayer.cxx
+@@ -1405,6 +1405,9 @@
+                 bFit = false;
+             if ( !bSetVer && ( aObjRect.Bottom() < nStartY || aObjRect.Top() > nEndY ) )
+                 bFit = false;
++            // Quillnest: what isn't printed makes no page
++            for (const SdrObject* p = pObject; p && bFit; p = p->getParentSdrObjectFromSdrObject())
++                bFit = p->IsVisible() && p->IsPrintable();
+             // #i104716# don't include hidden note objects
+             if ( bFit && pObject->GetLayer() != SC_LAYER_HIDDEN )
+             {
+--- a/sc/source/filter/inc/drawingbase.hxx
++++ b/sc/source/filter/inc/drawingbase.hxx
+@@ -105,6 +105,7 @@
+     /** Calculates the resulting shape anchor in 1/100 mm. */
+     css::awt::Rectangle calcAnchorRectHmm( const css::awt::Size& rPageSizeHmm ) const;
+     AnchorType          getEditAs() const { return meEditAs; }
++    bool                printsWithSheet() const { return maClientData.mbPrintsWithSheet; }
+ 
+     AnchorType getAnchorType() const { return meAnchorType; }
+ private:
+--- a/sc/source/filter/oox/drawingfragment.cxx
++++ b/sc/source/filter/oox/drawingfragment.cxx
+@@ -396,6 +396,11 @@
+ 
+                     mxShape->addShape( getOoxFilter(), &getTheme(), mxDrawPage, aTransformation, mxShape->getFillProperties() );
+ 
++                    // Quillnest: Excel's "Print object" is switched off
++                    if (!mxAnchor->printsWithSheet())
++                        if (SdrObject* pObj = SdrObject::getSdrObjectFromXShape(mxShape->getXShape()))
++                            pObj->SetPrintable(false);
++
+                     /*  Collect all shape positions in the WorksheetHelper base
+                         class. But first, scale EMUs to 1/100 mm. */
+                     Rectangle aShapeRectHmm(
+--- a/sc/source/filter/oox/condformatbuffer.cxx
++++ b/sc/source/filter/oox/condformatbuffer.cxx
+@@ -1697,16 +1697,23 @@
+                 pEntry->SetType(COLORSCALE_FORMULA);
+             else if (maModel.maColorScaleType == "num")
+             {
+-                pEntry->SetType(COLORSCALE_VALUE);
+-                if (!maModel.msScaleTypeValue.isEmpty())
++                sal_Int32 nSize = 0;
++                rtl_math_ConversionStatus eStatus = rtl_math_ConversionStatus_Ok;
++                double fValue = rtl::math::stringToDouble(maModel.msScaleTypeValue, '.', '\0', &eStatus, &nSize);
++                if (maModel.msScaleTypeValue.isEmpty())
++                    pEntry->SetType(COLORSCALE_VALUE);
++                else if (eStatus == rtl_math_ConversionStatus_Ok && nSize == maModel.msScaleTypeValue.getLength())
+                 {
+-                    sal_Int32 nSize = 0;
+-                    rtl_math_ConversionStatus eStatus = rtl_math_ConversionStatus_Ok;
+-                    double fValue = rtl::math::stringToDouble(maModel.msScaleTypeValue, '.', '\0', &eStatus, &nSize);
+-                    if (eStatus == rtl_math_ConversionStatus_Ok && nSize == maModel.msScaleTypeValue.getLength())
+-                    {
+-                        pEntry->SetValue(fValue);
+-                    }
++                    pEntry->SetType(COLORSCALE_VALUE);
++                    pEntry->SetValue(fValue);
++                }
++                else if (pEntry->GetType() != COLORSCALE_FORMULA || !pEntry->GetFormula())
++                {
++                    // Excel also takes a cell, a name or a formula as the "number"
++                    pEntry->SetType(COLORSCALE_FORMULA);
++                    pEntry->SetFormula(maModel.msScaleTypeValue, getScDocument(),
++                                       ScAddress(0, 0, getSheetIndex()),
++                                       formula::FormulaGrammar::GRAM_ENGLISH_XL_A1);
+                 }
+             }
+             break;
+--- a/sc/source/ui/inc/output.hxx
++++ b/sc/source/ui/inc/output.hxx
+@@ -386,6 +386,8 @@
+ 
+     void    DrawDocumentBackground();
+     void    DrawBackground(vcl::RenderContext& rRenderContext);
++    void DrawMergedDataBars(vcl::RenderContext& rRenderContext, tools::Long nOneX,
++                            tools::Long nOneY);
+     void    DrawShadow();
+     void    DrawExtraShadow(bool bLeft, bool bTop, bool bRight, bool bBottom);
+     void    DrawFrame(vcl::RenderContext& rRenderContext);
+--- a/sc/source/ui/view/output.cxx
++++ b/sc/source/ui/view/output.cxx
+@@ -67,6 +67,7 @@
+ #include <MatrixResizeGuard.hxx>
+ #include <SparklineRenderer.hxx>
+ #include <colorscale.hxx>
++#include <conditio.hxx>
+ 
+ #include <math.h>
+ #include <memory>
+@@ -884,6 +885,13 @@
+ 
+ const double lclCornerRectTransparency = 40.0;
+ 
++SCROW lcl_getMergedRows(const ScCellInfo& rInfo)
++{
++    if (!rInfo.bMerged || !rInfo.pPatternAttr)
++        return 1;
++    return rInfo.getPatternAttr()->GetItem(ATTR_MERGE).GetRowMerge();
++}
++
+ void drawDataBars(vcl::RenderContext& rRenderContext, const ScDataBarInfo* pOldDataBarInfo, const tools::Rectangle& rRect, tools::Long nOneX, tools::Long nOneY)
+ {
+     tools::Long nPosZero = 0;
+@@ -1212,6 +1220,9 @@
+ 
+                     std::optional<Color> const & pColor = pInfo->mxColorScale;
+                     const ScDataBarInfo* pDataBarInfo = pInfo->pDataBar;
++                    // a bar over several rows is drawn when all their backgrounds are there
++                    if (pDataBarInfo && lcl_getMergedRows(*pInfo) > 1)
++                        pDataBarInfo = nullptr;
+                     const ScIconSetInfo* pIconSetInfo = pInfo->pIconSet;
+ 
+                     tools::Long nPosXLogic = nPosX;
+@@ -1246,6 +1257,94 @@
+         }
+         nPosY += nRowHeight;
+     }
++
++    DrawMergedDataBars(rRenderContext, nOneX, nOneY);
++}
++
++// Data bars of cells that are merged over several rows fill the whole height, as in Excel.
++void ScOutputData::DrawMergedDataBars(vcl::RenderContext& rRenderContext, tools::Long nOneX,
++                                      tools::Long nOneY)
++{
++    const bool bWorksInPixels = (meType == OUTTYPE_WINDOW);
++    const tools::Long nLayoutSign = mbLayoutRTL ? -1 : 1;
++
++    tools::Long nPosY = mnScrY;
++    for (SCSIZE nArrY = 1; nArrY + 1 < mnArrCount; nPosY += mpRowInfo[nArrY].nHeight, ++nArrY)
++    {
++        const RowInfo& rRow = mpRowInfo[nArrY];
++        tools::Long nPosX = mnScrX;
++        if (mbLayoutRTL)
++            nPosX += mnMirrorW - nOneX;
++
++        for (SCCOL nX = mnX1; nX <= mnX2;
++             nPosX += mpRowInfo[0].basicCellInfo(nX).nWidth * nLayoutSign, ++nX)
++        {
++            const ScCellInfo& rInfo = rRow.cellInfo(nX);
++            const ScDataBarInfo* pDataBar = rInfo.pDataBar;
++            std::unique_ptr<ScDataBarInfo> pOwnDataBar;
++            SCROW nStartRow = rRow.nRowNo;
++            SCROW nRows = lcl_getMergedRows(rInfo);
++            SCCOL nCols = 1;
++            if (nRows > 1 && pDataBar)
++                nCols = std::max<SCCOL>(
++                    1, rInfo.getPatternAttr()->GetItem(ATTR_MERGE).GetColMerge());
++            else if (nArrY == 1 && rInfo.bVOverlapped && !rInfo.bHOverlapped)
++            {
++                // the merged cell begins above what is drawn here
++                SCCOL nStartCol = nX;
++                SCCOL nEndCol = nX;
++                SCROW nEndRow = nStartRow;
++                mpDoc->ExtendOverlapped(nStartCol, nStartRow, nEndCol, nEndRow, mnTab);
++                const ScConditionalFormat* pFormat
++                    = mpDoc->GetCondFormat(nStartCol, nStartRow, mnTab);
++                if (nStartCol != nX || nStartRow >= rRow.nRowNo || !pFormat)
++                    continue;
++                const ScAddress aAddress(nStartCol, nStartRow, mnTab);
++                ScRefCellValue aCell(*mpDoc, aAddress);
++                pOwnDataBar = pFormat->GetData(aCell, aAddress).pDataBar;
++                pDataBar = pOwnDataBar.get();
++                const ScMergeAttr& rMerge
++                    = mpDoc->GetAttr(nStartCol, nStartRow, mnTab, ATTR_MERGE);
++                nRows = rMerge.GetRowMerge();
++                nCols = std::max<SCCOL>(1, rMerge.GetColMerge());
++            }
++            if (!pDataBar || nRows <= 1)
++                continue;
++
++            const SCROW nEndRow = nStartRow + nRows - 1;
++            tools::Long nTop = nPosY;
++            if (nStartRow < rRow.nRowNo)
++                nTop -= mpDoc->GetScaledRowHeight(nStartRow, rRow.nRowNo - 1, mnTab, mnPPTY);
++            tools::Long nBottom = nPosY;
++            SCROW nLastRow = rRow.nRowNo;
++            for (SCSIZE nY = nArrY; nY + 1 < mnArrCount && mpRowInfo[nY].nRowNo <= nEndRow; ++nY)
++            {
++                nBottom += mpRowInfo[nY].nHeight;
++                nLastRow = mpRowInfo[nY].nRowNo;
++            }
++            if (nLastRow < nEndRow)
++                nBottom += mpDoc->GetScaledRowHeight(nLastRow + 1, nEndRow, mnTab, mnPPTY);
++
++            tools::Long nEndX = nPosX;
++            for (SCCOL nCol = nX; nCol < nX + nCols; ++nCol)
++            {
++                if (nCol <= mnX2 + 1)
++                    nEndX += mpRowInfo[0].basicCellInfo(nCol).nWidth * nLayoutSign;
++                else if (nCol <= mpDoc->MaxCol())
++                    nEndX += tools::Long(mpDoc->GetColWidth(nCol, mnTab) * mnPPTX) * nLayoutSign;
++            }
++
++            tools::Rectangle aRect(nPosX, nTop - 1, nEndX, nBottom - 1);
++            if (bWorksInPixels)
++                aRect = rRenderContext.PixelToLogic(aRect);
++            aRect.AdjustRight(-nOneX * nLayoutSign);
++
++            auto popIt = rRenderContext.ScopedPush(vcl::PushFlags::LINECOLOR
++                                                   | vcl::PushFlags::FILLCOLOR);
++            rRenderContext.SetLineColor();
++            drawDataBars(rRenderContext, pDataBar, aRect, nOneX, nOneY);
++        }
++    }
+ }
+ 
+ void ScOutputData::DrawShadow()

@@ -1,0 +1,189 @@
+A picture that fills only part of a shape or slide stays in its part. The text of shapes in a group keeps its distance from
+the edge. The heading row of a table on a slide keeps the font of the table style. An emoji that Word wrote as a symbol
+is no longer lost.
+
+--- a/drawinglayer/source/attribute/sdrfillgraphicattribute.cxx
++++ b/drawinglayer/source/attribute/sdrfillgraphicattribute.cxx
+@@ -261,8 +261,8 @@
+                     aBitmapTopLeft.setX(fRangeWidth - aBitmapSize.getX());
+                 }
+ 
+-                // offset positions are only meaningful when tiled
+-                if(getTiling() && 0.0 != getOffsetPosition().getX())
++                // the offset also places a single picture (a fill rectangle of Office)
++                if(0.0 != getOffsetPosition().getX())
+                 {
+                     aBitmapTopLeft.setX(aBitmapTopLeft.getX() + (aBitmapSize.getX() * (getOffsetPosition().getX() * 0.01)));
+                 }
+@@ -277,8 +277,8 @@
+                     aBitmapTopLeft.setY(fRangeHeight - aBitmapSize.getY());
+                 }
+ 
+-                // offset positions are only meaningful when tiled
+-                if(getTiling() && 0.0 != getOffsetPosition().getY())
++                // the offset also places a single picture (a fill rectangle of Office)
++                if(0.0 != getOffsetPosition().getY())
+                 {
+                     aBitmapTopLeft.setY(aBitmapTopLeft.getY() + (aBitmapSize.getY() * (getOffsetPosition().getY() * 0.01)));
+                 }
+--- a/oox/source/drawingml/fillproperties.cxx
++++ b/oox/source/drawingml/fillproperties.cxx
+@@ -19,6 +19,7 @@
+ 
+ #include <drawingml/fillproperties.hxx>
+ 
++#include <cmath>
+ #include <iterator>
+ 
+ #include <comphelper/propertyvalue.hxx>
+@@ -682,6 +683,39 @@
+                                     else
+                                         rPropMap.setProperty(ShapeProperty::FillBitmap, xGraphic);
+                                 }
++                                else if (((aFillRect.X1 != 0 && aFillRect.X2 != 0
++                                           && aFillRect.X1 != aFillRect.X2)
++                                          || (aFillRect.Y1 != 0 && aFillRect.Y2 != 0
++                                              && aFillRect.Y1 != aFillRect.Y2))
++                                         && aFillRect.X1 >= 0 && aFillRect.X2 >= 0
++                                         && aFillRect.Y1 >= 0 && aFillRect.Y2 >= 0
++                                         && aFillRect.X1 + aFillRect.X2 < MAX_PERCENT
++                                         && aFillRect.Y1 + aFillRect.Y2 < MAX_PERCENT
++                                         && rSize.Width > 0 && rSize.Height > 0)
++                                {
++                                    // The picture keeps a different distance to two opposite
++                                    // sides: its size, and its place from the top left corner
++                                    // as a share of that size.
++                                    const double fWidth
++                                        = double(MAX_PERCENT - aFillRect.X1 - aFillRect.X2);
++                                    const double fHeight
++                                        = double(MAX_PERCENT - aFillRect.Y1 - aFillRect.Y2);
++                                    rPropMap.setProperty(
++                                        ShapeProperty::FillBitmapSizeX,
++                                        sal_Int32(std::lround(rSize.Width * fWidth / MAX_PERCENT)));
++                                    rPropMap.setProperty(
++                                        ShapeProperty::FillBitmapSizeY,
++                                        sal_Int32(std::lround(rSize.Height * fHeight / MAX_PERCENT)));
++                                    rPropMap.setProperty(
++                                        ShapeProperty::FillBitmapOffsetX,
++                                        sal_Int32(std::lround(100.0 * aFillRect.X1 / fWidth)));
++                                    rPropMap.setProperty(
++                                        ShapeProperty::FillBitmapOffsetY,
++                                        sal_Int32(std::lround(100.0 * aFillRect.Y1 / fHeight)));
++                                    rPropMap.setProperty(ShapeProperty::FillBitmapRectanglePoint,
++                                                         lclGetRectanglePoint(XML_tl));
++                                    eBitmapMode = BitmapMode_NO_REPEAT;
++                                }
+                                 else if ((aFillRect.X1 != 0 && aFillRect.X2 != 0
+                                           && aFillRect.X1 != aFillRect.X2)
+                                          || (aFillRect.Y1 != 0 && aFillRect.Y2 != 0
+--- a/oox/source/export/drawingml.cxx
++++ b/oox/source/export/drawingml.cxx
+@@ -21,6 +21,9 @@
+ 
+ #include <oox/drawingml/diagram/diagramhelper_oox.hxx>
+ #include <config_folders.h>
++
++#include <cmath>
++
+ #include <rtl/bootstrap.hxx>
+ #include <sal/log.hxx>
+ #include <oox/core/xmlfilterbase.hxx>
+@@ -2256,6 +2259,19 @@
+             case RectanglePoint_MIDDLE_MIDDLE: nL = nR = nWidth / 2; nT = nB = nHeight / 2; break;
+             default: break;
+         }
++
++        // the place of a single picture, as a share of its size
++        sal_Int32 nOffsetX = 0, nOffsetY = 0;
++        if (GetProperty(rXPropSet, u"FillBitmapPositionOffsetX"_ustr))
++            mAny >>= nOffsetX;
++        if (GetProperty(rXPropSet, u"FillBitmapPositionOffsetY"_ustr))
++            mAny >>= nOffsetY;
++        const sal_Int32 nMoveX = std::lround(nOffsetX * 1000.0 * nSizeX / rSize.Width);
++        const sal_Int32 nMoveY = std::lround(nOffsetY * 1000.0 * nSizeY / rSize.Height);
++        nL += nMoveX;
++        nR -= nMoveX;
++        nT += nMoveY;
++        nB -= nMoveY;
+     }
+ 
+     mpFS->startElementNS(XML_a, XML_stretch);
+--- a/oox/source/shape/WpsContext.cxx
++++ b/oox/source/shape/WpsContext.cxx
+@@ -825,17 +825,14 @@
+                 sal_Int32 aInsets[] = { XML_lIns, XML_tIns, XML_rIns, XML_bIns };
+                 for (int i = 0; i < 4; ++i)
+                 {
+-                    if (rAttribs.hasAttribute(XML_lIns))
+-                    {
+-                        std::optional<OUString> oValue = rAttribs.getString(aInsets[i]);
+-                        if (oValue.has_value())
+-                            pTextBody->getTextProperties().moInsets[i]
+-                                = oox::drawingml::GetCoordinate(oValue.value());
+-                        else
+-                            // Defaults from the spec: left/right: 91440 EMU, top/bottom: 45720 EMU
+-                            pTextBody->getTextProperties().moInsets[i]
+-                                = (aInsets[i] == XML_lIns || aInsets[i] == XML_rIns) ? 254 : 127;
+-                    }
++                    std::optional<OUString> oValue = rAttribs.getString(aInsets[i]);
++                    if (oValue.has_value())
++                        pTextBody->getTextProperties().moInsets[i]
++                            = oox::drawingml::GetCoordinate(oValue.value());
++                    else
++                        // Defaults from the spec: left/right: 91440 EMU, top/bottom: 45720 EMU
++                        pTextBody->getTextProperties().moInsets[i]
++                            = (aInsets[i] == XML_lIns || aInsets[i] == XML_rIns) ? 254 : 127;
+                 }
+ 
+                 mpShapePtr->setTextBody(pTextBody);
+--- a/oox/source/drawingml/table/tablecell.cxx
++++ b/oox/source/drawingml/table/tablecell.cxx
+@@ -227,10 +227,11 @@
+         applyBorder( rFilterBase, rTableStylePart, XML_insideV, rInsideVBorder );
+     }
+ 
+-    aTextCharProps.maLatinFont = rTableStylePart.getLatinFont();
+-    aTextCharProps.maAsianFont = rTableStylePart.getAsianFont();
+-    aTextCharProps.maComplexFont = rTableStylePart.getComplexFont();
+-    aTextCharProps.maSymbolFont = rTableStylePart.getSymbolFont();
++    // a part without a font, such as the heading row, keeps that of the whole table
++    aTextCharProps.maLatinFont.assignIfUsed( rTableStylePart.getLatinFont() );
++    aTextCharProps.maAsianFont.assignIfUsed( rTableStylePart.getAsianFont() );
++    aTextCharProps.maComplexFont.assignIfUsed( rTableStylePart.getComplexFont() );
++    aTextCharProps.maSymbolFont.assignIfUsed( rTableStylePart.getSymbolFont() );
+     if ( rTableStylePart.getTextColor().isUsed() )
+     {
+         aTextCharProps.maFillProperties.maFillColor = rTableStylePart.getTextColor();
+--- a/sw/source/writerfilter/ooxml/OOXMLFastContextHandler.cxx
++++ b/sw/source/writerfilter/ooxml/OOXMLFastContextHandler.cxx
+@@ -276,10 +276,27 @@
+ 
+ uno::Reference< xml::sax::XFastContextHandler > SAL_CALL
+ OOXMLFastContextHandler::createUnknownChildContext
+-(const OUString &,
+- const OUString &,
+- const uno::Reference< xml::sax::XFastAttributeList > & /*Attribs*/)
++(const OUString & rNamespace,
++ const OUString & rName,
++ const uno::Reference< xml::sax::XFastAttributeList > & rAttribs)
+ {
++    // Quillnest: a letter outside the first 65,536, such as an emoji, that stands
++    // here without the usual w:t for programs that don't know this element
++    if (!m_bDiscardChildren && mpStream && isForwardEvents() && rAttribs.is()
++        && rNamespace == "http://schemas.microsoft.com/office/word/2015/wordml/symex"
++        && (rName == "symEx" || rName.endsWith(":symEx")))
++    {
++        for (const xml::Attribute& rAttribute : rAttribs->getUnknownAttributes())
++        {
++            if (rAttribute.Name != "char" && !rAttribute.Name.endsWith(":char"))
++                continue;
++            const sal_uInt32 nChar = rAttribute.Value.toUInt32(16);
++            if (nChar < 0x20 || nChar > 0x10FFFF || (nChar >= 0xD800 && nChar < 0xE000))
++                continue;
++            const OUString aText(&nChar, 1);
++            mpStream->utext(aText.getStr(), aText.getLength());
++        }
++    }
+     return uno::Reference<xml::sax::XFastContextHandler>(new OOXMLFastContextHandler(*this));
+ }
+ 
