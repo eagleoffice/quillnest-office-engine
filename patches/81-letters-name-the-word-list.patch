@@ -1,0 +1,63 @@
+Word marks every word in the letters of India as Arabic when it knows no better ("w:bidi" is "ar-SA" in its usual styles). The
+engine then looked each of them up in the Arabic list, so every word in Malayalam, Hindi or Tamil had a red line, and the list of
+7 MB was loaded for nothing. Now the letters decide: a language that is not written in them gives way to the usual one that is.
+
+--- a/linguistic/source/spelldsp.cxx
++++ b/linguistic/source/spelldsp.cxx
+@@ -263,6 +263,40 @@
+ }
+ 
+ 
++/// Quillnest: Word marks every complex script as Arabic when it knows no better, so the letters decide
++/// which list a word is looked up in. A language that is written in these letters stays as it is.
++static LanguageType lcl_LanguageOfLetters( const OUString& rWord, LanguageType nLanguage )
++{
++    struct Letters { sal_Unicode nFirst, nLast; std::u16string_view aLanguages; LanguageType nUsual; };
++    static constexpr Letters aScripts[] = {
++        { 0x0600, 0x06FF, u" ar fa ur ps sd ks ug ku ckb pa az uz ms ha bal prs arz apc ary ", LANGUAGE_ARABIC_SAUDI_ARABIA },
++        { 0x0900, 0x097F, u" hi mr ne sa kok mai brx doi ks sd bho new ", LANGUAGE_HINDI },
++        { 0x0980, 0x09FF, u" bn as mni ", LANGUAGE_BENGALI },
++        { 0x0A00, 0x0A7F, u" pa ", LANGUAGE_PUNJABI },
++        { 0x0A80, 0x0AFF, u" gu ", LANGUAGE_GUJARATI },
++        { 0x0B00, 0x0B7F, u" or ", LANGUAGE_ODIA },
++        { 0x0B80, 0x0BFF, u" ta ", LANGUAGE_TAMIL },
++        { 0x0C00, 0x0C7F, u" te ", LANGUAGE_TELUGU },
++        { 0x0C80, 0x0CFF, u" kn tcu ", LANGUAGE_KANNADA },
++        { 0x0D00, 0x0D7F, u" ml ", LANGUAGE_MALAYALAM },
++        { 0x0D80, 0x0DFF, u" si ", LANGUAGE_SINHALESE_SRI_LANKA },
++    };
++    for (sal_Int32 i = 0; i < rWord.getLength(); ++i)
++    {
++        const sal_Unicode c = rWord[i];
++        if (c < aScripts[0].nFirst || c > std::end(aScripts)[-1].nLast)
++            continue;
++        for (const Letters& rOne : aScripts)
++            if (c >= rOne.nFirst && c <= rOne.nLast)
++            {
++                const OUString aNow = " " + LanguageTag( nLanguage ).getLanguage() + " ";
++                return rOne.aLanguages.find( aNow ) == std::u16string_view::npos ? rOne.nUsual : nLanguage;
++            }
++    }
++    return nLanguage;
++}
++
++
+ bool SpellCheckerDispatcher::isValid_Impl(
+             const OUString& rWord,
+             LanguageType nLanguage,
+@@ -270,6 +304,7 @@
+             bool& rConvertApostrophe)
+ {
+     MutexGuard  aGuard( GetLinguMutex() );
++    nLanguage = lcl_LanguageOfLetters( rWord, nLanguage );
+ 
+     bool bRes = true;
+ 
+@@ -443,6 +478,7 @@
+             const PropertyValues& rProperties )
+ {
+     MutexGuard  aGuard( GetLinguMutex() );
++    nLanguage = lcl_LanguageOfLetters( rWord, nLanguage );
+ 
+     if (LinguIsUnspecified( nLanguage) || rWord.isEmpty())
+         return nullptr;
