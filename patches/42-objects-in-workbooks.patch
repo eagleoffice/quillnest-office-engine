@@ -1,0 +1,493 @@
+Files that lie in a sheet stay in it, and a sheet keeps its name.
+
+- LibreOffice's writer for XLSX knew no embedded objects: a Word or PDF file in a workbook was gone after saving, and
+  its picture with it. They are written as Excel 2007 does it: the file into xl/embeddings byte for byte, its place and
+  picture into the VML drawing. A formula object and a link become a picture.
+- An object in a group made a drawing that Excel calls damaged. Excel's groups hold no objects, so it lies above the group.
+- Excel's white ground and frame of an object are read and written.
+- A first sheet called "sheet1" became "sheet1_2", because the empty workbook has a "Sheet1".
+
+Tried with real workbooks and Microsoft's file checker: docs/handover/stage-7-report.md.
+
+--- a/oox/source/export/shapes.cxx
++++ b/oox/source/export/shapes.cxx
+@@ -2920,15 +2920,19 @@
+         return *this;
+     }
+ 
++    uno::Reference<embed::XEmbeddedObject> const xObj(
++        xPropSet->getPropertyValue(u"EmbeddedObject"_ustr), uno::UNO_QUERY);
++
++    // A drawing of a sheet can't hold an object. The sheet itself writes it, also one that is in a group.
++    if (xObj.is() && GetDocumentType() == DOCUMENT_XLSX)
++        return *this;
++
+     if (MATH == eType)
+     {
+         WriteMathShape(xShape);
+         return *this;
+     }
+ 
+-    uno::Reference<embed::XEmbeddedObject> const xObj(
+-        xPropSet->getPropertyValue(u"EmbeddedObject"_ustr), uno::UNO_QUERY);
+-
+     if (!xObj.is())
+     {
+         SAL_WARN("oox.shape", "ShapeExport::WriteOLE2Shape: no object");
+--- a/oox/source/vml/vmlshape.cxx
++++ b/oox/source/vml/vmlshape.cxx
+@@ -1371,6 +1371,9 @@
+ 
+                 PropertySet aPropSet( xShape );
+                 aPropSet.setProperties( aOleProps );
++                // Excel gives an object a white ground and a frame.
++                if( mrDrawing.getType() == VMLDRAWING_EXCEL )
++                    convertShapeProperties( xShape );
+ 
+                 return xShape;
+             }
+--- a/sc/source/filter/inc/xcl97rec.hxx
++++ b/sc/source/filter/inc/xcl97rec.hxx
+@@ -243,15 +243,32 @@
+ private:
+ 
+         const SdrOle2Obj&    rOleObj;
++        css::uno::Reference< css::drawing::XShape > mxShape;
+         SotStorage*         pRootStorage;
+ 
++        // For XLSX, from Prepare() on
++        sal_Int32           mnShapeId = 0;
++        css::uno::Sequence< sal_Int8 > maData;
++        OUString            maProgId;
++        OUString            maMediaType;
++        OUString            maRelationType;
++        OUString            maSuffix;
++
+     virtual void                WriteSubRecs( XclExpStream& rStrm ) override;
+ 
+ public:
+-                                XclObjOle( XclExpObjectManager& rObjMgr, const SdrOle2Obj& rObj );
++                                XclObjOle( XclExpObjectManager& rObjMgr, const SdrOle2Obj& rObj,
++                                           const css::uno::Reference< css::drawing::XShape >& rShape );
+     virtual                     ~XclObjOle() override;
+ 
+     virtual void                Save( XclExpStream& rStrm ) override;
++
++    /// Reads the object's own data, so that they can be written into an XLSX file.
++    void                        Prepare( sal_Int32 nShapeId );
++    bool                        HasData() const { return maData.hasElements(); }
++    void                        SaveSheetXml( XclExpXmlStream& rStrm );
++    void                        SaveVml( XclExpXmlStream& rStrm );
++    virtual void                SaveXml( XclExpXmlStream& rStrm ) override;
+ };
+ 
+ // --- class XclObjAny -----------------------------------------------
+--- a/sc/source/filter/oox/worksheetbuffer.cxx
++++ b/sc/source/filter/oox/worksheetbuffer.cxx
+@@ -24,12 +24,14 @@
+ #include <worksheetbuffer.hxx>
+ 
+ #include <osl/diagnose.h>
++#include <unotools/transliterationwrapper.hxx>
+ #include <rtl/ustrbuf.hxx>
+ #include <oox/helper/attributelist.hxx>
+ #include <oox/helper/binaryinputstream.hxx>
+ #include <oox/token/namespaces.hxx>
+ #include <oox/token/tokens.hxx>
+ #include <document.hxx>
++#include <global.hxx>
+ #include <documentimport.hxx>
+ #include <biffhelper.hxx>
+ #include <globstr.hrc>
+@@ -188,7 +190,9 @@
+         OUString aOldName;
+         if( rDoc.GetName(nCalcSheet, aOldName) && aOldName != aSheetName )
+         {
+-            rDoc.CreateValidTabName(aSheetName);
++            // The sheet's own old name is not taken by another one: "sheet1" can be written in the place of "Sheet1".
++            if (!ScGlobal::GetTransliteration().isEqual(aOldName, aSheetName))
++                rDoc.CreateValidTabName(aSheetName);
+             if(!rDoc.RenameTab(nCalcSheet, aSheetName))
+             {
+                 OSL_FAIL( "WorksheetBuffer::createSheet - cannot rename worksheet" );
+--- a/sc/source/filter/xcl97/xcl97esc.cxx
++++ b/sc/source/filter/xcl97/xcl97esc.cxx
+@@ -218,7 +218,7 @@
+                         pCurrXclObj = nullptr;     // no metafile or whatsoever
+                     }
+                     else    // metafile and OLE object
+-                        pCurrXclObj = new XclObjOle( mrObjMgr, *static_cast<SdrOle2Obj*>(pObj) );
++                        pCurrXclObj = new XclObjOle( mrObjMgr, *static_cast<SdrOle2Obj*>(pObj), rxShape );
+                 }
+                 else    // just a metafile
+                     pCurrXclObj = new XclObjAny( mrObjMgr, rxShape, &GetDoc() );
+--- a/sc/source/filter/xcl97/xcl97rec.cxx
++++ b/sc/source/filter/xcl97/xcl97rec.cxx
+@@ -27,8 +27,14 @@
+ #include <svx/svdocapt.hxx>
+ #include <svx/svdograf.hxx>
+ #include <svx/unoapi.hxx>
++#include <svx/xfillit0.hxx>
++#include <svx/xflclit.hxx>
++#include <svx/xlineit0.hxx>
++#include <svx/xlnclit.hxx>
++#include <svx/xlnwtit.hxx>
+ #include <svx/diagram/DiagramHelper_svx.hxx>
+ #include <editeng/writingmodeitem.hxx>
++#include <tools/globname.hxx>
+ #include <tools/urlobj.hxx>
+ 
+ #include <rtl/math.hxx>
+@@ -59,12 +65,25 @@
+ #include <tabprotection.hxx>
+ #include <externalrefmgr.hxx>
+ 
++#include <com/sun/star/beans/XPropertySet.hpp>
++#include <com/sun/star/container/XChild.hpp>
+ #include <com/sun/star/embed/Aspects.hpp>
++#include <com/sun/star/embed/XEmbeddedObject.hpp>
++#include <com/sun/star/embed/XEmbedPersist.hpp>
++#include <com/sun/star/io/XInputStream.hpp>
++#include <com/sun/star/io/XOutputStream.hpp>
+ #include <com/sun/star/chart/XChartDocument.hpp>
+ #include <com/sun/star/chart2/XCoordinateSystemContainer.hpp>
+ #include <com/sun/star/chart2/XChartTypeContainer.hpp>
+ #include <com/sun/star/chart2/XChartDocument.hpp>
+ 
++#include <comphelper/diagnose_ex.hxx>
++#include <comphelper/seqstream.hxx>
++#include <comphelper/sequenceashashmap.hxx>
++#include <comphelper/storagehelper.hxx>
++#include <o3tl/string_view.hxx>
++#include <o3tl/unit_conversion.hxx>
++#include <sot/exchange.hxx>
+ #include <sax/fastattribs.hxx>
+ #include <officecfg/Office/Common.hxx>
+ #include <oox/token/tokens.hxx>
+@@ -186,10 +205,17 @@
+     }
+ }
+ 
++/// An embedded object that can be written with its data. Others are written as a picture.
++XclObjOle* GetWholeObject( XclObj* pObj )
++{
++    XclObjOle* pOle = dynamic_cast<XclObjOle*>( pObj );
++    return pOle && pOle->HasData() ? pOle : nullptr;
++}
++
+ sal_Int32 GetVmlObjectCount( XclExpObjList& rList )
+ {
+     return static_cast<sal_Int32>(std::count_if(rList.begin(), rList.end(),
+-        [](const std::unique_ptr<XclObj>& rxObj) { return IsVmlObject( rxObj.get() ) || IsFormControlObject( rxObj.get() ); }));
++        [](const std::unique_ptr<XclObj>& rxObj) { return IsVmlObject( rxObj.get() ) || IsFormControlObject( rxObj.get() ) || GetWholeObject( rxObj.get() ); }));
+ }
+ 
+ bool IsValidObject( const XclObj& rObj )
+@@ -244,6 +270,16 @@
+         if (IsVmlObject(rxObj.get()) || !IsValidObject(*rxObj))
+             continue;
+ 
++        if (const auto pOle = dynamic_cast<XclObjOle*>(rxObj.get()))
++        {
++            // No group holds an object. One with its data is written into the sheet, any other here as a picture.
++            if (nSkipObj > 0)
++                --nSkipObj;
++            if (!pOle->HasData())
++                aList.push_back(pOle);
++            continue;
++        }
++
+         const auto pObj = dynamic_cast<XclObjAny*>(rxObj.get());
+         if (nSkipObj == 0)
+             aList.push_back(rxObj.get());
+@@ -351,6 +387,23 @@
+     rWorksheet->endElement(FSNS(XML_mc, XML_AlternateContent));
+ }
+ 
++/// The embedded objects themselves. Their pictures are in the VML drawing, as Excel has it.
++void SaveOleObjects( XclExpObjList& rList, XclExpXmlStream& rStrm )
++{
++    if (std::none_of(rList.begin(), rList.end(),
++                     [](const std::unique_ptr<XclObj>& rxObj) { return GetWholeObject(rxObj.get()); }))
++        return;
++
++    sax_fastparser::FSHelperPtr pWorksheet = rStrm.GetCurrentStream();
++    pWorksheet->startElement(XML_oleObjects);
++    for (const auto& rxObj : rList)
++    {
++        if (XclObjOle* pOle = GetWholeObject(rxObj.get()))
++            pOle->SaveSheetXml(rStrm);
++    }
++    pWorksheet->endElement(XML_oleObjects);
++}
++
+ void SaveVmlObjects( XclExpObjList& rList, XclExpXmlStream& rStrm )
+ {
+     if( GetVmlObjectCount( rList ) == 0 )
+@@ -376,6 +429,22 @@
+             FSNS(XML_xmlns, XML_x),   rStrm.getNamespaceURL(OOX_NS(vmlExcel)).toUtf8(),
+             FSNS(XML_xmlns, XML_w10), rStrm.getNamespaceURL(OOX_NS(vmlWord)).toUtf8() );
+ 
++    // The kind of shape that Excel gives to every object with a picture.
++    if (std::any_of(rList.begin(), rList.end(),
++                    [](const std::unique_ptr<XclObj>& rxObj) { return GetWholeObject(rxObj.get()); }))
++    {
++        pVmlDrawing->setAllowXEscape(false);
++        pVmlDrawing->startElement(FSNS(XML_v, XML_shapetype),
++                XML_id, "_x0000_t75", XML_coordsize, "21600,21600", FSNS(XML_o, XML_spt), "75",
++                FSNS(XML_o, XML_preferrelative), "t", XML_path, "m,l,21600r21600,l21600,xe", XML_filled, "f", XML_stroked, "f");
++        pVmlDrawing->setAllowXEscape(true);
++        pVmlDrawing->singleElement(FSNS(XML_v, XML_stroke), XML_joinstyle, "miter");
++        pVmlDrawing->singleElement(FSNS(XML_v, XML_path), FSNS(XML_o, XML_extrusionok), "f",
++                XML_gradientshapeok, "t", FSNS(XML_o, XML_connecttype), "rect");
++        pVmlDrawing->singleElement(FSNS(XML_o, XML_lock), FSNS(XML_v, XML_ext), "edit", XML_aspectratio, "t");
++        pVmlDrawing->endElement(FSNS(XML_v, XML_shapetype));
++    }
++
+     for ( const auto& rxObj : rList )
+     {
+         if (IsFormControlObject(rxObj.get()))
+@@ -387,6 +456,9 @@
+             }
+         }
+ 
++        if (XclObjOle* pOle = GetWholeObject(rxObj.get()))
++            pOle->SaveVml(rStrm);
++
+         if( !IsVmlObject( rxObj.get() ) )
+             continue;
+         rxObj->SaveXml( rStrm );
+@@ -411,10 +483,19 @@
+         return;
+     }
+ 
++    // Form controls are numbered from 1001 on.
++    sal_Int32 nShapeId = 1000 + static_cast<sal_Int32>(maObjs.size());
++    for (const auto& rxObj : maObjs)
++    {
++        if (XclObjOle* pOle = dynamic_cast<XclObjOle*>(rxObj.get()))
++            pOle->Prepare(++nShapeId);
++    }
++
+     SaveDrawingMLObjects( *this, rStrm );
+     SaveVmlObjects( *this, rStrm );
+     if (m_pImgData)
+         m_pImgData->SaveXml(rStrm);
++    SaveOleObjects( *this, rStrm );
+     SaveFormControlObjects( *this, rStrm );
+ }
+ 
+@@ -1016,9 +1097,10 @@
+ 
+ // --- class XclObjOle -------------------------------------------
+ 
+-XclObjOle::XclObjOle( XclExpObjectManager& rObjMgr, const SdrOle2Obj& rObj ) :
++XclObjOle::XclObjOle( XclExpObjectManager& rObjMgr, const SdrOle2Obj& rObj, const Reference< XShape >& rShape ) :
+     XclObj( rObjMgr, EXC_OBJTYPE_PICTURE ),
+     rOleObj( rObj ),
++    mxShape( rShape ),
+     pRootStorage( rObjMgr.GetRoot().GetRootStorage().get() )
+ {
+ }
+@@ -1097,6 +1179,201 @@
+     XclObj::Save( rStrm );
+ }
+ 
++namespace {
++
++/// The name under which the file that was read knows the object's program, such as "Word.Document.12".
++OUString lcl_GetProgId( const uno::Reference< embed::XEmbeddedObject >& xObj )
++{
++    uno::Reference< container::XChild > xChild( xObj, UNO_QUERY );
++    uno::Reference< embed::XEmbedPersist > xPersist( xObj, UNO_QUERY );
++    uno::Reference< beans::XPropertySet > xParent;
++    if( xChild.is() )
++        xParent.set( xChild->getParent(), UNO_QUERY );
++    if( !xParent.is() || !xPersist.is() )
++        return OUString();
++
++    OUString aProgId;
++    try
++    {
++        const comphelper::SequenceAsHashMap aBag( xParent->getPropertyValue( u"InteropGrabBag"_ustr ) );
++        const comphelper::SequenceAsHashMap aObjects( aBag.getValue( u"EmbeddedObjects"_ustr ) );
++        const comphelper::SequenceAsHashMap aObject( aObjects.getValue( xPersist->getEntryName() ) );
++        aObject.getValue( u"ProgID"_ustr ) >>= aProgId;
++    }
++    catch( const uno::Exception& )
++    {
++        TOOLS_WARN_EXCEPTION( "sc.filter", "lcl_GetProgId" );
++    }
++    return aProgId;
++}
++
++/** The kind of a file of Office from its own content. The name of its program can be a word of the user's language, and
++    Excel doesn't open such a file when it is named as one of the old kind. */
++bool lcl_FindPackageType( const uno::Sequence< sal_Int8 >& rData, OUString& rMediaType, OUString& rSuffix )
++{
++    const std::string_view aData( reinterpret_cast< const char* >( rData.getConstArray() ), rData.getLength() );
++    if( !o3tl::starts_with( aData, "PK\x03\x04" ) )
++        return false;
++
++    static const struct { std::string_view aPart; OUString aType; OUString aEnding; } aKinds[] = {
++        { "word/document.xml", u"application/vnd.openxmlformats-officedocument.wordprocessingml.document"_ustr, u"docx"_ustr },
++        { "xl/workbook.xml", u"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"_ustr, u"xlsx"_ustr },
++        { "ppt/presentation.xml", u"application/vnd.openxmlformats-officedocument.presentationml.presentation"_ustr, u"pptx"_ustr },
++    };
++    for( const auto& rKind : aKinds )
++    {
++        if( aData.find( rKind.aPart ) != std::string_view::npos )
++        {
++            rMediaType = rKind.aType;
++            rSuffix = rKind.aEnding;
++            return true;
++        }
++    }
++    return false;
++}
++
++} // namespace
++
++void XclObjOle::Prepare( sal_Int32 nShapeId )
++{
++    mnShapeId = nShapeId;
++    maData.realloc( 0 );
++
++    const uno::Reference< embed::XEmbeddedObject >& xObj = rOleObj.GetObjRef();
++    // An object without a picture would be a hole that Excel can't show.
++    if( !xObj.is() || !rOleObj.GetGraphic() )
++        return;
++
++    try
++    {
++        // Formulas have no file of their own in Excel.
++        if( SotExchange::IsMath( SvGlobalName( xObj->getClassID() ) ) )
++            return;
++
++        maProgId = lcl_GetProgId( xObj );
++        const char* pProgId = nullptr;
++        const uno::Reference< io::XInputStream > xData = oox::GetOLEObjectStream(
++                xObj, maProgId, maMediaType, maRelationType, maSuffix, pProgId );
++        if( !xData.is() )
++            return;
++        if( maProgId.isEmpty() && pProgId )
++            maProgId = OUString::createFromAscii( pProgId );
++
++        rtl::Reference< comphelper::OSequenceOutputStream > xBytes( new comphelper::OSequenceOutputStream( maData ) );
++        comphelper::OStorageHelper::CopyInputToOutput( xData, xBytes );
++        xBytes->closeOutput();
++
++        if( maSuffix == "bin" && lcl_FindPackageType( maData, maMediaType, maSuffix ) )
++            maRelationType = oox::getRelationship( Relationship::PACKAGE );
++    }
++    catch( const uno::Exception& )
++    {
++        TOOLS_WARN_EXCEPTION( "sc.filter", "XclObjOle::Prepare" );
++        maData.realloc( 0 );
++    }
++}
++
++/// Into xl/worksheets/sheet1.xml, and the object's file into xl/embeddings.
++void XclObjOle::SaveSheetXml( XclExpXmlStream& rStrm )
++{
++    sax_fastparser::FSHelperPtr pWorksheet = rStrm.GetCurrentStream();
++
++    const OUString aName = "embeddings/oleObject" + OUString::number( rStrm.getNewOLEUniqueId() ) + "." + maSuffix;
++    const uno::Reference< io::XOutputStream > xOut( rStrm.openFragmentStream( "xl/" + aName, maMediaType ) );
++    xOut->writeBytes( maData );
++    xOut->closeOutput();
++    const OUString aRelId = rStrm.addRelation( pWorksheet->getOutputStream(), maRelationType, Concat2View( "../" + aName ) );
++
++    pWorksheet->singleElement( XML_oleObject,
++            XML_progId, sax_fastparser::UseIf( maProgId, !maProgId.isEmpty() ),
++            XML_dvAspect, sax_fastparser::UseIf( "DVASPECT_ICON", rOleObj.GetAspect() == embed::Aspects::MSOLE_ICON ),
++            XML_shapeId, OString::number( mnShapeId ),
++            FSNS( XML_r, XML_id ), aRelId );
++}
++
++/// Into xl/drawings/vmlDrawing1.vml: where the object is, and what it looks like.
++void XclObjOle::SaveVml( XclExpXmlStream& rStrm )
++{
++    const sax_fastparser::FSHelperPtr pVml = rStrm.GetCurrentStream();
++    ScDocument& rDoc = rStrm.GetRoot().GetDoc();
++
++    oox::drawingml::DrawingML aDML( pVml, &rStrm, oox::drawingml::DOCUMENT_XLSX );
++    const OUString aImageId = aDML.writeGraphicToStorage( *rOleObj.GetGraphic() );
++
++    const tools::Rectangle aPlace = rOleObj.GetLogicRect();
++    const ScRange aRange = rDoc.GetRange( GetTab(), aPlace );
++    const tools::Rectangle aFrom = rDoc.GetMMRect( aRange.aStart.Col(), aRange.aStart.Row(), aRange.aStart.Col(), aRange.aStart.Row(), GetTab() );
++    const tools::Rectangle aTo = rDoc.GetMMRect( aRange.aEnd.Col(), aRange.aEnd.Row(), aRange.aEnd.Col(), aRange.aEnd.Row(), GetTab() );
++    const auto pixels = []( tools::Long nHmm ) -> OString {
++        return OString::number( std::max< sal_Int64 >( 0, o3tl::convert( nHmm, o3tl::Length::mm100, o3tl::Length::px ) ) );
++    };
++    const auto points = []( tools::Long nHmm ) -> OString {
++        return OString::number( o3tl::convert( static_cast< double >( nHmm ), o3tl::Length::mm100, o3tl::Length::pt ) ) + "pt";
++    };
++    const OString aAnchor
++        = OString::number( aRange.aStart.Col() ) + ", " + pixels( aPlace.Left() - aFrom.Left() ) + ", "
++          + OString::number( aRange.aStart.Row() ) + ", " + pixels( aPlace.Top() - aFrom.Top() ) + ", "
++          + OString::number( aRange.aEnd.Col() ) + ", " + pixels( aPlace.Right() - aTo.Left() ) + ", "
++          + OString::number( aRange.aEnd.Row() ) + ", " + pixels( aPlace.Bottom() - aTo.Top() );
++
++    // The number is found only by a name that is written as it is.
++    pVml->setAllowXEscape( false );
++    const SfxItemSet& rLook = rOleObj.GetMergedItemSet();
++    const bool bFilled = rLook.Get( XATTR_FILLSTYLE ).GetValue() == drawing::FillStyle_SOLID;
++    const bool bFramed = rLook.Get( XATTR_LINESTYLE ).GetValue() != drawing::LineStyle_NONE;
++    const auto colour = []( const Color& rColor ) -> OString { return "#" + rColor.AsRGBHexString().toUtf8(); };
++    pVml->startElement( FSNS( XML_v, XML_shape ),
++            XML_id, "_x0000_s" + OString::number( mnShapeId ),
++            XML_type, "#_x0000_t75",
++            XML_style, "position:absolute;margin-left:" + points( aPlace.Left() ) + ";margin-top:" + points( aPlace.Top() )
++                    + ";width:" + points( aPlace.GetWidth() ) + ";height:" + points( aPlace.GetHeight() ),
++            XML_alt, sax_fastparser::UseIf( rOleObj.GetDescription(), !rOleObj.GetDescription().isEmpty() ),
++            XML_filled, bFilled ? "t" : "f",
++            XML_fillcolor, sax_fastparser::UseIf( colour( rLook.Get( XATTR_FILLCOLOR ).GetColorValue() ), bFilled ),
++            XML_stroked, bFramed ? "t" : "f",
++            XML_strokecolor, sax_fastparser::UseIf( colour( rLook.Get( XATTR_LINECOLOR ).GetColorValue() ), bFramed ),
++            XML_strokeweight, sax_fastparser::UseIf( points( rLook.Get( XATTR_LINEWIDTH ).GetValue() ), bFramed && rLook.Get( XATTR_LINEWIDTH ).GetValue() > 0 ) );
++    pVml->setAllowXEscape( true );
++    pVml->singleElement( FSNS( XML_v, XML_imagedata ), FSNS( XML_o, XML_relid ), aImageId, FSNS( XML_o, XML_title ), "" );
++    pVml->startElement( FSNS( XML_x, XML_ClientData ), XML_ObjectType, "Pict" );
++    if( ScDrawLayer::GetAnchorType( rOleObj ) != SCA_CELL_RESIZE )
++        pVml->singleElement( FSNS( XML_x, XML_SizeWithCells ) );
++    if( ScDrawLayer::GetAnchorType( rOleObj ) == SCA_PAGE )
++        pVml->singleElement( FSNS( XML_x, XML_MoveWithCells ) );
++    XclXmlUtils::WriteElement( pVml, FSNS( XML_x, XML_Anchor ), aAnchor );
++    XclXmlUtils::WriteElement( pVml, FSNS( XML_x, XML_CF ), "Pict" );
++    pVml->singleElement( FSNS( XML_x, XML_AutoPict ) );
++    pVml->endElement( FSNS( XML_x, XML_ClientData ) );
++    pVml->endElement( FSNS( XML_v, XML_shape ) );
++}
++
++namespace {
++
++class PictureExport : public ShapeExport
++{
++public:
++    using ShapeExport::ShapeExport;
++    using ShapeExport::WriteGraphicObjectShapePart;
++};
++
++} // namespace
++
++/// Into xl/drawings/drawing1.xml: only the picture, when there are no data to write, as with a formula or a link.
++void XclObjOle::SaveXml( XclExpXmlStream& rStrm )
++{
++    const Graphic* pGraphic = rOleObj.GetGraphic();
++    if( HasData() || !pGraphic || !mxShape.is() )
++        return;
++
++    const sax_fastparser::FSHelperPtr pDrawing = rStrm.GetCurrentStream();
++    PictureExport aDML( XML_xdr, pDrawing, nullptr, &rStrm, drawingml::DOCUMENT_XLSX );
++    pDrawing->startElement( FSNS( XML_xdr, XML_twoCellAnchor ), XML_editAs, "oneCell" );
++    XclObjAny::WriteFromTo( rStrm, mxShape, GetTab() );
++    aDML.WriteGraphicObjectShapePart( mxShape, pGraphic );
++    pDrawing->singleElement( FSNS( XML_xdr, XML_clientData ) );
++    pDrawing->endElement( FSNS( XML_xdr, XML_twoCellAnchor ) );
++}
++
+ // --- class XclObjAny -------------------------------------------
+ 
+ XclObjAny::XclObjAny( XclExpObjectManager& rObjMgr, const Reference< XShape >& rShape, ScDocument* pDoc )
