@@ -1,0 +1,202 @@
+Letters of India as in Word. Patch 16 gives our Noto letters the size of Nirmala UI, but in a PDF they were drawn at the size that
+was asked for, so they stood apart. They are drawn at their own size now.
+A word that is too long for its line is cut between two letters, but not between a letter and the signs that belong to it: a
+vowel sign alone at the start of a line has a dotted circle beside it. In documents, on slides and in cells.
+
+--- a/editeng/source/editeng/impedit3.cxx
++++ b/editeng/source/editeng/impedit3.cxx
+@@ -2200,6 +2200,20 @@
+         {
+             // No separator in line => Chop!
+             nBreakPos = nMaxBreakPos;
++            // Quillnest: not between a letter and the signs that belong to it. A vowel sign of India alone at the start of a line
++            // has a dotted circle beside it.
++            const uno::Reference<i18n::XBreakIterator> xLetters(ImplGetBreakIterator());
++            const lang::Locale aLetterLocale(GetLocale(EditPaM(pNode, std::max(nBreakPos, rLine.GetStart()))));
++            sal_Int32 nDone = 0;
++            if ( nBreakPos > rLine.GetStart() && nBreakPos < pNode->Len() )
++            {
++                const sal_Int32 nLetter = xLetters->previousCharacters(pNode->GetString(), nBreakPos, aLetterLocale,
++                                                                       i18n::CharacterIteratorMode::SKIPCELL, 1, nDone);
++                if ( nLetter < nBreakPos
++                     && xLetters->nextCharacters(pNode->GetString(), nLetter, aLetterLocale,
++                                                 i18n::CharacterIteratorMode::SKIPCELL, 1, nDone) > nBreakPos )
++                    nBreakPos = nLetter;
++            }
+             // I18N nextCharacters !
+             if ( nBreakPos <= rLine.GetStart() )
+             {
+@@ -2207,6 +2221,9 @@
+                 nBreakPos = rLine.GetStart();
+                 // Use iterateCodePoints to avoid splitting surrogate-pairs
+                 pNode->GetString().iterateCodePoints(&nBreakPos, 1);
++                const sal_Int32 nNext = xLetters->nextCharacters(pNode->GetString(), rLine.GetStart(), aLetterLocale,
++                                                                 i18n::CharacterIteratorMode::SKIPCELL, 1, nDone);
++                nBreakPos = std::clamp(nNext, nBreakPos, pNode->Len());
+             }
+         }
+     }
+--- a/sw/source/core/text/guess.cxx
++++ b/sw/source/core/text/guess.cxx
+@@ -25,6 +25,7 @@
+ #include <pagefrm.hxx>
+ #include <tgrditem.hxx>
+ #include <com/sun/star/i18n/BreakType.hpp>
++#include <com/sun/star/i18n/CharacterIteratorMode.hpp>
+ #include <com/sun/star/i18n/WordType.hpp>
+ #include <com/sun/star/text/ParagraphHyphenationKeepType.hpp>
+ #include <i18npool/breakiterator.hxx>
+@@ -845,6 +846,21 @@
+             // causes a break cut
+             m_nBreakPos = TextFrameIndex(COMPLETE_STRING);
+             OSL_ENSURE( m_nCutPos >= rInf.GetIdx(), "Deep cut" );
++
++            // Quillnest: a word that is too long for its line is cut between two letters, but not between a letter and the signs that
++            // belong to it: a vowel sign of India alone at the start of a line has a dotted circle beside it.
++            if (const sal_Int32 nCut(m_nCutPos); nCut > sal_Int32(rInf.GetIdx()) && nCut < rInf.GetText().getLength())
++            {
++                const lang::Locale aLocale = g_pBreakIt->GetLocale( rInf.GetFont()->GetLanguage() );
++                sal_Int32 nDone = 0;
++                const sal_Int32 nLetter = g_pBreakIt->GetBreakIter()->previousCharacters(
++                    rInf.GetText(), nCut, aLocale, CharacterIteratorMode::SKIPCELL, 1, nDone );
++                const sal_Int32 nNext = g_pBreakIt->GetBreakIter()->nextCharacters(
++                    rInf.GetText(), nLetter, aLocale, CharacterIteratorMode::SKIPCELL, 1, nDone );
++                if (nNext > nCut && nLetter < nCut)
++                    m_nCutPos = nLetter > sal_Int32(rInf.GetIdx()) ? TextFrameIndex(nLetter)
++                                                                 : std::min(TextFrameIndex(nNext), rInf.GetIdx() + nMaxLen);
++            }
+             nPorLen = m_nCutPos - rInf.GetIdx();
+         }
+ 
+--- a/sw/source/core/text/portxt.cxx
++++ b/sw/source/core/text/portxt.cxx
+@@ -17,6 +17,7 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <com/sun/star/i18n/CharacterIteratorMode.hpp>
+ #include <com/sun/star/i18n/ScriptType.hpp>
+ #include <com/sun/star/uno/Reference.hxx>
+ #include <editeng/unolingu.hxx>
+@@ -300,7 +301,12 @@
+     // special case: first character does not fit to line
+     else if ( rGuess.CutPos() == rInf.GetLineStart() )
+     {
+-        SetLen( TextFrameIndex(1) );
++        // Quillnest: with the signs that belong to it. A vowel sign of India alone in the next line has a dotted circle beside it.
++        sal_Int32 nDone = 0;
++        const sal_Int32 nNext = g_pBreakIt->GetBreakIter()->nextCharacters(
++            rInf.GetText(), sal_Int32(rInf.GetIdx()), g_pBreakIt->GetLocale( rInf.GetFont()->GetLanguage() ),
++            css::i18n::CharacterIteratorMode::SKIPCELL, 1, nDone );
++        SetLen( std::clamp( TextFrameIndex(nNext) - rInf.GetIdx(), TextFrameIndex(1), std::max(TextFrameIndex(1), rInf.GetLen()) ) );
+         Width( nLineWidth );
+     }
+     else
+--- a/vcl/source/pdf/pdfwriter_impl.cxx
++++ b/vcl/source/pdf/pdfwriter_impl.cxx
+@@ -5672,6 +5672,30 @@
+     updateGraphicsState();
+ }
+ 
++namespace
++{
++/// Quillnest: letters that another font stands in for can have a size of their own (see ImplFontCache). It is how many times
++/// higher and wider they are than the size that was asked for.
++struct GlyphStretch
++{
++    double fHigh = 1.0;
++    double fWide = 1.0;
++
++    GlyphStretch(const LogicalFontInstance& rGlyphFont, const LogicalFontInstance& rAsked)
++    {
++        const vcl::font::FontSelectPattern& rOwn = rGlyphFont.GetFontSelectPattern();
++        const vcl::font::FontSelectPattern& rBase = rAsked.GetFontSelectPattern();
++        if (&rGlyphFont == &rAsked || !rBase.mnHeight || !rOwn.mnHeight)
++            return;
++        fHigh = static_cast<double>(rOwn.mnHeight) / rBase.mnHeight;
++        fWide = rOwn.mnWidth ? static_cast<double>(rOwn.mnWidth) / (rBase.mnWidth ? rBase.mnWidth : rBase.mnHeight) : fHigh;
++    }
++
++    /// Of the letters themselves, once they have the right height
++    double across() const { return fWide / fHigh; }
++};
++}
++
+ void PDFWriterImpl::drawVerticalGlyphs(
+         const std::vector<PDFGlyph>& rGlyphs,
+         OStringBuffer& rLine,
+@@ -5690,6 +5714,7 @@
+         double fDeltaAngle = 0.0;
+         double fYScale = 1.0;
+         double fTempXScale = fXScale;
++        const GlyphStretch aStretch(*rGlyphs[i].m_pFont, *GetFontInstance());
+ 
+         Point aDeltaPos;
+         if (rGlyphs[i].m_pGlyph->IsVertical())
+@@ -5715,17 +5740,17 @@
+         // perform artificial italics if necessary
+         if (rGlyphs[i].m_pFont->NeedsArtificialItalic())
+             aMat.skew(0.0, ARTIFICIAL_ITALIC_SKEW);
+-        aMat.scale( fTempXScale, fYScale );
++        aMat.scale( fTempXScale * aStretch.across(), fYScale );
+         aMat.rotate( fAngle+fDeltaAngle );
+         aMat.translate( aCurPos.X()+aDeltaPos.X(), aCurPos.Y()+aDeltaPos.Y() );
+         m_aPages.back().appendMatrix3(aMat, rLine);
+         rLine.append( " Tm" );
+-        if( i == 0 || rGlyphs[i-1].m_nMappedFontId != rGlyphs[i].m_nMappedFontId )
++        if( i == 0 || rGlyphs[i-1].m_nMappedFontId != rGlyphs[i].m_nMappedFontId || rGlyphs[i-1].m_pFont != rGlyphs[i].m_pFont )
+         {
+             rLine.append( " /F" );
+             rLine.append( rGlyphs[i].m_nMappedFontId );
+             rLine.append( ' ' );
+-            m_aPages.back().appendMappedLength( nFontHeight, rLine );
++            m_aPages.back().appendMappedLength( static_cast<sal_Int32>(std::lround(nFontHeight * aStretch.fHigh)), rLine );
+             rLine.append( " Tf" );
+         }
+         rLine.append( "<" );
+@@ -5771,6 +5796,9 @@
+         Point aCurPos(SubPixelToLogic(rGlyphs[nBeginRun].m_aPos));
+         aCurPos += rAlignOffset;
+ 
++        const GlyphStretch aStretch(*rGlyphs[nBeginRun].m_pFont, *GetFontInstance());
++        const double fRunXScale = fXScale * aStretch.across();
++
+         // perform artificial italics if necessary
+         double fSkew = 0.0;
+         if (rGlyphs[nBeginRun].m_pFont->NeedsArtificialItalic())
+@@ -5781,7 +5809,7 @@
+         // the textline matrix relative to what was set before
+         // making use of that would drive us into rounding issues
+         Matrix3 aMat;
+-        if( bFirst && nRun == 0 && fAngle == 0.0 && fXScale == 1.0 && fSkew == 0.0 )
++        if( bFirst && nRun == 0 && fAngle == 0.0 && fRunXScale == 1.0 && fSkew == 0.0 )
+         {
+             m_aPages.back().appendPoint( aCurPos, rLine );
+             rLine.append( " Td " );
+@@ -5790,7 +5818,7 @@
+         {
+             if( fSkew != 0.0 )
+                 aMat.skew( 0.0, fSkew );
+-            aMat.scale( fXScale, 1.0 );
++            aMat.scale( fRunXScale, 1.0 );
+             aMat.rotate( fAngle );
+             aMat.translate( aCurPos.X(), aCurPos.Y() );
+             m_aPages.back().appendMatrix3(aMat, rLine);
+@@ -5800,7 +5828,7 @@
+         rLine.append( "/F" );
+         rLine.append( rGlyphs[nBeginRun].m_nMappedFontId );
+         rLine.append( ' ' );
+-        m_aPages.back().appendMappedLength( nFontHeight, rLine );
++        m_aPages.back().appendMappedLength( static_cast<sal_Int32>(std::lround(nFontHeight * aStretch.fHigh)), rLine );
+         rLine.append( " Tf" );
+ 
+         // output glyphs using Tj or TJ
+@@ -5821,7 +5849,7 @@
+             COSWriter::appendHex( rGlyphs[nPos].m_nMappedGlyphId, aUnkernedLine );
+             // check if default glyph positioning is sufficient
+             const basegfx::B2DPoint aThisPos = aMat.transform( rGlyphs[nPos].m_aPos );
+-            const double fTarget = (aThisPos.getX() - aFirstPos.getX()) * 1000.0 / nPixelFontHeight;
++            const double fTarget = (aThisPos.getX() - aFirstPos.getX()) * 1000.0 / (nPixelFontHeight * aStretch.fHigh);
+             fPen += rGlyphs[nPos-1].m_nNativeWidth;
+             const double fAdjustment = std::round(fPen - fTarget);
+             SAL_WARN_IF(
