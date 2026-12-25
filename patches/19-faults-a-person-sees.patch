@@ -1,0 +1,1413 @@
+Faults that a person sees, found beside the pages of Word, Excel and PowerPoint. Sheets: coloured cells without words, cells
+with an empty text and empty pages between full ones are printed, pictures end with the cells, links look as their cell
+says, fonts of the theme, margins, workbooks without styles. Charts: a later area stands in front, labels keep the place
+that the file gives, series without a name are counted, labels are not hyphenated. Word: borders of a row, rows with a least
+height, words with a gradient, lines of web pages, files without styles, the look of a list to choose from, indents without
+a type, the empty box of Symbol. Slides: bold heading rows, lines that do not wrap, no box behind the sign of a sound.
+
+--- a/chart2/inc/ChartModel.hxx
++++ b/chart2/inc/ChartModel.hxx
+@@ -523,6 +523,8 @@
+     /** Quillnest: the chart came out of a file of Microsoft Office, so its parts
+         get the distances they have there. */
+     bool isOfficeLayout() const;
++    /// Quillnest: from a file of Microsoft Office, also an old one, which has no mark for its distances
++    bool isFromOffice() const;
+ 
+     bool isIncludeHiddenCells();
+     bool setIncludeHiddenCells( bool bIncludeHiddenCells );
+--- a/chart2/source/controller/main/PositionAndSizeHelper.cxx
++++ b/chart2/source/controller/main/PositionAndSizeHelper.cxx
+@@ -19,6 +19,7 @@
+ 
+ #include <PositionAndSizeHelper.hxx>
+ #include <ControllerLockGuard.hxx>
++#include <oox/drawingml/chart/labelposition.hxx>
+ #include <com/sun/star/chart/ChartLegendExpansion.hpp>
+ #include <com/sun/star/chart2/RelativePosition.hpp>
+ #include <com/sun/star/chart2/RelativeSize.hpp>
+@@ -68,8 +69,16 @@
+ 
+         if( xObjectProp->getPropertyValue(u"CustomLabelPosition"_ustr) >>= aCustomLabelPosition )
+         {
+-            aAbsolutePosition.Primary -= aCustomLabelPosition.Primary;
+-            aAbsolutePosition.Secondary -= aCustomLabelPosition.Secondary;
++            // Quillnest: a label with a place in the chart keeps one when it is moved
++            using namespace oox::drawingml::chart;
++            if (isLabelInChart(aCustomLabelPosition.Primary))
++                aAbsolutePosition.Primary = -LABEL_IN_CHART;
++            else
++                aAbsolutePosition.Primary -= aCustomLabelPosition.Primary;
++            if (isLabelInChart(aCustomLabelPosition.Secondary))
++                aAbsolutePosition.Secondary = -LABEL_IN_CHART;
++            else
++                aAbsolutePosition.Secondary -= aCustomLabelPosition.Secondary;
+         }
+ 
+         //the anchor point at the data label object is top/left
+--- a/chart2/source/model/main/ChartModel.cxx
++++ b/chart2/source/model/main/ChartModel.cxx
+@@ -231,7 +231,7 @@
+ 
+         // the mark of Office's distances is a property of the document
+         uno::Reference<util::XCloneable> xProperties(rOther.m_xDocumentProperties, uno::UNO_QUERY);
+-        if (xProperties.is() && rOther.isOfficeLayout())
++        if (xProperties.is() && rOther.isFromOffice())
+             m_xDocumentProperties.set(xProperties->createClone(), uno::UNO_QUERY);
+     }
+     osl_atomic_decrement(&m_refCount);
+@@ -1482,6 +1482,18 @@
+     if (!m_xDocumentProperties.is())
+         return false;
+     uno::Reference<beans::XPropertySet> xProps(
++        m_xDocumentProperties->getUserDefinedProperties(), uno::UNO_QUERY);
++    bool bLayout = false;
++    if (xProps.is() && xProps->getPropertySetInfo()->hasPropertyByName(u"OfficeLayout"_ustr))
++        xProps->getPropertyValue(u"OfficeLayout"_ustr) >>= bLayout;
++    return bLayout;
++}
++
++bool ChartModel::isFromOffice() const
++{
++    if (!m_xDocumentProperties.is())
++        return false;
++    uno::Reference<beans::XPropertySet> xProps(
+         m_xDocumentProperties->getUserDefinedProperties(), uno::UNO_QUERY);
+     return xProps.is() && xProps->getPropertySetInfo()->hasPropertyByName(u"OfficeLayout"_ustr);
+ }
+--- a/chart2/source/view/axes/VCartesianAxis.cxx
++++ b/chart2/source/view/axes/VCartesianAxis.cxx
+@@ -437,6 +437,13 @@
+     PropertyMapper::getTextLabelMultiPropertyLists(
+         xProps, rPropNames, rPropValues, false, nLimitedSpaceForText, bLimitedHeight, false);
+ 
++    // Quillnest: Office does not hyphenate the labels of a chart
++    if (rAxisProp.m_fOfficeLabelSize > 0.0)
++    {
++        if (uno::Any* pHyphens = PropertyMapper::getValuePointer(rPropValues, rPropNames, u"ParaIsHyphenation"))
++            *pHyphens <<= false;
++    }
++
+     LabelPositionHelper::doDynamicFontResize(
+         rPropValues, rPropNames, xProps, rAxisLabelProp.m_aFontReferenceSize);
+ 
+--- a/chart2/source/view/charttypes/AreaChart.cxx
++++ b/chart2/source/view/charttypes/AreaChart.cxx
+@@ -565,7 +565,7 @@
+         return;
+ 
+     //tdf#127813 Don't reverse the series in OOXML-heavy environments
+-    if( officecfg::Office::Compatibility::View::ReverseSeriesOrderAreaAndNetChart::get() && m_nDimension == 2 && ( m_bArea || !m_bCategoryXAxis ) )
++    if( !m_bFromOffice && officecfg::Office::Compatibility::View::ReverseSeriesOrderAreaAndNetChart::get() && m_nDimension == 2 && ( m_bArea || !m_bCategoryXAxis ) )
+         lcl_reorderSeries( m_aZSlots );
+ 
+     OSL_ENSURE(m_xLogicTarget.is()&&m_xFinalTarget.is(),"AreaChart is not proper initialized");
+--- a/chart2/source/view/charttypes/NetChart.cxx
++++ b/chart2/source/view/charttypes/NetChart.cxx
+@@ -321,7 +321,7 @@
+         return;
+ 
+     //tdf#127813 Don't reverse the series in OOXML-heavy environments
+-    if (officecfg::Office::Compatibility::View::ReverseSeriesOrderAreaAndNetChart::get() && m_bArea)
++    if (!m_bFromOffice && officecfg::Office::Compatibility::View::ReverseSeriesOrderAreaAndNetChart::get() && m_bArea)
+         lcl_reorderSeries( m_aZSlots );
+ 
+     OSL_ENSURE(m_xLogicTarget.is()&&m_xFinalTarget.is(),"NetChart is not proper initialized");
+--- a/chart2/source/view/charttypes/VSeriesPlotter.cxx
++++ b/chart2/source/view/charttypes/VSeriesPlotter.cxx
+@@ -655,6 +655,9 @@
+         if( !xTextShape.is() )
+             return xTextShape;
+ 
++        if( m_bFromOffice )
++            xTextShape->SvxShape::setPropertyValue( u"ParaIsHyphenation"_ustr, uno::Any( false ) );
++
+         // we need to use a default value for the maximum width property ?
+         if( nTextWidth == 0 && bTextWrap )
+         {
+--- a/chart2/source/view/inc/VSeriesPlotter.hxx
++++ b/chart2/source/view/inc/VSeriesPlotter.hxx
+@@ -253,6 +253,8 @@
+     //better performance for big data
+     void setCoordinateSystemResolution( const css::uno::Sequence< sal_Int32 >& rCoordinateSystemResolution );
+     bool PointsWereSkipped() const { return m_bPointsWereSkipped;}
++    /// Quillnest: in Office a later area stands in front of an earlier one, and labels are not hyphenated
++    void setFromOffice( bool bFromOffice ) { m_bFromOffice = bFromOffice; }
+     void setPieLabelsAllowToMove( bool bIsPieOrDonut ) { m_bPieLabelsAllowToMove = bIsPieOrDonut; };
+     void setAvailableOuterRect( const basegfx::B2IRectangle& aAvailableOuterRect ) { m_aAvailableOuterRect = aAvailableOuterRect; };
+ 
+@@ -430,6 +432,7 @@
+     css::uno::Sequence< sal_Int32 >    m_aCoordinateSystemResolution;
+     bool m_bPointsWereSkipped;
+     bool m_bPieLabelsAllowToMove;
++    bool m_bFromOffice = false;
+     basegfx::B2IRectangle m_aAvailableOuterRect;
+     css::awt::Size m_aPageReferenceSize;
+ 
+--- a/chart2/source/view/main/SeriesPlotterContainer.cxx
++++ b/chart2/source/view/main/SeriesPlotterContainer.cxx
+@@ -259,6 +259,7 @@
+             m_aSeriesPlotterList.push_back(std::unique_ptr<VSeriesPlotter>(pPlotter));
+             pPlotter->setNumberFormatsSupplier(xNumberFormatsSupplier);
+             pPlotter->setColorScheme(xColorScheme);
++            pPlotter->setFromOffice(rChartModel.isFromOffice());
+             if (pVCooSys)
+                 pPlotter->setExplicitCategoriesProvider(pVCooSys->getExplicitCategoriesProvider());
+             sal_Int32 nMissingValueTreatment
+--- a/chart2/source/view/main/VDataSeries.cxx
++++ b/chart2/source/view/main/VDataSeries.cxx
+@@ -17,6 +17,7 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <oox/drawingml/chart/labelposition.hxx>
+ #include <limits>
+ #include <VDataSeries.hxx>
+ #include <DataSeries.hxx>
+@@ -636,8 +637,15 @@
+         uno::Reference< beans::XPropertySet > xPointProps(getPropertiesOfPoint(nPointIndex));
+         if( xPointProps.is() && (xPointProps->getPropertyValue(u"CustomLabelPosition"_ustr) >>= aCustomLabelPosition))
+         {
+-            aPos.X = static_cast<sal_Int32>(aCustomLabelPosition.Primary * m_aReferenceSize.Width) + aTextShapePos.X;
+-            aPos.Y = static_cast<sal_Int32>(aCustomLabelPosition.Secondary * m_aReferenceSize.Height) + aTextShapePos.Y;
++            using namespace oox::drawingml::chart;
++            if (isLabelInChart(aCustomLabelPosition.Primary))
++                aPos.X = static_cast<sal_Int32>((aCustomLabelPosition.Primary - LABEL_IN_CHART) * m_aReferenceSize.Width);
++            else
++                aPos.X = static_cast<sal_Int32>(aCustomLabelPosition.Primary * m_aReferenceSize.Width) + aTextShapePos.X;
++            if (isLabelInChart(aCustomLabelPosition.Secondary))
++                aPos.Y = static_cast<sal_Int32>((aCustomLabelPosition.Secondary - LABEL_IN_CHART) * m_aReferenceSize.Height);
++            else
++                aPos.Y = static_cast<sal_Int32>(aCustomLabelPosition.Secondary * m_aReferenceSize.Height) + aTextShapePos.Y;
+         }
+     }
+     catch (const uno::Exception&)
+--- a/drawinglayer/source/primitive2d/mediaprimitive2d.cxx
++++ b/drawinglayer/source/primitive2d/mediaprimitive2d.cxx
+@@ -35,23 +35,24 @@
+         Primitive2DReference MediaPrimitive2D::create2DDecomposition(const geometry::ViewInformation2D& rViewInformation) const
+         {
+             Primitive2DContainer xRetval;
+-            xRetval.resize(1);
+-
+-            // create background object
+-            basegfx::B2DPolygon aBackgroundPolygon(basegfx::utils::createUnitPolygon());
+-            aBackgroundPolygon.transform(getTransform());
+-            const Primitive2DReference xRefBackground(
+-                new PolyPolygonColorPrimitive2D(
+-                    basegfx::B2DPolyPolygon(aBackgroundPolygon),
+-                    getBackgroundColor()));
+-            xRetval[0] = xRefBackground;
+ 
+             if(GraphicType::Bitmap == maSnapshot.GetType() || GraphicType::GdiMetafile == maSnapshot.GetType())
+             {
++                // The picture stands for the sound or the film. It may be see-through, such as the
++                // sign of a sound on a slide, so nothing lies behind it.
+                 const GraphicObject aGraphicObject(maSnapshot);
+                 const GraphicAttr aGraphicAttr;
+-                xRetval.resize(2);
+-                xRetval[1] = new GraphicPrimitive2D(getTransform(), aGraphicObject, aGraphicAttr);
++                xRetval.push_back(new GraphicPrimitive2D(getTransform(), aGraphicObject, aGraphicAttr));
++            }
++            else
++            {
++                // create background object
++                basegfx::B2DPolygon aBackgroundPolygon(basegfx::utils::createUnitPolygon());
++                aBackgroundPolygon.transform(getTransform());
++                xRetval.push_back(
++                    new PolyPolygonColorPrimitive2D(
++                        basegfx::B2DPolyPolygon(aBackgroundPolygon),
++                        getBackgroundColor()));
+             }
+ 
+             if(getDiscreteBorder())
+--- a/drawinglayer/source/processor2d/vclmetafileprocessor2d.cxx
++++ b/drawinglayer/source/processor2d/vclmetafileprocessor2d.cxx
+@@ -568,6 +568,19 @@
+     // draw to logic coordinates, do not initialize maCurrentTransformation to viewTransformation
+     // but only to ObjectTransformation. Do not change MapMode of destination.
+     maCurrentTransformation = rViewInformation.getObjectTransformation();
++
++    // Quillnest: a mask takes the place of the clip region that the target has
++    // already. A cut picture was painted beyond it.
++    if (rOutDev.IsClipRegion())
++    {
++        const vcl::Region aRegion(rOutDev.GetClipRegion());
++        if (aRegion.IsRectangle())
++        {
++            const tools::Rectangle aRect(aRegion.GetBoundRect());
++            maClipPolyPolygon = basegfx::B2DPolyPolygon(basegfx::utils::createPolygonFromRect(
++                basegfx::B2DRange(aRect.Left(), aRect.Top(), aRect.Right(), aRect.Bottom())));
++        }
++    }
+ }
+ 
+ VclMetafileProcessor2D::~VclMetafileProcessor2D()
+--- /dev/null
++++ b/include/oox/drawingml/chart/labelposition.hxx
+@@ -0,0 +1,21 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++#pragma once
++
++// Quillnest: the CustomLabelPosition of a data label counts from the place the
++// chart itself would choose. Office also has labels with a place in the chart
++// (c:xMode, c:yMode "edge"). They are kept as that place plus ten widths and
++// heights of the chart, which no label moved by hand can have, so that they
++// come through every way in which a chart is kept.
++namespace oox::drawingml::chart
++{
++constexpr double LABEL_IN_CHART = 10.0;
++
++constexpr bool isLabelInChart(double fPosition) { return fPosition > LABEL_IN_CHART / 2; }
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/oox/source/drawingml/chart/seriesconverter.cxx
++++ b/oox/source/drawingml/chart/seriesconverter.cxx
+@@ -47,6 +47,7 @@
+ #include <drawingml/chart/typegroupmodel.hxx>
+ #include <drawingml/fillproperties.hxx>
+ #include <oox/core/xmlfilterbase.hxx>
++#include <oox/drawingml/chart/labelposition.hxx>
+ #include <oox/helper/modelobjecthelper.hxx>
+ #include <oox/token/properties.hxx>
+ #include <oox/token/tokens.hxx>
+@@ -332,6 +333,10 @@
+         if( mrModel.mxLayout && !mrModel.mxLayout->mbAutoLayout )
+         {
+             RelativePosition aPos(mrModel.mxLayout->mfX, mrModel.mxLayout->mfY, css::drawing::Alignment_TOP_LEFT);
++            if (mrModel.mxLayout->mnXMode == XML_edge)
++                aPos.Primary += LABEL_IN_CHART;
++            if (mrModel.mxLayout->mnYMode == XML_edge)
++                aPos.Secondary += LABEL_IN_CHART;
+             aPropSet.setProperty(PROP_CustomLabelPosition, aPos);
+             const RelativeSize aSize(mrModel.mxLayout->mfW, mrModel.mxLayout->mfH);
+             aPropSet.setProperty(PROP_CustomLabelSize, aSize);
+@@ -1042,6 +1047,16 @@
+ {
+     DataSourceModel* pValues = mrModel.maSources.get( eSourceType ).get();
+     TextModel* pTitle = bUseTextLabel ? mrModel.mxText.get() : nullptr;
++    // Quillnest: Office counts the series without a name, chart2 calls them
++    // after their row or column.
++    TextModel aCounted;
++    if (bUseTextLabel && !pTitle)
++    {
++        DataSequenceModel& rName = aCounted.mxDataSeq.create();
++        rName.maData[0] <<= OUString("Series" + OUString::number(mrModel.mnOrder + 1));
++        rName.mnPointCount = 1;
++        pTitle = &aCounted;
++    }
+     return lclCreateLabeledDataSequence( *this, pValues, rRole, pTitle, eSourceType );
+ }
+ 
+--- a/oox/source/drawingml/table/predefined-table-styles.cxx
++++ b/oox/source/drawingml/table/predefined-table-styles.cxx
+@@ -237,9 +237,6 @@
+ 
+     // Text Style definitions for table parts
+ 
+-    bool bFirstRowTextBoldStyle = false;
+-    bool bFirstColTextBoldStyle = false;
+-    bool bLastColTextBoldStyle = false;
+ 
+     // Text Color definitions for table parts
+ 
+@@ -565,10 +562,6 @@
+         setBorderLineType(pFirstRowBottomBorder, XML_solidFill);
+         setBorderLineType(pLastRowTopBorder, XML_solidFill);
+ 
+-        bFirstRowTextBoldStyle = true;
+-        bFirstColTextBoldStyle = true;
+-        bLastColTextBoldStyle = true;
+-
+         wholeTblTextColor.setSchemeClr(XML_tx1);
+         firstRowTextColor.setSchemeClr(XML_tx1);
+         lastColTextColor.setSchemeClr(XML_tx1);
+@@ -907,9 +900,12 @@
+     pTableStyle->getStyleId() = styleId;
+     pTableStyle->getStyleName() = style_name;
+ 
+-    pTableStyle->getFirstRow().getTextBoldStyle() = bFirstRowTextBoldStyle;
+-    pTableStyle->getFirstCol().getTextBoldStyle() = bFirstColTextBoldStyle;
+-    pTableStyle->getLastCol().getTextBoldStyle() = bLastColTextBoldStyle;
++    // Quillnest: in every style of PowerPoint but the two without a style, the
++    // heading and total rows and the first and last columns are bold.
++    pTableStyle->getFirstRow().getTextBoldStyle() = true;
++    pTableStyle->getLastRow().getTextBoldStyle() = true;
++    pTableStyle->getFirstCol().getTextBoldStyle() = true;
++    pTableStyle->getLastCol().getTextBoldStyle() = true;
+ 
+     pTableStyle->getWholeTbl().getTextColor() = std::move(wholeTblTextColor);
+     pTableStyle->getFirstRow().getTextColor() = std::move(firstRowTextColor);
+--- a/oox/source/export/chartexport.cxx
++++ b/oox/source/export/chartexport.cxx
+@@ -22,6 +22,7 @@
+ #include <oox/token/tokens.hxx>
+ #include <oox/core/xmlfilterbase.hxx>
+ #include <oox/export/chartexport.hxx>
++#include <oox/drawingml/chart/labelposition.hxx>
+ #include <oox/export/chartgeographyexport.hxx>
+ #include <oox/export/shapes.hxx>
+ #include <oox/token/relationship.hxx>
+@@ -5980,6 +5981,17 @@
+                     pFS->startElement(FSNS(XML_c, XML_layout));
+                     pFS->startElement(FSNS(XML_c, XML_manualLayout));
+ 
++                    using namespace oox::drawingml::chart;
++                    if (isLabelInChart(aCustomLabelPosition.Primary))
++                    {
++                        pFS->singleElement(FSNS(XML_c, XML_xMode), XML_val, "edge");
++                        aCustomLabelPosition.Primary -= LABEL_IN_CHART;
++                    }
++                    if (isLabelInChart(aCustomLabelPosition.Secondary))
++                    {
++                        pFS->singleElement(FSNS(XML_c, XML_yMode), XML_val, "edge");
++                        aCustomLabelPosition.Secondary -= LABEL_IN_CHART;
++                    }
+                     pFS->singleElement(FSNS(XML_c, XML_x), XML_val, OString::number(aCustomLabelPosition.Primary));
+                     pFS->singleElement(FSNS(XML_c, XML_y), XML_val, OString::number(aCustomLabelPosition.Secondary));
+ 
+--- a/sc/inc/document.hxx
++++ b/sc/inc/document.hxx
+@@ -574,6 +574,9 @@
+     bool                bNoListening;
+     bool                mbIdleEnabled;
+     bool                mbExcelPages = false;
++    std::map<SCTAB, std::pair<SCCOL, SCROW>> maExcelLastCells;
++    /// Quillnest: the first and last row of the cells with a text of no letters, by column. Excel prints them.
++    std::map<SCTAB, std::map<SCCOL, std::pair<SCROW, SCROW>>> maExcelEmptyTexts;
+     bool                bInLinkUpdate;                  // TableLink or AreaLink
+     bool                bChartListenerCollectionNeedsUpdate;
+     // are/were there RC_FORCED formula cells in the document (if set once to TRUE then set forever)
+@@ -2431,6 +2434,16 @@
+     void            EnableIdle(bool bDo) { mbIdleEnabled = bDo; }
+     /** The document was opened only for its pages, which are to look as those of Excel. */
+     void            SetExcelPages() { mbExcelPages = true; }
++    bool            IsExcelPages() const { return mbExcelPages; }
++    /** The last column and row in which the file itself has a cell that can be seen, such as a
++        coloured one without words. Excel prints these cells too. */
++    void            SetExcelLastCell(SCTAB nTab, SCCOL nCol, SCROW nRow) { maExcelLastCells[nTab] = { nCol, nRow }; }
++    void            SetExcelEmptyTexts(SCTAB nTab, const std::map<SCCOL, std::pair<SCROW, SCROW>>& rTexts) { maExcelEmptyTexts[nTab] = rTexts; }
++    const std::pair<SCCOL, SCROW>* GetExcelLastCell(SCTAB nTab) const
++    {
++        const auto it = maExcelLastCells.find(nTab);
++        return it == maExcelLastCells.end() ? nullptr : &it->second;
++    }
+ 
+     bool            IsDetectiveDirty() const     { return bDetectiveDirty; }
+     void            SetDetectiveDirty(bool bSet) { bDetectiveDirty = bSet; }
+--- a/sc/source/core/data/documen9.cxx
++++ b/sc/source/core/data/documen9.cxx
+@@ -36,6 +36,7 @@
+ #include <sfx2/printer.hxx>
+ 
+ #include <document.hxx>
++#include <dociter.hxx>
+ #include <docoptio.hxx>
+ #include <docsh.hxx>
+ #include <table.hxx>
+@@ -475,6 +476,27 @@
+         // We want to print sheets with borders even if there is no cell content.
+         return false;
+ 
++    if (const auto it = maExcelEmptyTexts.find(nTab); it != maExcelEmptyTexts.end())
++    {
++        for (const auto& [nCol, rRows] : it->second)
++        {
++            if (nCol >= nStartCol && nCol <= nEndCol && rRows.first <= nEndRow && rRows.second >= nStartRow)
++                return false;
++        }
++    }
++
++    if (const std::pair<SCCOL, SCROW>* pLast = GetExcelLastCell(nTab))
++    {
++        // Excel prints a page of coloured cells without words
++        ScDocAttrIterator aIter(const_cast<ScDocument&>(*this), nTab, nStartCol, nStartRow,
++                                std::min(nEndCol, pLast->first), std::min(nEndRow, pLast->second));
++        SCCOL nCol;
++        SCROW nRow1, nRow2;
++        while (const ScPatternAttr* pPattern = aIter.GetNext(nCol, nRow1, nRow2))
++            if (pPattern->IsVisible())
++                return false;
++    }
++
+     tools::Rectangle aMMRect;
+     if ( pLastRange && pLastMM && nTab == pLastRange->aStart.Tab() &&
+             nStartRow == pLastRange->aStart.Row() && nEndRow == pLastRange->aEnd.Row() )
+--- a/sc/source/core/data/table1.cxx
++++ b/sc/source/core/data/table1.cxx
+@@ -758,6 +758,13 @@
+         }
+     }
+ 
++    if (const std::pair<SCCOL, SCROW>* pLast = rDocument.GetExcelLastCell(nTab))
++    {
++        bFound = true;
++        nMaxX = std::max(nMaxX, pLast->first);
++        nMaxY = std::max(nMaxY, pLast->second);
++    }
++
+     rEndCol = nMaxX;
+     rEndRow = nMaxY;
+     return bFound;
+--- a/sc/source/core/tool/editutil.cxx
++++ b/sc/source/core/tool/editutil.cxx
+@@ -230,6 +230,10 @@
+                     ;
+             }
+ 
++            // Quillnest: on the pages of an Excel file a link looks as its cell says
++            if (pDoc && pDoc->IsExcelPages())
++                break;
++
+             svtools::ColorConfigEntry eEntry =
+                 INetURLHistory::GetOrCreate()->QueryUrl(aURL) ? svtools::LINKSVISITED : svtools::LINKS;
+ 
+--- a/sc/source/filter/excel/xichart.cxx
++++ b/sc/source/filter/excel/xichart.cxx
+@@ -23,6 +23,8 @@
+ #include <memory>
+ #include <utility>
+ 
++#include <com/sun/star/beans/PropertyAttribute.hpp>
++#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+ #include <com/sun/star/frame/XModel.hpp>
+ #include <com/sun/star/drawing/Direction3D.hpp>
+ #include <com/sun/star/drawing/ProjectionMode.hpp>
+@@ -4401,6 +4403,16 @@
+     Reference< XChartDocument > xChartDoc( xModel, UNO_QUERY );
+     if( xChartDoc.is() )
+     {
++        // Quillnest: chart2 puts the areas one before the other as Excel does
++        try
++        {
++            Reference< css::document::XDocumentPropertiesSupplier > xSupplier( xChartDoc, UNO_QUERY_THROW );
++            xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
++                u"OfficeLayout"_ustr, css::beans::PropertyAttribute::REMOVABLE, Any( false ) );
++        }
++        catch( const Exception& )
++        {
++        }
+         if( mxChartData )
+             mxChartData->Convert( xChartDoc, rDffConv, rObjName, rChartRect );
+         if( mxChartDrawing )
+--- a/sc/source/filter/inc/sheetdatabuffer.hxx
++++ b/sc/source/filter/inc/sheetdatabuffer.hxx
+@@ -203,6 +203,10 @@
+     };
+     typedef ::std::vector< MergedRange > MergedRangeVector;
+ 
++    /** Tells the document the last cell of the file that can be seen, for the pages. */
++    void                finalizeLastCell();
++    std::map<SCCOL, std::pair<SCROW, SCROW>> maEmptyTexts; /// First and last row of the texts without letters, by column.
++
+     ColStyles           maStylesPerColumn;      /// Stores cell styles by column ( in row ranges )
+     ArrayFormulaVector  maArrayFormulas;        /// All array formulas in the sheet.
+     std::vector< TableOperation >
+--- a/sc/source/filter/inc/stylesbuffer.hxx
++++ b/sc/source/filter/inc/stylesbuffer.hxx
+@@ -238,6 +238,9 @@
+     /** Imports a font style flag from a DXF record. */
+     void                importDxfFlag( sal_Int32 nElement, SequenceInputStream& rStrm );
+ 
++    /** Returns true, if the file says anything about this font. */
++    bool                hasAttribs() const { return mbAttribs; }
++
+     /** Returns the font model structure. This function can be called before
+         finalizeImport() has been called. */
+     const FontModel& getModel() const { return maModel; }
+@@ -265,6 +268,7 @@
+     ApiFontData         maApiData;
+     ApiFontUsedFlags    maUsedFlags;
+     bool                mbDxf;
++    bool                mbAttribs = false;
+ };
+ 
+ typedef std::shared_ptr< Font > FontRef;
+@@ -659,6 +663,8 @@
+ 
+     /** Final processing after import of all style settings. */
+     void                finalizeImport();
++    /** A style that sets only the first font. */
++    void                setFirstFont() { maModel.mbCellXf = false; maModel.mnFontId = 0; maModel.mbFontUsed = true; }
+ 
+     /** Returns true, if the XF is a cell XF, and false, if it is a style XF. */
+     bool         isCellXf() const { return maModel.mbCellXf; }
+@@ -756,6 +762,9 @@
+ public:
+     explicit            CellStyle( const WorkbookHelper& rHelper );
+ 
++    /** Makes this the style of all cells that have none, with the first style XF. */
++    void                setNormal();
++
+     /** Imports passed attributes from the cellStyle element. */
+     void                importCellStyle( const AttributeList& rAttribs );
+     /** Imports style settings from a CELLSTYLE record. */
+@@ -787,6 +796,9 @@
+ public:
+     explicit            CellStyleBuffer( const WorkbookHelper& rHelper );
+ 
++    /** Appends the style of all cells that have none. */
++    void                createNormalStyle();
++
+     /** Appends and returns a new named cell style object. */
+     CellStyleRef        importCellStyle( const AttributeList& rAttribs );
+     /** Imports the CELLSTYLE record from the passed stream. */
+@@ -902,6 +914,8 @@
+ 
+     /** Final processing after import of all style settings. */
+     void                finalizeImport();
++    /** The styles of a workbook without a part for them: Calibri 11, as in Excel. */
++    void                createDefaults();
+ 
+     /** Returns the palette color with the specified index. */
+     ::Color             getPaletteColor( sal_Int32 nIndex ) const;
+--- a/sc/source/filter/oox/pagesettings.cxx
++++ b/sc/source/filter/oox/pagesettings.cxx
+@@ -62,9 +62,9 @@
+ 
+ namespace {
+ 
+-const double OOX_MARGIN_DEFAULT_LR                  = 0.748;    /// Left/right default margin in inches.
+-const double OOX_MARGIN_DEFAULT_TB                  = 0.984;    /// Top/bottom default margin in inches.
+-const double OOX_MARGIN_DEFAULT_HF                  = 0.512;    /// Header/footer default margin in inches.
++const double OOX_MARGIN_DEFAULT_LR                  = 0.7;      /// Left/right default margin in inches.
++const double OOX_MARGIN_DEFAULT_TB                  = 0.75;     /// Top/bottom default margin in inches.
++const double OOX_MARGIN_DEFAULT_HF                  = 0.3;      /// Header/footer default margin in inches.
+ 
+ const sal_uInt16 BIFF12_PRINTOPT_HORCENTER          = 0x0001;
+ const sal_uInt16 BIFF12_PRINTOPT_VERCENTER          = 0x0002;
+--- a/sc/source/filter/oox/richstring.cxx
++++ b/sc/source/filter/oox/richstring.cxx
+@@ -75,6 +75,9 @@
+ 
+ void RichStringPortion::finalizeImport(const WorkbookHelper& rHelper)
+ {
++    // Properties that say nothing leave the text as its cell is.
++    if( mxFont && !mxFont->hasAttribs() )
++        mxFont.reset();
+     if( mxFont )
+         mxFont->finalizeImport();
+     else if( mnFontId >= 0 )
+--- a/sc/source/filter/oox/sheetdatabuffer.cxx
++++ b/sc/source/filter/oox/sheetdatabuffer.cxx
+@@ -113,6 +113,15 @@
+ {
+     if (!rText.isEmpty())
+         getDocImport().setStringCell(rModel.maCellAddr, rText);
++    else
++    {
++        auto [it, bNew] = maEmptyTexts.try_emplace(rModel.maCellAddr.Col(), rModel.maCellAddr.Row(), rModel.maCellAddr.Row());
++        if (!bNew)
++        {
++            it->second.first = std::min(it->second.first, rModel.maCellAddr.Row());
++            it->second.second = std::max(it->second.second, rModel.maCellAddr.Row());
++        }
++    }
+ 
+     setCellFormat( rModel );
+ }
+@@ -456,10 +465,44 @@
+     }
+ }
+ 
++void SheetDataBuffer::finalizeLastCell()
++{
++    // More pages of cells without words than this help nobody.
++    constexpr SCROW nMostRows = 5000;
++
++    SCCOL nLastCol = -1;
++    SCROW nLastRow = -1;
++    for (const auto& [rKey, rRanges] : maXfIdRangeLists)
++    {
++        Xf* pXf = getStyles().getCellXf(rKey.first).get();
++        if (rRanges.empty() || !pXf || !pXf->createPattern().IsVisible())
++            continue;
++        for (const ScRange& rRange : rRanges)
++        {
++            nLastCol = std::max(nLastCol, rRange.aEnd.Col());
++            nLastRow = std::max(nLastRow, rRange.aEnd.Row());
++        }
++    }
++    // Excel also counts a cell whose text has no letters
++    for (const auto& [nCol, rRows] : maEmptyTexts)
++    {
++        nLastCol = std::max(nLastCol, nCol);
++        nLastRow = std::max(nLastRow, rRows.second);
++    }
++    if (nLastCol >= 0 && nLastRow < nMostRows)
++    {
++        getScDocument().SetExcelLastCell(getSheetIndex(), nLastCol, nLastRow);
++        getScDocument().SetExcelEmptyTexts(getSheetIndex(), maEmptyTexts);
++    }
++}
++
+ void SheetDataBuffer::finalizeImport()
+ {
+     ScDocumentImport& rDocImport = getDocImport();
+ 
++    if (getScDocument().IsExcelPages())
++        finalizeLastCell();
++
+     SCTAB nStartTabInvalidatedIters(SCTAB_MAX);
+     SCTAB nEndTabInvalidatedIters(0);
+ 
+--- a/sc/source/filter/oox/sheetdatacontext.cxx
++++ b/sc/source/filter/oox/sheetdatacontext.cxx
+@@ -239,8 +239,12 @@
+     else
+     {
+         // empty cell, update cell type
++        const bool bEmptyText = maCellData.mnCellType == XML_inlineStr;
+         maCellData.mnCellType = XML_TOKEN_INVALID;
+-        mrSheetData.setBlankCell( maCellData );
++        if( bEmptyText )
++            mrSheetData.setStringCell( maCellData, OUString() );
++        else
++            mrSheetData.setBlankCell( maCellData );
+     }
+ }
+ 
+--- a/sc/source/filter/oox/stylesbuffer.cxx
++++ b/sc/source/filter/oox/stylesbuffer.cxx
+@@ -88,6 +88,7 @@
+ #include <stlsheet.hxx>
+ #include <biffhelper.hxx>
+ #include <docuno.hxx>
++#include <docmodel/theme/Theme.hxx>
+ #include <tablestyle.hxx>
+ 
+ namespace oox::xls {
+@@ -607,6 +608,7 @@
+ 
+ void Font::importAttribs( sal_Int32 nElement, const AttributeList& rAttribs )
+ {
++    mbAttribs = true;
+     const FontModel& rDefModel = getTheme().getDefaultFontModel();
+     switch( nElement )
+     {
+@@ -777,6 +779,23 @@
+ 
+ void Font::finalizeImport()
+ {
++    // A font of the theme's scheme is the one the theme names, whatever name stands beside it.
++    if( (maModel.mnScheme == XML_major || maModel.mnScheme == XML_minor) && maUsedFlags.mbNameUsed )
++    {
++        const oox::drawingml::Theme& rTheme = getTheme();
++        const std::shared_ptr<model::Theme>& pTheme = rTheme.oox::drawingml::Theme::getTheme();
++        if( pTheme && pTheme->getColorSet() )   // without colours the file has no theme of its own
++        {
++            const model::FontScheme& rScheme = pTheme->getFontScheme();
++            const OUString& rName = (maModel.mnScheme == XML_major ? rScheme.getMajorLatin() : rScheme.getMinorLatin()).maTypeface;
++            if( !rName.isEmpty() && rName != maModel.maName )
++            {
++                maModel.maName = rName;
++                maModel.mnCharSet = -1;
++            }
++        }
++    }
++
+     // font name
+     maApiData.maDesc.Name = maModel.maName;
+ 
+@@ -2768,6 +2787,13 @@
+ {
+ }
+ 
++void CellStyle::setNormal()
++{
++    maModel.mnXfId = 0;
++    maModel.mnBuiltinId = OOX_STYLE_NORMAL;
++    maModel.mbBuiltin = true;
++}
++
+ void CellStyle::importCellStyle( const AttributeList& rAttribs )
+ {
+     maModel.maName      = rAttribs.getXString( XML_name, OUString() );
+@@ -2862,6 +2888,13 @@
+     return xCellStyle;
+ }
+ 
++void CellStyleBuffer::createNormalStyle()
++{
++    CellStyleRef xCellStyle = std::make_shared<CellStyle>( *this );
++    xCellStyle->setNormal();
++    insertCellStyle( xCellStyle );
++}
++
+ void CellStyleBuffer::finalizeImport()
+ {
+     // calculate final names of all styles
+@@ -3116,6 +3149,17 @@
+     maCellStyles.importCellStyle( rStrm );
+ }
+ 
++void StylesBuffer::createDefaults()
++{
++    FontModel aModel;
++    aModel.maName = "Calibri";
++    aModel.mfHeight = 11.0;
++    maFonts.push_back( std::make_shared<Font>( *this, std::move( aModel ) ) );
++    createStyleXf()->setFirstFont();
++    maCellStyles.createNormalStyle();
++    finalizeImport();
++}
++
+ void StylesBuffer::finalizeImport()
+ {
+     // fonts first, are needed to finalize unit converter and XFs below
+--- a/sc/source/filter/oox/workbookfragment.cxx
++++ b/sc/source/filter/oox/workbookfragment.cxx
+@@ -391,6 +391,8 @@
+     OUString aStylesFragmentPath = getFragmentPathFromFirstTypeFromOfficeDoc( u"styles" );
+     if( !aStylesFragmentPath.isEmpty() )
+         importOoxFragment( new StylesFragment( *this, aStylesFragmentPath ) );
++    else
++        getStyles().createDefaults();
+     xGlobalSegment->setPosition( 0.5 );
+ 
+     // read the shared string table substream (requires finalized styles buffer)
+--- a/sc/source/filter/oox/worksheethelper.cxx
++++ b/sc/source/filter/oox/worksheethelper.cxx
+@@ -941,6 +941,15 @@
+ void WorksheetGlobals::finalizeWorksheetImport()
+ {
+     lclUpdateProgressBar( mxRowProgress, 1.0 );
++
++    // Rows for which the file gives no height at all are as high as Excel makes them for its own default font.
++    if( maDefRowModel.mfHeight <= 0.0 && getUnitConverter().isForPages() )
++    {
++        const FontModel& rFont = getStyles().getDefaultFontModel();
++        if( rFont.maName == "Calibri" && rFont.mfHeight == 11.0 )
++            maDefRowModel.mfHeight = 15.0;
++    }
++
+     maSheetData.finalizeImport();
+ 
+     getCondFormats().finalizeImport();
+--- a/sc/source/ui/inc/printfun.hxx
++++ b/sc/source/ui/inc/printfun.hxx
+@@ -177,6 +177,8 @@
+     PrintPageRangesInput m_aInput;
+ 
+     void calculate(ScDocument& rDoc, PrintPageRangesInput const& rInput);
++    /// Quillnest: the pages after the last one with something on it
++    void hideLastEmptyPages(const ScDocument& rDoc);
+ };
+ 
+ } // end sc namespace
+--- a/sc/source/ui/view/printfun.cxx
++++ b/sc/source/ui/view/printfun.cxx
+@@ -1639,6 +1639,27 @@
+ 
+     // test if all paint parts are hidden, then a paint is not necessary at all
+     const Point aMMOffset(aOutputData.PrePrintDrawingLayer(nLogStX, nLogStY));
++
++    // On the pages of Excel a picture that goes on to the next page ends with the cells.
++    auto aPrintDrawingLayer = [&](SdrLayerID nLayer)
++    {
++        if (!rDoc.IsExcelPages())
++        {
++            aOutputData.PrintDrawingLayer(nLayer, aMMOffset);
++            return;
++        }
++        const MapMode aOldMode(pDev->GetMapMode());
++        pDev->Push(vcl::PushFlags::CLIPREGION);
++        pDev->SetMapMode(aOffsetMode);
++        // a line on the edge of the last cell keeps its width
++        constexpr tools::Long nEdge = 18;
++        pDev->IntersectClipRegion(tools::Rectangle(
++            Point(nScrX - nEdge, nScrY - nEdge),
++            Size(aOutputData.GetScrW() + 2 * nEdge, aOutputData.GetScrH() + 2 * nEdge)));
++        pDev->SetMapMode(aOldMode);
++        aOutputData.PrintDrawingLayer(nLayer, aMMOffset);
++        pDev->Pop();
++    };
+     const bool bHideAllDrawingLayer( pDrawView && pDrawView->getHideOle() && pDrawView->getHideChart()
+             && pDrawView->getHideDraw() && pDrawView->getHideFormControl() );
+ 
+@@ -1648,7 +1669,7 @@
+         //  don's set Clipping here (Mapmode is being moved)
+ 
+         // #i72502#
+-        aOutputData.PrintDrawingLayer(SC_LAYER_BACK, aMMOffset);
++        aPrintDrawingLayer(SC_LAYER_BACK);
+     }
+ 
+     pDev->SetMapMode(aOffsetMode);
+@@ -1700,17 +1721,17 @@
+     if(!bHideAllDrawingLayer)
+     {
+         // #i72502#
+-        aOutputData.PrintDrawingLayer(SC_LAYER_FRONT, aMMOffset);
++        aPrintDrawingLayer(SC_LAYER_FRONT);
+     }
+ 
+     if (bTaggedPDF)
+     {
+-        aOutputData.PrintDrawingLayer(SC_LAYER_CONTROLS, aMMOffset);
++        aPrintDrawingLayer(SC_LAYER_CONTROLS);
+         pPDF->EndStructureElement();
+     }
+ 
+     // #i72502#
+-    aOutputData.PrintDrawingLayer(SC_LAYER_INTERN, aMMOffset);
++    aPrintDrawingLayer(SC_LAYER_INTERN);
+ 
+     if (!bTaggedPDF)
+         aOutputData.PostPrintDrawingLayer(aMMOffset); // #i74768#
+@@ -3149,6 +3170,11 @@
+         ++m_nPagesX;
+     }
+ 
++    // Quillnest: Excel leaves out the empty pages after the last full one, but not
++    // those between full ones. A sheet with cells far apart would have too many.
++    const bool bExcelPages = m_aInput.m_bSkipEmpty && rDoc.IsExcelPages() && nRealCnt < 5000;
++    const bool bSkipEmpty = m_aInput.m_bSkipEmpty && !bExcelPages;
++
+     bool bVisRow = false;
+     SCROW nPageStartRow = m_aInput.getStartRow();
+     SCROW nLastVisibleRow = -1;
+@@ -3171,13 +3197,13 @@
+             (*m_xPageEndY)[m_nTotalY] = nRow - 1;
+             ++m_nTotalY;
+ 
+-            if (!m_aInput.m_bSkipEmpty || !rDoc.IsPrintEmpty(m_aInput.getStartColumn(), nPageStartRow, m_aInput.getEndColumn(), nRow-1, m_aInput.getPrintTab()))
++            if (!bSkipEmpty || !rDoc.IsPrintEmpty(m_aInput.getStartColumn(), nPageStartRow, m_aInput.getEndColumn(), nRow-1, m_aInput.getPrintTab()))
+             {
+                 auto& rPageRow = (*m_xPageRows)[m_nPagesY];
+                 rPageRow.SetStartRow(nPageStartRow);
+                 rPageRow.SetEndRow(nRow - 1);
+                 rPageRow.SetPagesX(m_nPagesX);
+-                if (m_aInput.m_bSkipEmpty)
++                if (bSkipEmpty)
+                     lcl_SetHidden(rDoc, m_aInput.getPrintTab(), rPageRow, m_aInput.getStartColumn(), *m_xPageEndX);
+                 ++m_nPagesY;
+             }
+@@ -3215,16 +3241,39 @@
+     (*m_xPageEndY)[m_nTotalY] = m_aInput.getEndRow();
+     ++m_nTotalY;
+ 
+-    if (!m_aInput.m_bSkipEmpty || !rDoc.IsPrintEmpty(m_aInput.getStartColumn(), nPageStartRow, m_aInput.getEndColumn(), m_aInput.getEndRow(), m_aInput.getPrintTab()))
++    if (!bSkipEmpty || !rDoc.IsPrintEmpty(m_aInput.getStartColumn(), nPageStartRow, m_aInput.getEndColumn(), m_aInput.getEndRow(), m_aInput.getPrintTab()))
+     {
+         auto& rPageRow = (*m_xPageRows)[m_nPagesY];
+         rPageRow.SetStartRow(nPageStartRow);
+         rPageRow.SetEndRow(m_aInput.getEndRow());
+         rPageRow.SetPagesX(m_nPagesX);
+-        if (m_aInput.m_bSkipEmpty)
++        if (bSkipEmpty)
+             lcl_SetHidden(rDoc, m_aInput.getPrintTab(), rPageRow, m_aInput.getStartColumn(), *m_xPageEndX);
+         ++m_nPagesY;
+     }
++
++    if (bExcelPages)
++        hideLastEmptyPages(rDoc);
++}
++
++void PrintPageRanges::hideLastEmptyPages(const ScDocument& rDoc)
++{
++    const SCTAB nTab = m_aInput.getPrintTab();
++    bool bTopDown = true;
++    if (SfxStyleSheetBase* pStyle = rDoc.GetStyleSheetPool()->Find(rDoc.GetPageStyle(nTab), SfxStyleFamily::Page))
++        bTopDown = pStyle->GetItemSet().Get(ATTR_PAGE_TOPDOWN).GetValue();
++
++    const size_t nPages = m_nPagesX * m_nPagesY;
++    for (size_t nPage = nPages; nPage > 0; --nPage)
++    {
++        const size_t nX = bTopDown ? (nPage - 1) / m_nPagesY : (nPage - 1) % m_nPagesX;
++        const size_t nY = bTopDown ? (nPage - 1) % m_nPagesY : (nPage - 1) / m_nPagesX;
++        auto& rPageRow = (*m_xPageRows)[nY];
++        const SCCOL nStartCol = nX == 0 ? m_aInput.getStartColumn() : (*m_xPageEndX)[nX - 1] + 1;
++        if (!rDoc.IsPrintEmpty(nStartCol, rPageRow.GetStartRow(), (*m_xPageEndX)[nX], rPageRow.GetEndRow(), nTab))
++            break;
++        rPageRow.SetHidden(nX);
++    }
+ }
+ 
+ } // end namespace sc
+--- a/svx/source/svdraw/svdotextdecomposition.cxx
++++ b/svx/source/svdraw/svdotextdecomposition.cxx
+@@ -482,7 +482,12 @@
+             rOutliner.SetMinColumnWrapHeight(nAnchorTextWidth);
+         }
+ 
+-        if((rSdrBlockTextPrimitive.getWordWrap() || IsTextFrame()) && !rSdrBlockTextPrimitive.getUnlimitedPage())
++        // a shape that grows with its text and does not wrap has lines as long as their words
++        const bool bLinesAsLongAsTheyAre(!rSdrBlockTextPrimitive.getWordWrap() && !bVerticalWriting
++            && GetObjIdentifier() == SdrObjKind::CustomShape);
++
++        if((rSdrBlockTextPrimitive.getWordWrap() || (IsTextFrame() && !bLinesAsLongAsTheyAre))
++            && !rSdrBlockTextPrimitive.getUnlimitedPage())
+         {
+             // #i103454# maximal paper size hor/ver needs to be limited to text
+             // frame size. If it's block text, still allow the 'other' direction
+--- a/sw/source/core/layout/tabfrm.cxx
++++ b/sw/source/core/layout/tabfrm.cxx
+@@ -1207,6 +1207,20 @@
+         }
+     }
+ 
++    // Word moves a row to the next page as a whole when its least height, with the lines around it, does not fit. The same
++    // is done above for tables in frames; here a row must come before it, so that the table can always go on.
++    if (bSplitRowAllowed && !pFly && pRow->GetPrev() && nRowCount > nRepeat
++        && pRow->GetFormat()->GetFrameSize().GetHeightSizeType() == SwFrameSize::Minimum
++        && GetFormat()->GetDoc().GetDocumentSettingManager().get(
++               DocumentSettingId::MIN_ROW_HEIGHT_INCL_BORDER))
++    {
++        const SwTwips nMinHeight = pRow->GetFormat()->GetFrameSize().GetHeight()
++                                   + lcl_GetTopSpace(*pRow) + lcl_GetBottomLineDist(*pRow);
++        if (nMinHeight > nRemainingSpaceForLastRow
++            && nMinHeight < FindPageFrame()->getFramePrintArea().Height())
++            bSplitRowAllowed = false;
++    }
++
+     // #i29771#
+     // To avoid loops, we do some checks before actually trying to split
+     // the row. Maybe we should keep the next row in this table.
+--- a/sw/source/core/unocore/unotext.cxx
++++ b/sw/source/core/unocore/unotext.cxx
+@@ -1418,7 +1418,17 @@
+         {
+             const uno::Reference< beans::XPropertySet > xAnchor(
+                 xTextContent->getAnchor(), uno::UNO_QUERY);
+-            if (xAnchor.is())
++            SwUnoInternalPaM aFieldPam(*GetDoc());
++            if (dynamic_cast<SwXTextField*>(xTextContent.get())
++                && ::sw::XTextRangeToSwPaM(aFieldPam, uno::Reference<text::XTextRange>(xAnchor, uno::UNO_QUERY)))
++            {
++                // Quillnest: a field that is all of its paragraph would give its look
++                // to the paragraph, and finishParagraph takes that away again.
++                SwUnoCursorHelper::SetPropertyValues(aFieldPam,
++                    *aSwMapProvider.GetPropertySet(PROPERTY_MAP_TEXT_CURSOR),
++                    rCharacterAndParagraphProperties, SetAttrMode::NOFORMATATTR);
++            }
++            else if (xAnchor.is())
+             {
+                 for (const auto& rProperty : rCharacterAndParagraphProperties)
+                 {
+--- a/sw/source/writerfilter/dmapper/ConversionHelper.cxx
++++ b/sw/source/writerfilter/dmapper/ConversionHelper.cxx
+@@ -256,10 +256,15 @@
+     if(!bIsOOXML && sal::static_int_cast<sal_uInt32>(nLineColor) < SAL_N_ELEMENTS(aBorderDefColor))
+         nLineColor = sal_Int32(aBorderDefColor[nLineColor]);
+     //no auto color for borders
+-    if (nLineColor == sal_Int32(COL_AUTO))
+-        nLineColor = sal_Int32(COL_BLACK);
+-
+     sal_Int32 nLineType = lcl_convertBorderStyleFromToken(nLineToken);
++    if (nLineColor == sal_Int32(COL_AUTO))
++    {
++        // Quillnest: Word draws the raised lines of a web page (outset, inset) in
++        // the greys F0F0F0 and A0A0A0, not in black
++        const auto eStyle = ::editeng::ConvertBorderStyleFromWord(nLineType);
++        const bool bRaised = eStyle == SvxBorderLineStyle::OUTSET || eStyle == SvxBorderLineStyle::INSET;
++        nLineColor = bIsOOXML && bRaised ? sal_Int32(0xA0A0A0) : sal_Int32(COL_BLACK);
++    }
+ 
+     // Map to our border types, we should use of one equal line
+     // thickness, or one of smaller thickness. If too small we
+--- a/sw/source/writerfilter/dmapper/DomainMapper.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper.cxx
+@@ -3712,6 +3712,18 @@
+             rContext->Insert(PROP_CHAR_COMPLEX_COLOR, uno::Any(xComplexColor));
+             beans::PropertyValue aGrabBag = pHandlerPtr->getInteropGrabBag();
+ 
++            // Quillnest: words with a gradient were black. They get the colour of its middle.
++            uno::Sequence<beans::PropertyValue> aFill;
++            aGrabBag.Value >>= aFill;
++            for (const auto& rFill : aFill)
++            {
++                if (rFill.Name != "gradFill")
++                    continue;
++                const auto& pThemeHandler = m_pImpl->getThemeHandler();
++                if (auto oColor = ThemeHandler::getMiddleColor(pThemeHandler ? pThemeHandler->getTheme() : nullptr, rFill.Value))
++                    rContext->Insert(PROP_CHAR_COLOR, uno::Any(sal_Int32(*oColor)));
++            }
++
+             for (auto const& transform : aComplexColor.getTransformations())
+             {
+                 if (transform.meType == model::TransformationType::Alpha)
+@@ -4029,8 +4041,31 @@
+ {
+ }
+ 
++// Quillnest: a DOCX without a part for its styles has the paragraphs of Word's own
++// template: 8 points after them and 1.08 lines (259 of 240).
++void DomainMapper::defaultsWithoutStyles()
++{
++    if (m_bDefaultsKnown)
++        return;
++    m_bDefaultsKnown = true;
++    if (!IsOOXMLImport() || !IsNewDoc())
++        return;
++    try
++    {
++        rtl::Reference<SwXTextDefaults> xDefProps(m_pImpl->GetTextDocument()->createTextDefaults());
++        xDefProps->setPropertyValue(getPropertyName(PROP_PARA_BOTTOM_MARGIN), uno::Any(sal_Int32(282)));
++        xDefProps->setPropertyValue(getPropertyName(PROP_PARA_LINE_SPACING),
++            uno::Any(style::LineSpacing(style::LineSpacingMode::PROP, 108)));
++    }
++    catch (const uno::Exception&)
++    {
++        DBG_UNHANDLED_EXCEPTION("writerfilter", "no defaults for a file without styles");
++    }
++}
++
+ void DomainMapper::lcl_startSectionGroup()
+ {
++    defaultsWithoutStyles();
+     if (!m_pImpl->isInIndexContext() && !m_pImpl->isInBibliographyContext())
+     {
+         m_pImpl->PushProperties(CONTEXT_SECTION);
+@@ -4666,6 +4701,11 @@
+             m_pImpl->m_pSdtHelper->createDropDownControl();
+         else
+         {
++            if (m_pImpl->m_pSdtHelper->getSdtTexts().isEmpty())
++            {
++                if (PropertyMapPtr pContext = m_pImpl->GetTopContextOfType(CONTEXT_CHARACTER))
++                    m_pImpl->m_pSdtHelper->setSdtTextProperties(comphelper::containerToSequence(pContext->GetPropertyValues()));
++            }
+             m_pImpl->m_pSdtHelper->getSdtTexts().append(sText);
+             return;
+         }
+@@ -4998,6 +5038,7 @@
+         break;
+     case NS_ooxml::LN_STYLESHEET:
+         //same as above to import style sheets
++        m_bDefaultsKnown = true;
+         m_pImpl->SetStyleSheetImport( true );
+         ref->resolve( *m_pImpl->GetStyleSheetTable() );
+         m_pImpl->GetStyleSheetTable()->ApplyStyleSheets(m_pImpl->GetFontTable());
+--- a/sw/source/writerfilter/dmapper/DomainMapper.hxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper.hxx
+@@ -73,6 +73,9 @@
+                     public BinaryObj, public LoggedStream
+ {
+     std::unique_ptr<DomainMapper_Impl, o3tl::default_delete<DomainMapper_Impl>> m_pImpl;
++    /// Quillnest: the file has said how a paragraph without a style looks, or it was settled
++    bool m_bDefaultsKnown = false;
++    void defaultsWithoutStyles();
+ 
+ public:
+     DomainMapper(const css::uno::Reference<css::uno::XComponentContext>& xContext,
+--- a/sw/source/writerfilter/dmapper/DomainMapperTableHandler.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapperTableHandler.cxx
+@@ -814,6 +814,21 @@
+                 (*aCellIterator)->Erase(META_PROP_VERTICAL_BORDER);
+                 (*aCellIterator)->Erase(META_PROP_HORIZONTAL_BORDER);
+ 
++                // Quillnest: a row can have other borders than its table (w:tblPrEx)
++                PropertyMapPtr pRowBorders = rInfo.pTableBorders;
++                if (auto oRowBorders = (*aCellIterator)->getProperty(META_PROP_ROW_BORDERS))
++                {
++                    pRowBorders = new PropertyMap;
++                    pRowBorders->InsertProps(rInfo.pTableBorders);
++                    const auto aBorders = oRowBorders->second.get<uno::Sequence<uno::Any>>();
++                    for (size_t i = 0; i < std::size(ROW_BORDERS); ++i)
++                    {
++                        if (aBorders[i].hasValue())
++                            pRowBorders->Insert(ROW_BORDERS[i], aBorders[i]);
++                    }
++                    (*aCellIterator)->Erase(META_PROP_ROW_BORDERS);
++                }
++
+                 pAllCellProps->InsertProps(rInfo.pTableDefaults);
+ 
+                 sal_Int32 nCellStyleMask = 0;
+@@ -877,7 +892,7 @@
+                             }
+                             else
+                             {
+-                                std::optional<PropertyMap::Property> oTableBorder = rInfo.pTableBorders->getProperty(rBorder);
++                                std::optional<PropertyMap::Property> oTableBorder = pRowBorders->getProperty(rBorder);
+                                 if (oTableBorder)
+                                 {
+                                     table::BorderLine2 aTableBorder = oTableBorder->second.get<table::BorderLine2>();
+@@ -914,8 +929,8 @@
+                 // Do not apply horizontal and vertical borders to a one cell table.
+                 if (m_aCellProperties.size() <= 1 && aRowOfCellsIterator->size() <= 1)
+                 {
+-                    rInfo.pTableBorders->Erase(META_PROP_HORIZONTAL_BORDER);
+-                    rInfo.pTableBorders->Erase(META_PROP_VERTICAL_BORDER);
++                    { rInfo.pTableBorders->Erase(META_PROP_HORIZONTAL_BORDER); pRowBorders->Erase(META_PROP_HORIZONTAL_BORDER); }
++                    { rInfo.pTableBorders->Erase(META_PROP_VERTICAL_BORDER); pRowBorders->Erase(META_PROP_VERTICAL_BORDER); }
+                 }
+                 // Do not apply vertical borders to a one column table.
+                 else if (m_aCellProperties.size() > 1 && aRowOfCellsIterator->size() <= 1)
+@@ -930,12 +945,12 @@
+                         }
+                     }
+                     if (isOneCol)
+-                        rInfo.pTableBorders->Erase(META_PROP_VERTICAL_BORDER);
++                        { rInfo.pTableBorders->Erase(META_PROP_VERTICAL_BORDER); pRowBorders->Erase(META_PROP_VERTICAL_BORDER); }
+                 }
+                 // Do not apply horizontal borders to a one row table.
+                 else if (m_aCellProperties.size() == 1 && aRowOfCellsIterator->size() > 1)
+                 {
+-                    rInfo.pTableBorders->Erase(META_PROP_HORIZONTAL_BORDER);
++                    { rInfo.pTableBorders->Erase(META_PROP_HORIZONTAL_BORDER); pRowBorders->Erase(META_PROP_HORIZONTAL_BORDER); }
+                 }
+ 
+                 // tdf#129452 Checking if current cell is vertically merged with all the other cells below to the bottom.
+@@ -972,7 +987,7 @@
+ 
+                 const sal_uInt32 nFirstCell = m_rDMapper_Impl.getTableManager().getGridBefore(nRow);
+                 const sal_uInt32 nLastCell = m_aCellProperties[nRow].size() - m_rDMapper_Impl.getTableManager().getGridAfter(nRow) - 1;
+-                lcl_computeCellBorders( rInfo.pTableBorders, *aCellIterator, nCell, nFirstCell, nLastCell, nRow, bIsEndRow, bMergedVertically );
++                lcl_computeCellBorders( pRowBorders, *aCellIterator, nCell, nFirstCell, nLastCell, nRow, bIsEndRow, bMergedVertically );
+ 
+                 //now set the default left+right border distance TODO: there's an sprm containing the default distance!
+                 aCellIterator->get()->Insert( PROP_LEFT_BORDER_DISTANCE,
+--- a/sw/source/writerfilter/dmapper/MeasureHandler.cxx
++++ b/sw/source/writerfilter/dmapper/MeasureHandler.cxx
+@@ -77,6 +77,9 @@
+         break;
+         case NS_ooxml::LN_CT_TblWidth_w:
+             m_nMeasureValue = nIntValue;
++            // Word takes a width without a type for twips
++            if (m_nUnit < 0)
++                m_nUnit = NS_ooxml::LN_Value_ST_TblWidth_dxa;
+             if (!m_aInteropGrabBagName.isEmpty())
+             {
+                 beans::PropertyValue aValue;
+--- a/sw/source/writerfilter/dmapper/PropertyIds.cxx
++++ b/sw/source/writerfilter/dmapper/PropertyIds.cxx
+@@ -264,6 +264,7 @@
+         { PROP_IS_SPLIT_ALLOWED, u"IsSplitAllowed"_ustr},
+         { META_PROP_VERTICAL_BORDER, u"VerticalBorder"_ustr},
+         { META_PROP_HORIZONTAL_BORDER, u"HorizontalBorder"_ustr},
++        { META_PROP_ROW_BORDERS, u"RowBorders"_ustr},
+         { PROP_HEADER_ROW_COUNT, u"HeaderRowCount"_ustr},
+         { PROP_SIZE_TYPE, u"SizeType"_ustr},
+         { PROP_TABLE_COLUMN_SEPARATORS, u"TableColumnSeparators"_ustr},
+--- a/sw/source/writerfilter/dmapper/PropertyIds.hxx
++++ b/sw/source/writerfilter/dmapper/PropertyIds.hxx
+@@ -31,6 +31,7 @@
+         ,META_PROP_CELL_MAR_RIGHT
+         ,META_PROP_CELL_MAR_TOP
+         ,META_PROP_HORIZONTAL_BORDER
++        ,META_PROP_ROW_BORDERS
+         ,META_PROP_TABLE_STYLE_NAME
+         ,META_PROP_VERTICAL_BORDER
+         ,PROP_ADJUST
+--- a/sw/source/writerfilter/dmapper/PropertyMap.hxx
++++ b/sw/source/writerfilter/dmapper/PropertyMap.hxx
+@@ -139,6 +139,9 @@
+ class PropertyMap;
+ typedef tools::SvRef< PropertyMap > PropertyMapPtr;
+ 
++/// Quillnest: the borders that META_PROP_ROW_BORDERS holds, each one void or a BorderLine2
++constexpr PropertyIds ROW_BORDERS[] = { PROP_TOP_BORDER, PROP_LEFT_BORDER, PROP_BOTTOM_BORDER, PROP_RIGHT_BORDER, META_PROP_HORIZONTAL_BORDER, META_PROP_VERTICAL_BORDER };
++
+ class PropertyMap : public SvRefBase
+ {
+ private:
+--- a/sw/source/writerfilter/dmapper/SdtHelper.cxx
++++ b/sw/source/writerfilter/dmapper/SdtHelper.cxx
+@@ -298,7 +298,7 @@
+             u"Items"_ustr, uno::Any(comphelper::containerToSequence(m_aDropDownItems)));
+ 
+         // add it into document
+-        m_rDM_Impl.appendTextContent(xControlModel, uno::Sequence<beans::PropertyValue>());
++        m_rDM_Impl.appendTextContent(xControlModel, m_aSdtTextProperties);
+ 
+         m_bHasElements = true;
+     }
+@@ -566,6 +566,7 @@
+ {
+     m_aDropDownItems.clear();
+     m_aDropDownDisplayTexts.clear();
++    m_aSdtTextProperties = uno::Sequence<beans::PropertyValue>();
+     setControlType(SdtControlType::unknown);
+     m_nSdtType = 0;
+     m_sDataBindingPrefixMapping.clear();
+--- a/sw/source/writerfilter/dmapper/SdtHelper.hxx
++++ b/sw/source/writerfilter/dmapper/SdtHelper.hxx
+@@ -71,6 +71,8 @@
+     sal_uInt32 m_nSdtType = 0;
+     /// Pieces of the default text -- currently used only by the dropdown control.
+     OUStringBuffer m_aSdtTexts;
++    /// The look of the text of a dropdown, such as the grey of its placeholder.
++    css::uno::Sequence<css::beans::PropertyValue> m_aSdtTextProperties;
+     /// Date ISO string contained in the w:date element, used by the date control.
+     OUStringBuffer m_sDate;
+     /// Date format string as it comes from the ooxml document.
+@@ -154,6 +156,10 @@
+     std::vector<OUString>& getDropDownItems() { return m_aDropDownItems; }
+     std::vector<OUString>& getDropDownDisplayTexts() { return m_aDropDownDisplayTexts; }
+     OUStringBuffer& getSdtTexts() { return m_aSdtTexts; }
++    void setSdtTextProperties(const css::uno::Sequence<css::beans::PropertyValue>& rProperties)
++    {
++        m_aSdtTextProperties = rProperties;
++    }
+ 
+     OUStringBuffer& getDate() { return m_sDate; }
+ 
+--- a/sw/source/writerfilter/dmapper/TablePropertiesHandler.cxx
++++ b/sw/source/writerfilter/dmapper/TablePropertiesHandler.cxx
+@@ -222,8 +222,19 @@
+                 {
+                     auto pBorderHandler = std::make_shared<BorderHandler>(true);
+                     pProperties->resolve(*pBorderHandler);
++                    // Quillnest: they take the place of the table's borders in this row, so
++                    // they are not borders of each of its cells. In the order of ROW_BORDERS.
++                    PropertyMapPtr pBorders = pBorderHandler->getProperties();
++                    uno::Sequence<uno::Any> aBorders(std::size(ROW_BORDERS));
++                    auto pBorder = aBorders.getArray();
++                    for (PropertyIds eId : ROW_BORDERS)
++                    {
++                        if (auto oBorder = pBorders->getProperty(eId))
++                            *pBorder = oBorder->second;
++                        ++pBorder;
++                    }
+                     TablePropertyMapPtr pTablePropMap( new TablePropertyMap );
+-                    pTablePropMap->InsertProps(pBorderHandler->getProperties());
++                    pTablePropMap->Insert(META_PROP_ROW_BORDERS, uno::Any(aBorders));
+ 
+ #ifdef DBG_UTIL
+                     pTablePropMap->dumpXml();
+--- a/sw/source/writerfilter/dmapper/ThemeHandler.cxx
++++ b/sw/source/writerfilter/dmapper/ThemeHandler.cxx
+@@ -11,6 +11,11 @@
+ #include <i18nlangtag/languagetag.hxx>
+ #include <ooxml/resourceids.hxx>
+ #include <docmodel/theme/Theme.hxx>
++#include <basegfx/color/bcolortools.hxx>
++#include <oox/drawingml/color.hxx>
++#include <oox/token/tokens.hxx>
++#include <algorithm>
++#include <cstdlib>
+ 
+ using namespace com::sun::star;
+ 
+@@ -424,6 +429,89 @@
+     return aTypeFace;
+ }
+ 
++std::optional<Color> ThemeHandler::getMiddleColor(const oox::drawingml::ThemePtr& pTheme, const uno::Any& rGradient)
++{
++    using Values = uno::Sequence<beans::PropertyValue>;
++    // the members of the elements stand one in the other as in the file
++    auto lclGet = [](const uno::Any& rElement, std::u16string_view aName) {
++        Values aMembers;
++        rElement >>= aMembers;
++        for (const auto& rMember : aMembers)
++        {
++            if (rMember.Name == aName)
++                return rMember.Value;
++        }
++        return uno::Any();
++    };
++    Values aStops;
++    lclGet(rGradient, u"gsLst") >>= aStops;
++    uno::Any aStop;
++    sal_Int32 nBest = SAL_MAX_INT32;
++    for (const auto& rStop : aStops)
++    {
++        sal_Int32 nPosition = 0;
++        lclGet(lclGet(rStop.Value, u"attributes"), u"pos") >>= nPosition;
++        if (std::abs(nPosition - 50000) < nBest)
++        {
++            nBest = std::abs(nPosition - 50000);
++            aStop = rStop.Value;
++        }
++    }
++
++    Color aColor;
++    uno::Any aSource = lclGet(aStop, u"srgbClr");
++    if (aSource.hasValue())
++    {
++        if (OUString aValue; lclGet(lclGet(aSource, u"attributes"), u"val") >>= aValue)
++            aColor = Color(ColorTransparency, aValue.toUInt32(16));
++        else if (sal_Int32 nValue; lclGet(lclGet(aSource, u"attributes"), u"val") >>= nValue)
++            aColor = Color(ColorTransparency, nValue);
++        else
++            return {};
++    }
++    else
++    {
++        aSource = lclGet(aStop, u"schemeClr");
++        OUString aName;
++        if (!pTheme || !(lclGet(lclGet(aSource, u"attributes"), u"val") >>= aName))
++            return {};
++        if (aName == "tx1" || aName == "tx2")
++            aName = aName.replaceFirst("tx", "dk");
++        else if (aName == "bg1" || aName == "bg2")
++            aName = aName.replaceFirst("bg", "lt");
++        if (!pTheme->getClrScheme().getColor(oox::drawingml::Color::getColorMapToken(aName), aColor))
++            return {};
++    }
++
++    basegfx::BColor aResult = aColor.getBColor();
++    Values aChanges;
++    aSource >>= aChanges;
++    for (const auto& rChange : aChanges)
++    {
++        sal_Int32 nValue = 0;
++        if (!(lclGet(lclGet(rChange.Value, u"attributes"), u"val") >>= nValue))
++            continue;
++        const double fValue = nValue / 100000.0;
++        if (rChange.Name == "tint")
++            aResult = aResult * fValue + basegfx::BColor(1.0, 1.0, 1.0) * (1.0 - fValue);
++        else if (rChange.Name == "shade")
++            aResult = aResult * fValue;
++        else if (rChange.Name == "satMod" || rChange.Name == "lumMod" || rChange.Name == "lumOff")
++        {
++            basegfx::BColor aHsl = basegfx::utils::rgb2hsl(aResult);
++            if (rChange.Name == "satMod")
++                aHsl.setGreen(std::clamp(aHsl.getGreen() * fValue, 0.0, 1.0));
++            else if (rChange.Name == "lumMod")
++                aHsl.setBlue(std::clamp(aHsl.getBlue() * fValue, 0.0, 1.0));
++            else
++                aHsl.setBlue(std::clamp(aHsl.getBlue() + fValue, 0.0, 1.0));
++            aResult = basegfx::utils::hsl2rgb(aHsl);
++        }
++        aResult.clamp();
++    }
++    return Color(aResult);
++}
++
+ } //namespace writerfilter
+ 
+ /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/sw/source/writerfilter/dmapper/ThemeHandler.hxx
++++ b/sw/source/writerfilter/dmapper/ThemeHandler.hxx
+@@ -12,6 +12,7 @@
+ #include <com/sun/star/beans/PropertyValue.hpp>
+ #include <i18nlangtag/lang.h>
+ #include <memory>
++#include <optional>
+ #include <oox/drawingml/theme.hxx>
+ #include <ooxml/resourceids.hxx>
+ 
+@@ -29,6 +30,9 @@
+                  const css::uno::Sequence<css::beans::PropertyValue>& rLangProperties);
+     OUString getFontNameForTheme(const Id id) const;
+     static OUString getStringForTheme(const Id id);
++    /// Quillnest: the colour in the middle of a gradient (w14:gradFill), for words can't have a gradient here
++    static std::optional<Color> getMiddleColor(const oox::drawingml::ThemePtr& pTheme, const css::uno::Any& rGradient);
++    const oox::drawingml::ThemePtr& getTheme() const { return mpTheme; }
+ };
+ }
+ 
+--- a/unotools/source/misc/fontcvt.cxx
++++ b/unotools/source/misc/fontcvt.cxx
+@@ -1256,6 +1256,11 @@
+         {
+             cRetVal = mpCvtTab[ cIndex - 0x0020 ];
+ 
++            // Quillnest: the font Symbol of Windows has nothing at 0x80 to 0x9F, and Office shows the empty box of a missing
++            // letter there. Forms use it as a box to tick, so it must not become a bullet.
++            if (!cRetVal && mpCvtTab == aAdobeSymbolTab && cIndex >= 0x0080 && cIndex <= 0x009F)
++                return 0x25A1;
++
+             if (!cRetVal && !maSubsFontName.isEmpty())
+             {
+                 if ( IsOpenSymbol( maSubsFontName ) )
