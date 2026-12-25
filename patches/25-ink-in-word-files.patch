@@ -1,0 +1,22 @@
+Lines of a pen go into Word files as today's kind of drawing.
+
+Open lines were written as VML only, without their place on the page, so ink moved to the corner of its paragraph.
+Only the drawings that the app's Docs editor names "Ink" change; every other line is saved as before.
+
+--- a/sw/source/filter/ww8/docxsdrexport.cxx
++++ b/sw/source/filter/ww8/docxsdrexport.cxx
+@@ -1585,8 +1585,12 @@
+                                               const SdrObject* pSdrObject)
+ {
+     uno::Reference<lang::XServiceInfo> xServiceInfo(xShape, uno::UNO_QUERY_THROW);
+-    if (xServiceInfo->supportsService(u"com.sun.star.drawing.PolyPolygonShape"_ustr)
+-        || xServiceInfo->supportsService(u"com.sun.star.drawing.PolyLineShape"_ustr))
++    // The lines of a pen from the app's Docs editor keep their place and their colours only in the newer kind of drawing.
++    const bool bInk = pSdrObject->GetName().startsWith("Ink")
++                      && xServiceInfo->supportsService(u"com.sun.star.drawing.PolyLineShape"_ustr);
++    if (!bInk
++        && (xServiceInfo->supportsService(u"com.sun.star.drawing.PolyPolygonShape"_ustr)
++            || xServiceInfo->supportsService(u"com.sun.star.drawing.PolyLineShape"_ustr)))
+         return false;
+ 
+     uno::Reference<beans::XPropertySet> xShapeProperties(xShape, uno::UNO_QUERY);

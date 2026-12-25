@@ -1,0 +1,14 @@
+With one page for each sheet, the page range still counts, so that hidden sheets can be left out.
+
+--- a/filter/source/pdf/pdfexport.cxx
++++ b/filter/source/pdf/pdfexport.cxx
+@@ -1160,7 +1160,8 @@
+                     bExportNotesPages = false;
+                 const bool bExportPages = !bExportNotesPages || !bExportOnlyNotesPages;
+ 
+-                if( aPageRange.isEmpty() || bSinglePageSheets)
++                // Quillnest: pages can be chosen here too, so that hidden sheets can be left out.
++                if( aPageRange.isEmpty() )
+                 {
+                     aPageRange = OUString::number( 1 ) + "-" + OUString::number(nPageCount );
+                 }

@@ -1,0 +1,31 @@
+A contents list, an index or a list of sources in a footnote no longer ends the import.
+
+Each of them becomes a section, and a note cannot hold one. The attempt failed there, without a word to the user, and everything
+behind that note was missing from the page and from the file once it was saved. In a note their words now stay as they are.
+
+--- a/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
+@@ -8724,14 +8724,23 @@
+                 case FIELD_USERADDRESS  : //todo: user address collects street, city ...
+                 break;
+                 case FIELD_INDEX:
++                    // A note cannot hold a section: trying it ended the import there. The words stay as they are.
++                    if (IsInFootOrEndnote())
++                        break;
+                     handleIndex(pContext,
+                               OUString::createFromAscii(aIt->second.cFieldServiceName));
+                     break;
+                 case FIELD_BIBLIOGRAPHY:
++                    // A note cannot hold a section: trying it ended the import there. The words stay as they are.
++                    if (IsInFootOrEndnote())
++                        break;
+                     handleBibliography(pContext,
+                               OUString::createFromAscii(aIt->second.cFieldServiceName));
+                     break;
+                 case FIELD_TOC:
++                    // A note cannot hold a section: trying it ended the import there. The words stay as they are.
++                    if (IsInFootOrEndnote())
++                        break;
+                     handleToc(pContext,
+                               OUString::createFromAscii(aIt->second.cFieldServiceName));
+                 break;

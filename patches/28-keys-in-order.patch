@@ -1,0 +1,18 @@
+Keys do their work in the order in which they were pressed.
+
+Backspace, Delete and the shortcuts are commands, which the desktop program puts at the end of its line. An app sends keys faster than
+a person: the letters behind a backspace stood in the line already, were written first and then taken away in its place.
+
+--- a/svtools/source/misc/acceleratorexecute.cxx
++++ b/svtools/source/misc/acceleratorexecute.cxx
+@@ -210,8 +210,9 @@
+     {
+         // Note: Such instance can be used one times only and destroy itself afterwards .-)
+         css::uno::Reference<css::lang::XComponent> xFrame(xProvider, css::uno::UNO_QUERY);
+-        if (vcl::lok::isUnipoll())
++        if (vcl::lok::isUnipoll() || comphelper::LibreOfficeKit::isActive())
+         { // tdf#130382 - all synchronous really.
++          // Also without it: letters wait behind this key already, and would be written before it is done.
+             try {
+                 xDispatch->dispatch (aURL, css::uno::Sequence< css::beans::PropertyValue >());
+             }

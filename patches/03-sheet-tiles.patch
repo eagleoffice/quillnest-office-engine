@@ -1,0 +1,73 @@
+Lines between cells reach the edge of a tile, and the shape of a sheet says how many rows and columns stay in place.
+
+--- a/sc/source/ui/view/output.cxx
++++ b/sc/source/ui/view/output.cxx
+@@ -410,6 +410,10 @@
+     rRenderContext.SetLineColor(bMergeCover ? aSheetBGColor : maGridColor);
+ 
+     ScGridMerger aGrid(&rRenderContext, nOneX, nOneY);
++    // Quillnest: a line that ends one pixel before the edge leaves a gap between two tiles.
++    const bool bTiled = comphelper::LibreOfficeKit::isActive();
++    const tools::Long nLastX = mnScrX + mnScrW - (bTiled ? 0 : nOneX);
++    const tools::Long nLastY = mnScrY + mnScrH - (bTiled ? 0 : nOneY);
+ 
+     // vertical lines
+ 
+@@ -517,7 +521,7 @@
+                 }
+                 else if (!bMergeCover)
+                 {
+-                    aGrid.AddVerLine(bWorksInPixels, nPosX-nSignedOneX, mnScrY, mnScrY+mnScrH-nOneY, bDashed);
++                    aGrid.AddVerLine(bWorksInPixels, nPosX-nSignedOneX, mnScrY, nLastY, bDashed);
+                 }
+             }
+         }
+@@ -624,7 +628,7 @@
+                 }
+                 else if (!bMergeCover)
+                 {
+-                    aGrid.AddHorLine(bWorksInPixels, mnScrX, mnScrX+mnScrW-nOneX, nPosY-nOneY, bDashed);
++                    aGrid.AddHorLine(bWorksInPixels, mnScrX, nLastX, nPosY-nOneY, bDashed);
+                 }
+             }
+         }
+--- a/sc/source/ui/inc/viewdata.hxx
++++ b/sc/source/ui/inc/viewdata.hxx
+@@ -712,6 +712,8 @@
+     bool            IsSelCtrlMouseClick() const { return bSelCtrlMouseClick; }
+ 
+     SCCOLROW        GetLOKSheetFreezeIndex(bool bIsCol) const;
++    /// Quillnest: how many columns and rows of a sheet stay in place, as its file says.
++    std::pair<SCCOL, SCROW> GetFrozen(SCTAB nTab) const;
+     bool            SetLOKSheetFreezeIndex(const SCCOLROW nFreezeIndex, bool bIsCol, SCTAB nForTab = -1);
+     bool            RemoveLOKFreeze();
+     void            DeriveLOKFreezeAllSheets();
+--- a/sc/source/ui/view/viewdata.cxx
++++ b/sc/source/ui/view/viewdata.cxx
+@@ -4455,6 +4455,14 @@
+     rPosY = nRow;
+ }
+ 
++std::pair<SCCOL, SCROW> ScViewData::GetFrozen(SCTAB nTab) const
++{
++    if (!ValidTab(nTab) || nTab >= static_cast<SCTAB>(maTabData.size()) || !maTabData[nTab])
++        return { 0, 0 };
++    const ScViewDataTable& rTab = *maTabData[nTab];
++    return { rTab.eHSplitMode == SC_SPLIT_FIX ? rTab.nFixPosX : SCCOL(0), rTab.eVSplitMode == SC_SPLIT_FIX ? rTab.nFixPosY : SCROW(0) };
++}
++
+ SCCOLROW ScViewData::GetLOKSheetFreezeIndex(bool bIsCol) const
+ {
+     SCCOLROW nFreezeIndex = bIsCol ? mrDoc.GetLOKFreezeCol(CurrentTabForData()) : mrDoc.GetLOKFreezeRow(CurrentTabForData());
+--- a/sc/source/ui/unoobj/docuno.cxx
++++ b/sc/source/ui/unoobj/docuno.cxx
+@@ -690,6 +690,9 @@
+     Size lastColRow = getDataArea(nPart);
+     jsonWriter.put("lastcolumn", lastColRow.getWidth());
+     jsonWriter.put("lastrow", lastColRow.getHeight());
++    const auto [nFrozenColumns, nFrozenRows] = pViewData->GetFrozen(nPart);
++    jsonWriter.put("frozencolumns", static_cast<sal_Int32>(nFrozenColumns));
++    jsonWriter.put("frozenrows", static_cast<sal_Int32>(nFrozenRows));
+ 
+     return OStringToOUString(jsonWriter.finishAndGetAsOString(), RTL_TEXTENCODING_UTF8);
+ }

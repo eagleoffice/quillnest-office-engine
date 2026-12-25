@@ -1,0 +1,43 @@
+What is said about a sheet tells whether all formulas were calculated here, because the file asked for it or had no results.
+
+--- a/sc/source/ui/inc/docsh.hxx
++++ b/sc/source/ui/inc/docsh.hxx
+@@ -94,6 +94,7 @@
+     bool                m_bDocumentModifiedPending:1;
+     bool                m_bUpdateEnabled:1;
+     bool                m_bAreasChangedNeedBroadcast:1;
++    bool                m_bCalculatedAnew = false;
+     sal_uInt16          m_nDocumentLock;
+     sal_Int16           m_nCanUpdate;  // stores the UpdateDocMode from loading a document till update links
+ 
+@@ -292,6 +293,8 @@
+ 
+     SC_DLLPUBLIC void DoRecalc( bool bApi );
+     SC_DLLPUBLIC void DoHardRecalc();
++    /// Whether all formulas were calculated here, so that nothing is left of the results that the file had stored.
++    bool            IsCalculatedAnew() const { return m_bCalculatedAnew; }
+ 
+     void            UpdateOle(const ScViewData& rViewData, bool bSnapSize = false);
+     bool            IsOle() const;
+--- a/sc/source/ui/docshell/docsh4.cxx
++++ b/sc/source/ui/docshell/docsh4.cxx
+@@ -1882,6 +1882,7 @@
+         pSh->UpdateInputHandler();
+     }
+     m_pDocument->CalcAll();
++    m_bCalculatedAnew = m_pDocument->GetCodeCount() > 0;
+     GetDocFunc().DetectiveRefresh();    // creates own Undo
+     if ( pSh )
+         pSh->UpdateCharts(true);
+--- a/sc/source/ui/unoobj/docuno.cxx
++++ b/sc/source/ui/unoobj/docuno.cxx
+@@ -693,6 +693,9 @@
+     const auto [nFrozenColumns, nFrozenRows] = pViewData->GetFrozen(nPart);
+     jsonWriter.put("frozencolumns", static_cast<sal_Int32>(nFrozenColumns));
+     jsonWriter.put("frozenrows", static_cast<sal_Int32>(nFrozenRows));
++    // The results are not those that the file had stored.
++    if (pViewData->GetDocShell()->IsCalculatedAnew())
++        jsonWriter.put("calculatedanew", true);
+ 
+     return OStringToOUString(jsonWriter.finishAndGetAsOString(), RTL_TEXTENCODING_UTF8);
+ }

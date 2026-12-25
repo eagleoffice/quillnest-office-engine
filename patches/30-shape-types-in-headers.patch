@@ -1,0 +1,46 @@
+A watermark stays on every page when a document is saved as DOCX.
+
+Word's watermarks and other word art in headers refer to a "shape type". Every header is a file of its own, but the type
+was written into the first one only. The shapes in the other headers then had no form: a file from Word whose first or even
+pages have headers of their own lost its watermark on all ordinary pages.
+
+--- a/include/oox/export/vmlexport.hxx
++++ b/include/oox/export/vmlexport.hxx
+@@ -107,6 +107,11 @@
+     /// Remember which shape types we had already written.
+     std::vector<bool> m_aShapeTypeWritten;
+ 
++    /// The part of the package we began with, and what was written in it. Every part (header, footer,
++    /// notes) is a file of its own and needs the shape types it refers to.
++    const void* m_pFirstPart;
++    std::vector<bool> m_aFirstPartTypes;
++
+     /// It seems useless to write out an XML_ID attribute next to XML_id which defines the actual shape id
+     bool m_bSkipwzName;
+ 
+--- a/oox/source/export/vmlexport.cxx
++++ b/oox/source/export/vmlexport.cxx
+@@ -76,6 +76,7 @@
+     , m_nShapeFlags(ShapeFlag::NONE)
+     , m_ShapeStyle( 200 )
+     , m_aShapeTypeWritten( ESCHER_ShpInst_COUNT )
++    , m_pFirstPart( m_pSerializer.get() )
+     , m_bSkipwzName( false )
+     , m_bUseHashMarkForType( false )
+     , m_bOverrideShapeIdGeneration( false )
+@@ -86,6 +87,15 @@
+ 
+ void VMLExport::SetFS( const ::sax_fastparser::FSHelperPtr& pSerializer )
+ {
++    if (m_pSerializer != pSerializer)
++    {
++        if (m_pSerializer.get() == m_pFirstPart)
++            m_aFirstPartTypes = m_aShapeTypeWritten;
++        if (pSerializer.get() == m_pFirstPart)
++            m_aShapeTypeWritten = m_aFirstPartTypes;
++        else
++            m_aShapeTypeWritten.assign(ESCHER_ShpInst_COUNT, false);
++    }
+     m_pSerializer = pSerializer;
+ }
+ 

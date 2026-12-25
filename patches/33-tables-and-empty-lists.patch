@@ -1,0 +1,422 @@
+Lines round and between cells, even columns, and lists that have nothing in them yet.
+
+The Docs door set the lines of a table on the cells at the caret, which have no such value, so the menu for borders changed nothing.
+"lines" gives or takes them as the engine's own window for borders does, and "go" also goes into the words of a frame.
+
+"even" makes columns or rows equal, or columns as wide as their words, for the whole table when no cells are chosen. The commands of the
+menu do that only for chosen cells, and the one for the width never made a column narrower.
+
+A list of figures, a contents list or an index without entries but with a title lost its last paragraph, and with it the field in the
+saved file: after opening it again it was a line of plain words that could not be brought up to date.
+
+A paragraph style that is given while some letters of a paragraph are selected goes to the paragraph, as in Word. The engine put those
+letters into a frame of their own instead, which it calls an inline heading, and which Word does not know.
+
+A heading that is moved a level up or down gets the style of that level. The engine left it the style and changed only the level.
+
+No question to the door opens a window, because nobody could close it.
+
+New colours of the theme count as a change of the document. Undoing the deletion of a paragraph style gives it back to its paragraphs.
+A picture that is mirrored top to bottom is saved so in Word files.
+
+--- a/sw/source/core/doc/doctxm.cxx
++++ b/sw/source/core/doc/doctxm.cxx
+@@ -1236,8 +1236,8 @@
+ 
+     // now create the new Frames
+     SwNodeOffset nIdx = pSectNd->GetIndex();
+-    // don't delete if index is empty
+-    if(nIdx + SwNodeOffset(2) < pSectNd->EndOfSectionIndex())
++    // don't delete if index is empty, also when it has a title: a file keeps the index by its paragraphs
++    if (!m_aSortArr.empty() && nIdx + SwNodeOffset(2) < pSectNd->EndOfSectionIndex())
+         rDoc.GetNodes().Delete( aInsPos );
+ 
+     aN2L.RestoreUpperFrames( rDoc.GetNodes(), nIdx, nIdx + 1 );
+
+--- a/sw/source/uibase/quillnest/value.cxx
++++ b/sw/source/uibase/quillnest/value.cxx
+@@ -114,6 +114,9 @@
+ 
+ uno::Any read(const boost::property_tree::ptree& rTree, const uno::Type& rType, const uno::Any& rBefore)
+ {
++    // The kind that the question names is only for values that have none here yet.
++    if (rType.getTypeClass() < uno::TypeClass_STRUCT && rType.getTypeClass() != uno::TypeClass_ANY && rTree.count("kind") && rTree.count("value"))
++        return read(rTree.get_child("value"), rType, rBefore);
+     const OString aRaw(rTree.data());
+     const auto whole = [&] {
+         // An empty cell of a chart. JSON has no such number.
+
+--- a/sw/source/filter/ww8/docxattributeoutput.cxx
++++ b/sw/source/filter/ww8/docxattributeoutput.cxx
+@@ -5694,6 +5694,8 @@
+         if (eMirror == MirrorGraph::Vertical || eMirror == MirrorGraph::Both)
+             // Mirror on the vertical axis is a horizontal flip.
+             xFrameAttributes->add(XML_flipH, "1");
++        if (eMirror == MirrorGraph::Horizontal || eMirror == MirrorGraph::Both)
++            xFrameAttributes->add(XML_flipV, "1");
+         // RES_GRFATR_ROTATION is sal_uInt16; use sal_uInt32 for multiplication later
+         if (Degree10 nRot = rSet.Get(RES_GRFATR_ROTATION).GetValue())
+         {
+
+--- a/sw/source/uibase/quillnest/look.cxx
++++ b/sw/source/uibase/quillnest/look.cxx
+@@ -11,10 +11,16 @@
+ 
+ #include <quillnest.hxx>
+ 
++#include <IDocumentState.hxx>
++#include <IDocumentUndoRedo.hxx>
+ #include <ThemeColorChanger.hxx>
++#include <UndoCore.hxx>
++#include <calbck.hxx>
+ #include <doc.hxx>
+ #include <docsh.hxx>
+ #include <drawdoc.hxx>
++#include <fmtcol.hxx>
++#include <ndtxt.hxx>
+ #include <IDocumentDrawModelAccess.hxx>
+ #include <tblafmt.hxx>
+ #include <unotxdoc.hxx>
+@@ -133,12 +139,43 @@
+     }
+ }
+ 
++/// Which paragraphs had a style that is deleted. The engine makes the style again when that is undone, and forgets who had it.
++class StyleOfParagraphs final : public SwUndo
++{
++    const UIName m_aStyle;
++    std::vector<SwNodeOffset> m_aWhere;
++
++public:
++    StyleOfParagraphs(SwDoc& rDoc, const SwTextFormatColl& rStyle)
++        : SwUndo(SwUndoId::TXTFMTCOL_DELETE, rDoc)
++        , m_aStyle(rStyle.GetName())
++    {
++        SwIterator<SwTextNode, SwTextFormatColl> aAll(rStyle);
++        for (const SwTextNode* pNode = aAll.First(); pNode; pNode = aAll.Next())
++            if (&pNode->GetNodes() == &rDoc.GetNodes())
++                m_aWhere.push_back(pNode->GetIndex());
++    }
++    void UndoImpl(::sw::UndoRedoContext& rContext) override
++    {
++        SwDoc& rDoc = rContext.GetDoc();
++        if (SwTextFormatColl* pStyle = rDoc.FindTextFormatCollByName(m_aStyle))
++            for (const SwNodeOffset nWhere : m_aWhere)
++                if (SwTextNode* pNode = rDoc.GetNodes()[nWhere]->GetTextNode())
++                    pNode->ChgFormatColl(pStyle);
++    }
++    // Deleting it once more takes it from them.
++    void RedoImpl(::sw::UndoRedoContext&) override {}
++};
++
+ void dropStyle(const Desk& rDesk, const Question& rAsk, Answer&)
+ {
+     const uno::Reference<style::XStyle> xStyle(rDesk.style(rAsk.needed("family"), rAsk.needed("item")), uno::UNO_QUERY_THROW);
+     if (!xStyle->isUserDefined())
+         throw Refused("built in");
+     const OneStep aStep(rDesk, rAsk, u"Delete style"_ustr);
++    if (rAsk.text("family") == "ParagraphStyles")
++        if (const SwTextFormatColl* pStyle = rDesk.rDoc.FindTextFormatCollByName(UIName(rAsk.text("item"))); pStyle && rDesk.rDoc.GetIDocumentUndoRedo().DoesUndo())
++            rDesk.rDoc.GetIDocumentUndoRedo().AppendUndo(std::make_unique<StyleOfParagraphs>(rDesk.rDoc, *pStyle));
+     family(rDesk, rAsk.text("family"))->removeByName(rAsk.text("item"));
+ }
+ 
+@@ -202,6 +239,7 @@
+     {
+         const OneStep aStep(rDesk, rAsk, u"Theme"_ustr);
+         ThemeColorChanger(&rDesk.rShell).apply(pNew);
++        rDesk.rDoc.getIDocumentState().SetModified();
+         return;
+     }
+     if (const SwDrawModel* pModel = rDesk.rDoc.getIDocumentDrawModelAccess().GetDrawModel())
+
+--- a/sw/source/uibase/app/docst.cxx
++++ b/sw/source/uibase/app/docst.cxx
+@@ -22,6 +22,7 @@
+ #include <memory>
+ #include <set>
+ 
++#include <comphelper/lok.hxx>
+ #include <com/sun/star/style/XStyleFamiliesSupplier.hpp>
+ #include <com/sun/star/beans/XPropertySet.hpp>
+ #include <com/sun/star/container/XNameAccess.hpp>
+@@ -1370,9 +1371,10 @@
+                 MakeAllOutlineContentTemporarilyVisible a(GetDoc());
+ 
+                 // if the first 120 or less characters are selected, but not the full paragraph,
+-                // create an inline heading from the selected text
++                // create an inline heading from the selected text. Word knows no such frame, and people who
++                // choose a word and a style there get the style on the paragraph.
+                 SwTextFormatColl* pColl = pStyle->GetCollection();
+-                if ( MakeInlineHeading( pSh, pColl, nMode ) )
++                if ( !comphelper::LibreOfficeKit::isActive() && MakeInlineHeading( pSh, pColl, nMode ) )
+                     break;
+ 
+                 // #i62675#
+
+--- a/sw/source/uibase/quillnest/quillnest.cxx
++++ b/sw/source/uibase/quillnest/quillnest.cxx
+@@ -23,6 +23,8 @@
+ #include <com/sun/star/frame/XController.hpp>
+ #include <com/sun/star/text/XTextViewCursorSupplier.hpp>
+ 
++#include <vcl/svapp.hxx>
++
+ #include <boost/property_tree/json_parser.hpp>
+ 
+ #include <map>
+@@ -154,6 +156,19 @@
+     }
+ }
+ 
++namespace
++{
++/// Nobody can press a button in a window of the engine, and a question that opens one would never end.
++class NoWindows
++{
++    const DialogCancelMode m_nBefore = Application::GetDialogCancelMode();
++
++public:
++    NoWindows() { Application::SetDialogCancelMode(DialogCancelMode::LOKSilent); }
++    ~NoWindows() { Application::SetDialogCancelMode(m_nBefore); }
++};
++}
++
+ void answer(SwXTextDocument& rModel, SwDocShell& rShell, std::string_view aQuestion, Answer& rAnswer)
+ {
+     SwView* pView = rShell.GetView();
+@@ -177,6 +192,7 @@
+         const auto aDeed = aDeeds.find(aTree.get<std::string>("do", ""));
+         if (aDeed == aDeeds.end())
+             return rAnswer.put("problem", "unknown");
++        const NoWindows aQuiet;
+         const Desk aDesk{ rShell, *rShell.GetDoc(), *pView, *pWriter, &rModel };
+         aDeed->second(aDesk, Question(aTree), rAnswer);
+     }
+
+--- a/sw/source/uibase/quillnest/parts.cxx
++++ b/sw/source/uibase/quillnest/parts.cxx
+@@ -15,6 +15,7 @@
+ #include <IDocumentListItems.hxx>
+ #include <IDocumentMarkAccess.hxx>
+ #include <IDocumentOutlineNodes.hxx>
++#include <IDocumentStylePoolAccess.hxx>
+ #include <IDocumentUndoRedo.hxx>
+ #include <IMark.hxx>
+ #include <SwNodeNum.hxx>
+@@ -24,12 +25,14 @@
+ #include <docsh.hxx>
+ #include <expfld.hxx>
+ #include <fldmgr.hxx>
++#include <fmtcol.hxx>
+ #include <fmtfld.hxx>
+ #include <frmfmt.hxx>
+ #include <ndtxt.hxx>
+ #include <pagedesc.hxx>
+ #include <pagefrm.hxx>
+ #include <pam.hxx>
++#include <poolfmt.hxx>
+ #include <reffld.hxx>
+ #include <rootfrm.hxx>
+ #include <swtable.hxx>
+@@ -50,6 +53,7 @@
+ #include <com/sun/star/text/XTextTable.hpp>
+ #include <com/sun/star/util/XRefreshable.hpp>
+ 
++#include <algorithm>
+ #include <set>
+ 
+ using namespace css;
+@@ -127,6 +131,13 @@
+         throw Refused("not movable");
+ }
+ 
++/// The number of a style that is one of the headings 1 to 10, else 0.
++int headingStyle(const SwTextFormatColl& rStyle)
++{
++    const auto nStyle = rStyle.GetPoolFormatId();
++    return nStyle >= SwPoolFormatId::COLL_HEADLINE1 && nStyle <= SwPoolFormatId::COLL_HEADLINE10 ? static_cast<int>(nStyle) - static_cast<int>(SwPoolFormatId::COLL_HEADLINE1) + 1 : 0;
++}
++
+ /// Makes the heading "nr" and those below it "by" levels lower, or higher when it is negative.
+ void levelHeading(const Desk& rDesk, const Question& rAsk, Answer&)
+ {
+@@ -135,12 +146,27 @@
+     const size_t nFrom = heading(rDesk, rAsk);
+     const int nBy = rAsk.whole("by");
+     int nLowest = level(rAll, nFrom);
++    std::vector<SwTextNode*> aNodes{ rAll[nFrom]->GetTextNode() };
+     for (size_t i = nFrom + 1; i < rAll.size() && level(rAll, i) > level(rAll, nFrom); ++i)
++    {
+         nLowest = std::max(nLowest, level(rAll, i));
++        aNodes.push_back(rAll[i]->GetTextNode());
++    }
+     if (!nBy || level(rAll, nFrom) + nBy < 1 || nLowest + nBy > MAXLEVEL)
+         throw Refused("no such level");
+     const OneStep aStep(rDesk, rAsk, u"Heading level"_ustr);
+     rWriter.EnterStdMode();
++    // In a Word document the engine only changes the level and leaves the style. There a heading of level 2 is one with the style Heading 2.
++    if (std::all_of(aNodes.begin(), aNodes.end(), [](const SwTextNode* pNode) { return headingStyle(*pNode->GetTextColl()) == pNode->GetAttrOutlineLevel(); }))
++    {
++        for (SwTextNode* pNode : aNodes)
++        {
++            const int nTo = pNode->GetAttrOutlineLevel() + nBy;
++            SwTextFormatColl* pStyle = rDesk.rDoc.getIDocumentStylePoolAccess().GetTextCollFromPool(static_cast<SwPoolFormatId>(static_cast<int>(SwPoolFormatId::COLL_HEADLINE1) + nTo - 1));
++            rDesk.rDoc.SetTextFormatColl(SwPaM(*pNode), pStyle, false);
++        }
++        return;
++    }
+     rWriter.GotoOutline(nFrom);
+     rWriter.Push();
+     rWriter.MakeOutlineSel(nFrom, nFrom, true);
+@@ -151,7 +177,7 @@
+         throw Refused("protected");
+ }
+ 
+-/// "to": page, heading ("nr"), bookmark, table, shape, section ("item"), header, footer, body, note, noteText, start, end.
++/// "to": page, heading ("nr"), bookmark, table, shape, frame (into its words), section ("item"), header, footer, body, note, noteText, start, end.
+ void go(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
+ {
+     SwWrtShell& rWriter = rDesk.rWriter;
+@@ -182,6 +208,8 @@
+             rWriter.EnterSelFrameMode();
+         }
+     }
++    else if (aTo == "frame")
++        bDone = rWriter.GotoFly(UIName(aName), FLYCNTTYPE_FRM, false);
+     else if (aTo == "section")
+         bDone = rWriter.GotoRegion(aName);
+     else if (aTo == "header" || aTo == "footer")
+
+--- a/sw/source/uibase/quillnest/table.cxx
++++ b/sw/source/uibase/quillnest/table.cxx
+@@ -14,7 +14,9 @@
+ #include <doc.hxx>
+ #include <docsh.hxx>
+ #include <fmtlsplt.hxx>
++#include <frmatr.hxx>
+ #include <itabenum.hxx>
++#include <ndtxt.hxx>
+ #include <pam.hxx>
+ #include <sortopt.hxx>
+ #include <swtable.hxx>
+@@ -23,7 +25,12 @@
+ #include <view.hxx>
+ #include <wrtsh.hxx>
+ 
++#include <editeng/borderline.hxx>
++#include <editeng/boxitem.hxx>
+ #include <i18nlangtag/languagetag.hxx>
++#include <o3tl/enumrange.hxx>
++#include <o3tl/unit_conversion.hxx>
++#include <svx/svxids.hrc>
+ 
+ using namespace css;
+ 
+@@ -167,10 +174,105 @@
+     const OneStep aStep(rDesk, rAsk, u"Split table"_ustr);
+     rDesk.rWriter.SplitTable(rAsk.yes("header") ? SplitTable_HeadlineOption::ContentCopy : SplitTable_HeadlineOption::NONE);
+ }
++
++/// The selected cells, or the whole table for as long as this lives when nothing is selected.
++class Cells
++{
++    SwWrtShell& m_rWriter;
++    const bool m_bAll;
++
++public:
++    explicit Cells(SwWrtShell& rWriter)
++        : m_rWriter(rWriter)
++        , m_bAll(!rWriter.IsTableMode())
++    {
++        if (!m_bAll)
++            return;
++        m_rWriter.EnterStdMode();
++        m_rWriter.Push();
++        m_rWriter.MoveTable(GotoCurrTable, fnTableStart);
++        m_rWriter.SttSelect();
++        m_rWriter.MoveTable(GotoCurrTable, fnTableEnd);
++        m_rWriter.EndSelect();
++    }
++    ~Cells()
++    {
++        if (!m_bAll)
++            return;
++        m_rWriter.EnterStdMode();
++        m_rWriter.Pop(SwCursorShell::PopMode::DeleteCurrent);
++    }
++};
++
++/// Makes the "way" columns or rows of the selected cells equal, or the columns as wide as their words with "fit". Nothing selected means the whole table.
++void even(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    inTable(rDesk);
++    const OUString aWay = rAsk.needed("way");
++    if (aWay != "columns" && aWay != "rows" && aWay != "fit")
++        throw Refused("no such way");
++    SwWrtShell& rWriter = rDesk.rWriter;
++    // Not held, as for sorting.
++    const OneStep aStep(rDesk, rAsk, u"Even table"_ustr, false);
++    const Cells aCells(rWriter);
++    if (aWay == "rows")
++        rWriter.BalanceRowHeight(false);
++    else if (rWriter.IsAdjustCellWidthAllowed(aWay == "columns"))
++        rWriter.AdjustCellWidth(aWay == "columns", false);
++}
++
++/**
++ * The lines of the selected cells, or of the whole table: "on" and "off" name the sides (top, bottom, left, right, across, down) that
++ * get or lose one, the others stay. "width" is in hundredths of a millimetre.
++ */
++void lines(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    inTable(rDesk);
++    const Color aColour(ColorTransparency, static_cast<sal_uInt32>(rAsk.whole("colour")));
++    const editeng::SvxBorderLine aLine(&aColour, o3tl::toTwips(rAsk.whole("width"), o3tl::Length::mm100));
++    SvxBoxItem aBox(RES_BOX);
++    SvxBoxInfoItem aInfo(SID_ATTR_BORDER_INNER);
++    aInfo.SetTable(true);
++    for (const auto nSide : { SvxBoxInfoItemValidFlags::TOP, SvxBoxInfoItemValidFlags::BOTTOM, SvxBoxInfoItemValidFlags::LEFT, SvxBoxInfoItemValidFlags::RIGHT,
++                              SvxBoxInfoItemValidFlags::HORI, SvxBoxInfoItemValidFlags::VERT, SvxBoxInfoItemValidFlags::DISTANCE })
++        aInfo.SetValid(nSide, false);
++    for (const char* pWhat : { "on", "off" })
++        for (const OUString& rSide : rAsk.texts(pWhat))
++        {
++            const editeng::SvxBorderLine* pLine = pWhat[1] == 'n' ? &aLine : nullptr;
++            if (rSide == "across" || rSide == "down")
++            {
++                aInfo.SetLine(pLine, rSide == "across" ? SvxBoxInfoItemLine::HORI : SvxBoxInfoItemLine::VERT);
++                aInfo.SetValid(rSide == "across" ? SvxBoxInfoItemValidFlags::HORI : SvxBoxInfoItemValidFlags::VERT);
++                continue;
++            }
++            const auto [nLine, nValid] = rSide == "top" ? std::pair{ SvxBoxItemLine::TOP, SvxBoxInfoItemValidFlags::TOP }
++                : rSide == "bottom" ? std::pair{ SvxBoxItemLine::BOTTOM, SvxBoxInfoItemValidFlags::BOTTOM }
++                : rSide == "left" ? std::pair{ SvxBoxItemLine::LEFT, SvxBoxInfoItemValidFlags::LEFT }
++                : rSide == "right" ? std::pair{ SvxBoxItemLine::RIGHT, SvxBoxInfoItemValidFlags::RIGHT }
++                : throw Refused("no such side");
++            aBox.SetLine(pLine, nLine);
++            aInfo.SetValid(nValid);
++        }
++    SwWrtShell& rWriter = rDesk.rWriter;
++    // The engine takes the room between the lines and the words from here too.
++    const SwStartNode& rCell = *rWriter.GetCursor()->GetPointNode().FindTableBoxStartNode();
++    const SvxBoxItem& rOld = rCell.FindTableNode()->GetTable().GetTableBox(rCell.GetIndex())->GetFrameFormat()->GetBox();
++    for (const SvxBoxItemLine nSide : o3tl::enumrange<SvxBoxItemLine>())
++        aBox.SetDistance(rOld.GetDistance(nSide), nSide);
++    const OneStep aStep(rDesk, rAsk, u"Lines"_ustr, false);
++    const Cells aCells(rWriter);
++    auto aSet(SfxItemSet::makeFixedSfxItemSet<RES_BOX, RES_BOX, SID_ATTR_BORDER_INNER, SID_ATTR_BORDER_INNER>(rWriter.GetAttrPool()));
++    aSet.Put(aBox);
++    aSet.Put(aInfo);
++    rWriter.SetTabBorders(aSet);
++}
+ }
+ 
+ const std::initializer_list<Entry> aTableDeeds = { { "sort", sort }, { "toTable", toTable }, { "toText", toText }, { "tableLook", tableLook },
+-                                                   { "splitCells", splitCells }, { "splitTable", splitTable } };
++                                                   { "splitCells", splitCells }, { "splitTable", splitTable }, { "even", even }, { "lines", lines } };
+ }
+ 
+ /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

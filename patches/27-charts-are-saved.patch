@@ -1,0 +1,22 @@
+A document with a new chart or formula can be saved.
+
+It counts as changed for as long as a chart or a formula in it does. The app saves a copy and then tells the engine that the
+document is as saved, but only the document itself heard that, so it stayed "Not saved" for ever. Now the charts and formulas
+are written into the storage of the open document first, as before they leave the memory, and count as saved with it.
+
+--- a/sfx2/source/doc/objserv.cxx
++++ b/sfx2/source/doc/objserv.cxx
+@@ -1906,7 +1906,12 @@
+     {
+         case SID_MODIFIED:
+         {
+-            SetModified( rReq.GetArgs()->Get(SID_MODIFIED).GetValue() );
++            const bool bModified = rReq.GetArgs()->Get(SID_MODIFIED).GetValue();
++            // A document counts as changed for as long as a chart or a formula in it does. Those are written into the storage of the
++            // open document, as before they leave the memory, and then count as saved together with it.
++            if (!bModified && comphelper::LibreOfficeKit::isActive() && pImpl->mxObjectContainer)
++                GetEmbeddedObjectContainer().StoreChildren(false, true);
++            SetModified( bModified );
+             rReq.Done();
+             break;
+         }

@@ -1,0 +1,93 @@
+The view without pages (.uno:BrowseView) is as wide as the client's window instead of 20 cm, and wide pictures get smaller.
+
+--- a/sw/source/core/layout/pagechg.cxx
++++ b/sw/source/core/layout/pagechg.cxx
+@@ -2013,6 +2013,13 @@
+ 
+     mbBrowseWidthValid = true;
+     SwViewShell *pSh = getRootFrame()->GetCurrShell();
++    // Quillnest: the client told how wide its window is. Wide pictures are made smaller, see
++    // SwFlyFrame::CalcRel(), so nothing makes the page wider than that.
++    if (comphelper::LibreOfficeKit::isActive() && pSh && !pSh->getLOKVisibleArea().IsEmpty())
++    {
++        mnBrowseWidth = MINLAY;
++        return;
++    }
+     mnBrowseWidth = (!comphelper::LibreOfficeKit::isActive() && pSh)? MINLAY + 2 * pSh->GetOut()-> PixelToLogic( pSh->GetBrowseBorder() ).Width(): MIN_BROWSE_WIDTH;
+ 
+     do
+--- a/sw/source/core/layout/calcmove.cxx
++++ b/sw/source/core/layout/calcmove.cxx
+@@ -29,6 +29,7 @@
+ #include <editeng/ulspitem.hxx>
+ #include <editeng/keepitem.hxx>
+ #include <osl/diagnose.h>
++#include <comphelper/lok.hxx>
+ #include <svx/sdtaitm.hxx>
+ 
+ #include <fmtfsize.hxx>
+@@ -901,7 +902,9 @@
+                             // visible area.
+                             if ( !GetPrev() && !GetNext() )
+                             {
+-                                nBot = std::max( nBot, pSh->VisArea().Height() );
++                                // Quillnest: VisArea() is the whole document for a client, so the page would never get shorter.
++                                nBot = std::max( nBot, comphelper::LibreOfficeKit::isActive() && !pSh->getLOKVisibleArea().IsEmpty()
++                                    ? tools::Long(pSh->getLOKVisibleArea().GetHeight()) : pSh->VisArea().Height() );
+                             }
+                             // #i35143# - Assure, that the page
+                             // doesn't exceed the defined browse height.
+--- a/sw/source/core/layout/fly.cxx
++++ b/sw/source/core/layout/fly.cxx
+@@ -17,6 +17,7 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <comphelper/lok.hxx>
+ #include <config_wasm_strip.h>
+ 
+ #include <svl/itemiter.hxx>
+@@ -3173,6 +3174,14 @@
+             aRet.setHeight( aRet.Height() * ( aRet.Width()) );
+             aRet.setHeight( aRet.Height() / ( rSz.GetWidth()) );
+         }
++
++        // Quillnest: in the client's narrow window a wide picture gets smaller, instead of making every line of words as wide.
++        if (comphelper::LibreOfficeKit::isActive() && pSh && pSh->GetViewOptions()->getBrowseMode()
++            && !pSh->getLOKVisibleArea().IsEmpty() && nRelWidth > 0 && aRet.Width() > nRelWidth)
++        {
++            aRet.setHeight(std::max(tools::Long(MINFLY), tools::Long(double(aRet.Height()) * nRelWidth / aRet.Width())));
++            aRet.setWidth(nRelWidth);
++        }
+     }
+     return aRet;
+ }
+--- a/sw/source/core/view/viewsh.cxx
++++ b/sw/source/core/view/viewsh.cxx
+@@ -2269,6 +2269,9 @@
+ 
+ sal_Int32 SwViewShell::GetBrowseWidth() const
+ {
++    // Quillnest: VisArea() is the whole document here, so the client's window counts.
++    if (comphelper::LibreOfficeKit::isActive() && !maLOKVisibleArea.IsEmpty())
++        return maLOKVisibleArea.GetWidth() - 2 * GetOut()->PixelToLogic(maBrowseBorder).Width();
+     const SwPostItMgr* pPostItMgr = GetPostItMgr();
+     if ( pPostItMgr && pPostItMgr->HasNotes() && pPostItMgr->ShowNotes() )
+     {
+--- a/sw/source/uibase/uno/unotxdoc.cxx
++++ b/sw/source/uibase/uno/unotxdoc.cxx
+@@ -3484,7 +3484,14 @@
+ 
+     if (SwViewShell* pViewShell = m_pDocShell->GetWrtShell())
+     {
++        const bool bOther = rRectangle.GetWidth() != pViewShell->getLOKVisibleArea().GetWidth();
+         pViewShell->setLOKVisibleArea(rRectangle);
++        // Quillnest: without pages the lines are as wide as the client's window.
++        if (bOther && pViewShell->GetViewOptions()->getBrowseMode() && pViewShell->GetLayout())
++        {
++            pViewShell->GetLayout()->InvalidateBrowseWidth();
++            pViewShell->InvalidateLayout(false);
++        }
+     }
+ }
+ 

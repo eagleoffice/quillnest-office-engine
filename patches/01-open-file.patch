@@ -1,0 +1,81 @@
+A file that is open already is read through its own descriptor, so that the app needs no plain copy of it.
+Android lets nobody open such a file a second time by its name, and often not even look at the place it lies in.
+
+--- a/sal/osl/unx/uunxapi.hxx
++++ b/sal/osl/unx/uunxapi.hxx
+@@ -66,6 +66,12 @@
+         const OString& strFileName,
+         OString& strResolvedName);
+ 
++    /** The number of an open file of this process that the path is a link to, /proc/self/fd/7, or -1.
++
++        Whoever got such a file from another program may have no right to its folder or to open it a second time. Then
++        only the open file itself can be asked and read. */
++    int openedAlready(const OString& strPath);
++
+     int lstat(const OUString& ustrPath, struct stat& buf);
+ 
+     int lstat(const OString& strPath, struct stat& buf);
+--- a/sal/osl/unx/uunxapi.cxx
++++ b/sal/osl/unx/uunxapi.cxx
+@@ -27,6 +27,7 @@
+ #include "system.hxx"
+ #include "unixerrnostring.hxx"
+ #include <limits.h>
++#include <stdio.h>
+ #include <rtl/ustring.hxx>
+ #include <osl/thread.h>
+ #include <sal/log.hxx>
+@@ -276,6 +277,18 @@
+     return realpath_(pstrFileName, ppstrResolvedName);
+ }
+ 
++int osl::openedAlready(const OString& strPath)
++{
++    char aTarget[32];
++    const ssize_t nLength = readlink(strPath.getStr(), aTarget, sizeof(aTarget) - 1);
++    if (nLength <= 0)
++        return -1;
++    aTarget[nLength] = 0;
++    int nOpen = -1;
++    char cMore;
++    return sscanf(aTarget, "/proc/self/fd/%d%c", &nOpen, &cMore) == 1 ? nOpen : -1;
++}
++
+ int stat_c(const char* cpPath, struct stat* buf)
+ {
+ #ifdef ANDROID
+--- a/sal/osl/unx/file.cxx
++++ b/sal/osl/unx/file.cxx
+@@ -1178,7 +1178,17 @@
+         return osl_File_E_ACCES;
+ 
+     /* open the file */
+-    int fd = open_c( filePath, flags, mode );
++    int fd = -1;
++    if (flags == (O_RDONLY | O_CLOEXEC))
++    {
++        // Android lets nobody open such a file a second time by that name, but the open file can be shared: reading here
++        // always names its place.
++        const int nOpen = osl::openedAlready(filePath);
++        if (nOpen != -1)
++            fd = fcntl(nOpen, F_DUPFD_CLOEXEC, 0);
++    }
++    if (fd == -1)
++        fd = open_c( filePath, flags, mode );
+     if (fd == -1)
+     {
+         return oslTranslateFileError(errno);
+--- a/sal/osl/unx/file_stat.cxx
++++ b/sal/osl/unx/file_stat.cxx
+@@ -215,7 +215,9 @@
+     struct stat file_stat;
+ 
+     bool bStatNeeded = is_stat_call_necessary(uFieldMask, pImpl->getFileType());
+-    if (bStatNeeded && (osl::lstat(file_path, file_stat) != 0))
++    // A link to a file that is open already counts as the file. Where it leads may be out of reach.
++    const int nOpen = bStatNeeded ? osl::openedAlready(file_path) : -1;
++    if (bStatNeeded && (nOpen != -1 ? fstat(nOpen, &file_stat) : osl::lstat(file_path, file_stat)) != 0)
+         return oslTranslateFileError(errno);
+ 
+     if (bStatNeeded)

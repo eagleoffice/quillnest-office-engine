@@ -1,0 +1,225 @@
+The Android engine does what the one of the PC does: a table from a CSV file keeps the name of its file, text is copied with its
+formatting (RTF, HTML), the place of input fields and content controls is told, and so is that a search found nothing. A typed letter
+is written at once, before .uno:QuillnestFence answers, so a file that is saved then cannot miss it.
+
+--- a/sc/source/ui/docshell/docsh.cxx
++++ b/sc/source/ui/docshell/docsh.cxx
+@@ -1412,9 +1412,6 @@
+                             SfxStringItem(SID_FILE_FILTEROPTIONS, aOptions.WriteToString()));
+                     }
+ 
+-                    // for mobile case, we use a copy of the original document and give it a temporary name before editing
+-                    // Therefore, the sheet name becomes ugly, long and nonsensical.
+-#if !(defined ANDROID)
+                     // The same resulting name has to be handled in
+                     // ScExternalRefCache::initializeDoc() and related, hence
+                     // pass 'true' for RenameTab()'s bExternalDocument for a
+@@ -1426,7 +1423,6 @@
+                     // manager/cache. Likely then we'd also need a method to
+                     // compose a name excluding such characters.
+                     m_pDocument->RenameTab( 0, INetURLObject( rMedium.GetName()).GetBase(), true/*bExternalDocument*/);
+-#endif
+                     bOverflowRow = aImpEx.IsOverflowRow();
+                     bOverflowCol = aImpEx.IsOverflowCol();
+                     bOverflowCell = aImpEx.IsOverflowCell();
+--- a/sw/source/core/crsr/viscrs.cxx
++++ b/sw/source/core/crsr/viscrs.cxx
+@@ -359,7 +359,7 @@
+ 
+ SwSelPaintRects::SwSelPaintRects(const SwCursorShell& rCSh)
+     : m_pCursorShell( &rCSh )
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     , m_bShowTextInputFieldOverlay(true)
+     , m_bShowContentControlOverlay(true)
+ #endif
+@@ -376,7 +376,7 @@
+ {
+     SwRects::swap(rSwap);
+ 
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     // #i75172# also swap m_pCursorOverlay
+     std::swap(m_pCursorOverlay, rSwap.m_pCursorOverlay);
+     std::swap(m_bShowTextInputFieldOverlay, rSwap.m_bShowTextInputFieldOverlay);
+@@ -388,7 +388,7 @@
+ 
+ void SwSelPaintRects::Hide()
+ {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     m_pCursorOverlay.reset();
+     m_pTextInputFieldOverlay.reset();
+     m_pContentControlOverlay.reset();
+@@ -435,7 +435,7 @@
+     SwRects::clear();
+     FillRects();
+ 
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     // get new rects
+     std::vector< basegfx::B2DRange > aNewRanges;
+     aNewRanges.reserve(size());
+--- a/sw/source/uibase/dochdl/swdtflvr.cxx
++++ b/sw/source/uibase/dochdl/swdtflvr.cxx
+@@ -970,7 +970,7 @@
+     // let's add some formats
+     AddFormat( SotClipboardFormatId::EMBED_SOURCE );
+     AddFormat( SotClipboardFormatId::RTF );
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     AddFormat( SotClipboardFormatId::RICHTEXT );
+     AddFormat( SotClipboardFormatId::HTML );
+     AddFormat( SotClipboardFormatId::MARKDOWN );
+@@ -1005,7 +1005,7 @@
+         SwDoc& rDoc = lcl_GetDoc(*m_pClpDocFac);
+         m_pWrtShell->Copy(rDoc);
+ 
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+         if (m_pOrigGraphic && !m_pOrigGraphic->GetBitmap().IsEmpty())
+           AddFormat( SotClipboardFormatId::SVXB );
+ #endif
+@@ -1017,7 +1017,7 @@
+         if( pGrf && pGrf->IsSupportedGraphic() )
+         {
+             AddFormat( SotClipboardFormatId::PNG );
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+             AddFormat( SotClipboardFormatId::GDIMETAFILE );
+             AddFormat( SotClipboardFormatId::BITMAP );
+ #endif
+@@ -1042,7 +1042,7 @@
+         // <--
+         PrepareOLE( m_aObjDesc );
+ 
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+         AddFormat( SotClipboardFormatId::OBJECTDESCRIPTOR );
+         AddFormat( SotClipboardFormatId::GDIMETAFILE );
+ 
+@@ -1115,7 +1115,7 @@
+                 m_pWrtShell->SetTableInsertMode( (SelectionType::TableRow & nSelection) ? SwTable::SEARCH_ROW : SwTable::SEARCH_COL );
+         }
+ 
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+         //When someone needs it, we 'OLE' him something
+         AddFormat( SotClipboardFormatId::EMBED_SOURCE );
+ #endif
+@@ -1124,7 +1124,7 @@
+         if( !m_pWrtShell->GetSelectedObjCount() )
+         {
+             AddFormat( SotClipboardFormatId::RTF );
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+             AddFormat( SotClipboardFormatId::RICHTEXT );
+             AddFormat( SotClipboardFormatId::HTML );
+             AddFormat( SotClipboardFormatId::MARKDOWN );
+@@ -1138,7 +1138,7 @@
+             AddFormat( SotClipboardFormatId::DRAWING );
+             if ( nSelection & SelectionType::DrawObject )
+             {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+                 AddFormat( SotClipboardFormatId::GDIMETAFILE );
+                 AddFormat( SotClipboardFormatId::BITMAP );
+ #endif
+@@ -1159,7 +1159,7 @@
+             if( m_pWrtShell->GetURLFromButton( sURL, sDesc ) )
+             {
+                 AddFormat( SotClipboardFormatId::STRING );
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+                 AddFormat( SotClipboardFormatId::SOLK );
+                 AddFormat( SotClipboardFormatId::NETSCAPE_BOOKMARK );
+                 AddFormat( SotClipboardFormatId::FILECONTENT );
+@@ -1177,7 +1177,7 @@
+             nullptr != ( pDShell = m_pWrtShell->GetDoc()->GetDocShell()) &&
+             SfxObjectCreateMode::STANDARD == pDShell->GetCreateMode() )
+         {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+             AddFormat( SotClipboardFormatId::LINK );
+ #endif
+             m_xDdeLink = new SwTransferDdeLink( *this, *m_pWrtShell );
+@@ -1189,7 +1189,7 @@
+         m_aObjDesc.maSize = constOleSize100mm;
+ 
+         PrepareOLE( m_aObjDesc );
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+         AddFormat( SotClipboardFormatId::OBJECTDESCRIPTOR );
+ #endif
+     }
+--- a/sw/source/uibase/uiview/viewsrch.cxx
++++ b/sw/source/uibase/uiview/viewsrch.cxx
+@@ -277,7 +277,7 @@
+ 
+                 if (nFound == 0)
+                 {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+                     if( !bQuiet )
+                     {
+                         if (SfxViewShell* pNotifySh = m_pWrtShell->GetSfxViewShell())
+@@ -378,7 +378,7 @@
+                     rReq.SetReturnValue(SfxBoolItem(nSlot, nFound != 0 && SAL_MAX_INT32 != nFound));
+                     if( !nFound )
+                     {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+                         if( !bQuiet )
+                         {
+                             if (SfxViewShell* pNotifySh = m_pWrtShell->GetSfxViewShell())
+@@ -550,7 +550,7 @@
+         m_pWrtShell->EndAllAction();
+         if( !bApi )
+         {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+             if (SfxViewShell* pNotifySh = m_pWrtShell->GetSfxViewShell())
+                 pNotifySh->libreOfficeKitViewCallback(LOK_CALLBACK_SEARCH_NOT_FOUND, s_pSrchItem->GetSearchString().toUtf8());
+             SvxSearchDialogWrapper::SetSearchLabel(SearchLabel::NotFound);
+@@ -597,7 +597,7 @@
+ 
+     m_pWrtShell->EndAllAction();
+     oWait.reset();
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     if (s_bFound)
+     {
+         if (!bSrchBkwrd)
+@@ -756,7 +756,7 @@
+ 
+ sal_Int32 SwView::FUNC_Search(const SwSearchOptions& rOptions)
+ {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     SvxSearchDialogWrapper::SetSearchLabel(SearchLabel::Empty);
+ #endif
+     bool bDoReplace = s_pSrchItem->GetCommand() == SvxSearchCmd::REPLACE ||
+@@ -849,7 +849,7 @@
+ 
+ SvxSearchDialog* SwView::GetSearchDialog()
+ {
+-#if HAVE_FEATURE_DESKTOP
++#if HAVE_FEATURE_DESKTOP || defined ANDROID
+     const sal_uInt16 nId = SvxSearchDialogWrapper::GetChildWindowId();
+     SfxViewFrame* pViewFrm = SfxViewFrame::Current();
+     if (!pViewFrm)
+--- a/vcl/android/androidinst.cxx
++++ b/vcl/android/androidinst.cxx
+@@ -62,9 +62,9 @@
+     if( nType & VclInputFlags::TIMER )
+         return CheckTimeout( false );
+ 
+-    // Unfortunately there is no way to check for a specific type of
+-    // input being queued. That information is too hidden, sigh.
+-    return SvpSalInstance::s_pDefaultInstance->HasUserEvents();
++    // Quillnest: as on the PC. Every event that waits counted as a key here, so a typed letter was kept back
++    // for a while whenever something stood behind it, and .uno:QuillnestFence answered before it was written.
++    return false;
+ }
+ 
+ void AndroidSalInstance::updateMainThread()

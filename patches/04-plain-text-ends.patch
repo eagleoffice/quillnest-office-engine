@@ -1,0 +1,72 @@
+The export as plain text ends for a document whose last thing is a table.
+
+--- a/sw/source/filter/ascii/wrtasc.cxx
++++ b/sw/source/filter/ascii/wrtasc.cxx
+@@ -34,6 +34,22 @@
+ 
+ #include <strings.hrc>
+ 
++namespace
++{
++/// Goes to the next node with text. False at the end of the document, and the place stays.
++bool NextTextNode(SwPaM& rPam)
++{
++    const SwPosition aBefore(*rPam.GetPoint());
++    while (rPam.Move(fnMoveForward, GoInNode))
++    {
++        if (rPam.GetPoint()->GetNode().GetTextNode())
++            return true;
++    }
++    *rPam.GetPoint() = aBefore;
++    return false;
++}
++}
++
+ SwASCWriter::SwASCWriter( std::u16string_view rFltNm )
+ {
+     SwAsciiOptions aNewOpts;
+@@ -232,6 +248,7 @@
+ 
+     const SwTableLine* pEndTabLine = pTableNd->GetTable().GetTabLines().back();
+     const SwTableBox* pEndTabBox = pEndTabLine->GetTabBoxes().back();
++    bool bMoved = true;
+ 
+     for( const SwTableLine* pLine : pTableNd->GetTable().GetTabLines() )
+     {
+@@ -243,9 +260,11 @@
+             const SwTableBox* pTableBox = pNd->GetTableBox();
+             if (pTableBox)
+                 aPrevBoxPoint = pTableBox->GetCoordinates();
+-            m_pCurrentPam->Move(fnMoveForward, GoInNode);
++            // Quillnest: at the end of the document nothing moves any more, and without this the
++            // loop below never ends. A node that is no text, such as a picture, has no words.
++            bMoved = NextTextNode(*m_pCurrentPam);
+             pNd = m_pCurrentPam->GetPoint()->GetNode().GetTextNode();
+-            pTableBox = pNd->GetTableBox();
++            pTableBox = bMoved ? pNd->GetTableBox() : nullptr;
+ 
+             // Line break in a box
+             // Each line is a new SwTextNode so we
+@@ -255,9 +274,9 @@
+                 Strm().WriteUnicodeOrByteText(sPreLineEnd);
+                 Out(aASCNodeFnTab, *pNd, *this);
+ 
+-                m_pCurrentPam->Move(fnMoveForward, GoInNode);
++                bMoved = NextTextNode(*m_pCurrentPam);
+                 pNd = m_pCurrentPam->GetPoint()->GetNode().GetTextNode();
+-                pTableBox = pNd->GetTableBox();
++                pTableBox = bMoved ? pNd->GetTableBox() : nullptr;
+             }
+             // tdf#165714 - write the cell separator in the stream's encoding, otherwise a single
+             // byte would shift all following characters in a UCS2 stream
+@@ -271,7 +290,9 @@
+ 
+         if (pLine == pEndTabLine)
+         {
+-            m_pCurrentPam->Move(fnMoveBackward, GoInNode);
++            // The caller goes on to the next node, but at the end there is none.
++            if (bMoved)
++                m_pCurrentPam->Move(fnMoveBackward, GoInNode);
+             pNd = m_pCurrentPam->GetPoint()->GetNode().GetTextNode();
+             Strm().WriteUnicodeOrByteText( sPreLineEnd );
+         }

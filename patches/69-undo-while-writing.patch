@@ -1,0 +1,365 @@
+Undo in Impress while words are written. The words have a list of steps of their own there, and changes went to both
+lists or to none: one undo left half of a change, bigger letters could not be undone at all, and what was done to the
+box, or the box itself, could not be undone until the writing had ended. Now a change for words is one step of the
+words; one for the box ends the writing first; and undo goes on in the document when nothing is left of the words.
+Bigger and smaller letters are one step. Words in the middle no longer turn on "centred" for the whole box, which
+PowerPoint would show. Undo of a transition also brings back when the next slide comes by itself.
+
+--- a/sd/source/core/undoanim.cxx
++++ b/sd/source/core/undoanim.cxx
+@@ -199,6 +199,8 @@
+     bool mbNewSoundOn;
+     bool mbNewLoopSound;
+     bool mbNewStopSound;
++    PresChange meNewPresChange;
++    double mfNewTime;
+ 
+     sal_Int16 mnOldTransitionType;
+     sal_Int16 mnOldTransitionSubtype;
+@@ -209,6 +211,8 @@
+     bool mbOldSoundOn;
+     bool mbOldLoopSound;
+     bool mbOldStopSound;
++    PresChange meOldPresChange;
++    double mfOldTime;
+ };
+ 
+ UndoTransition::UndoTransition( SdDrawDocument& rDoc, SdPage* pThePage )
+@@ -226,6 +230,9 @@
+     mpImpl->mbOldSoundOn = pThePage->mbSoundOn;
+     mpImpl->mbOldLoopSound = pThePage->mbLoopSound;
+     mpImpl->mbOldStopSound = pThePage->mbStopSound;
++    // When the next slide comes by itself is part of the transition too.
++    mpImpl->meOldPresChange = pThePage->mePresChange;
++    mpImpl->mfOldTime = pThePage->mfTime;
+ }
+ 
+ UndoTransition::~UndoTransition()
+@@ -245,6 +252,8 @@
+         mpImpl->mbNewSoundOn = mpImpl->mpPage->mbSoundOn;
+         mpImpl->mbNewLoopSound = mpImpl->mpPage->mbLoopSound;
+         mpImpl->mbNewStopSound = mpImpl->mpPage->mbStopSound;
++        mpImpl->meNewPresChange = mpImpl->mpPage->mePresChange;
++        mpImpl->mfNewTime = mpImpl->mpPage->mfTime;
+     }
+ 
+     mpImpl->mpPage->mnTransitionType = mpImpl->mnOldTransitionType;
+@@ -257,6 +266,8 @@
+     mpImpl->mpPage->mbSoundOn = mpImpl->mbOldSoundOn;
+     mpImpl->mpPage->mbLoopSound = mpImpl->mbOldLoopSound;
+     mpImpl->mpPage->mbStopSound = mpImpl->mbOldStopSound;
++    mpImpl->mpPage->mePresChange = mpImpl->meOldPresChange;
++    mpImpl->mpPage->mfTime = mpImpl->mfOldTime;
+ }
+ 
+ void UndoTransition::Redo()
+@@ -271,6 +282,8 @@
+     mpImpl->mpPage->mbSoundOn = mpImpl->mbNewSoundOn;
+     mpImpl->mpPage->mbLoopSound = mpImpl->mbNewLoopSound;
+     mpImpl->mpPage->mbStopSound = mpImpl->mbNewStopSound;
++    mpImpl->mpPage->mePresChange = mpImpl->meNewPresChange;
++    mpImpl->mpPage->mfTime = mpImpl->mfNewTime;
+ }
+ 
+ OUString UndoTransition::GetComment() const
+--- a/sd/source/ui/func/futext.cxx
++++ b/sd/source/ui/func/futext.cxx
+@@ -1344,7 +1344,10 @@
+ 
+     if( pOLV )
+     {
++        // One step to undo, however many pieces the words have.
++        pOLV->GetOutliner().UndoActionStart(OLUNDO_ATTR);
+         pOLV->GetEditView().ChangeFontSize( bGrow, pFontList );
++        pOLV->GetOutliner().UndoActionEnd();
+     }
+     else
+     {
+--- a/sd/source/ui/inc/ViewShell.hxx
++++ b/sd/source/ui/inc/ViewShell.hxx
+@@ -511,6 +511,10 @@
+ 
+     // Support methods for centralized UNDO/REDO
+     virtual SfxUndoManager* ImpGetUndoManager() const;
++
++    /** Where the next step to undo or redo is: while words are written in the box of the words, and in the
++        document when nothing is left there. */
++    SfxUndoManager* ImpGetUndoManager(bool bRedo) const;
+     void ImpGetUndoStrings(SfxItemSet &rSet) const;
+     void ImpGetRedoStrings(SfxItemSet &rSet) const;
+     void ImpSidUndo(SfxRequest& rReq);
+--- a/sd/source/ui/view/drtxtob1.cxx
++++ b/sd/source/ui/view/drtxtob1.cxx
+@@ -477,8 +477,6 @@
+             if( pFontList )
+             {
+                 FuText::ChangeFontSize( nSlot == SID_GROW_FONT_SIZE, pOLV, pFontList, mpView );
+-                if( pOLV )
+-                    pOLV->SetAttribs( pOLV->GetEditView().GetEmptyItemSet() );
+                 mrViewShell.GetViewFrame()->GetBindings().Invalidate( SID_ATTR_CHAR_FONTHEIGHT );
+             }
+             rReq.Done();
+@@ -505,7 +503,6 @@
+             if( !pArgs )
+             {
+                 SvxAdjust eAdjst;
+-                SdrTextHorzAdjust eAnchor;
+                 switch ( nSlot )
+                 {
+                     case SID_ATTR_CHAR_WEIGHT:
+@@ -595,27 +592,15 @@
+                     }
+                     break;
+ 
+-                    case SID_ATTR_PARA_ADJUST_LEFT:  eAdjst = SvxAdjust::Left;  eAnchor = SDRTEXTHORZADJUST_LEFT;  goto SET_ADJUST;
+-                    case SID_ATTR_PARA_ADJUST_CENTER:  eAdjst = SvxAdjust::Center;  eAnchor = SDRTEXTHORZADJUST_CENTER;  goto SET_ADJUST;
+-                    case SID_ATTR_PARA_ADJUST_RIGHT:  eAdjst = SvxAdjust::Right;  eAnchor = SDRTEXTHORZADJUST_RIGHT;  goto SET_ADJUST;
+-                    case SID_ATTR_PARA_ADJUST_BLOCK:  eAdjst = SvxAdjust::Block;  eAnchor = SDRTEXTHORZADJUST_BLOCK;  goto SET_ADJUST;
+-                    case SID_ATTR_PARA_ADJUST_START:  eAdjst = SvxAdjust::ParaStart;  eAnchor = SDRTEXTHORZADJUST_LEFT;  goto SET_ADJUST;
+-                    case SID_ATTR_PARA_ADJUST_END:  eAdjst = SvxAdjust::ParaEnd;  eAnchor = SDRTEXTHORZADJUST_RIGHT;  goto SET_ADJUST;
++                    case SID_ATTR_PARA_ADJUST_LEFT:  eAdjst = SvxAdjust::Left;  goto SET_ADJUST;
++                    case SID_ATTR_PARA_ADJUST_CENTER:  eAdjst = SvxAdjust::Center;  goto SET_ADJUST;
++                    case SID_ATTR_PARA_ADJUST_RIGHT:  eAdjst = SvxAdjust::Right;  goto SET_ADJUST;
++                    case SID_ATTR_PARA_ADJUST_BLOCK:  eAdjst = SvxAdjust::Block;  goto SET_ADJUST;
++                    case SID_ATTR_PARA_ADJUST_START:  eAdjst = SvxAdjust::ParaStart;  goto SET_ADJUST;
++                    case SID_ATTR_PARA_ADJUST_END:  eAdjst = SvxAdjust::ParaEnd;  goto SET_ADJUST;
+ SET_ADJUST:
+                     {
+                         aNewAttr.Put(SvxAdjustItem(eAdjst, EE_PARA_JUST));
+-                        // set anchor
+-                        if (pOLV)
+-                        {
+-                            ESelection aSel = pOLV->GetSelection();
+-                            aSel.Adjust();
+-                            sal_Int32 nStartPara = aSel.start.nPara;
+-                            if (!aSel.HasRange())
+-                                nStartPara = 0;
+-
+-                            if (nStartPara == 0)
+-                                aNewAttr.Put(SdrTextHorzAdjustItem(eAnchor));
+-                        }
+                     }
+                     break;
+ 
+@@ -745,37 +730,26 @@
+                 nSlot == SID_ATTR_PARA_ADJUST_END )
+             {
+                 SvxAdjust eAdjst;
+-                SdrTextHorzAdjust eAnchor;
+                 if (nSlot == SID_ATTR_PARA_ADJUST_LEFT) {
+-                    eAdjst = SvxAdjust::Left;  eAnchor = SDRTEXTHORZADJUST_LEFT;
++                    eAdjst = SvxAdjust::Left;
+                 }
+                 else if (nSlot == SID_ATTR_PARA_ADJUST_CENTER) {
+-                    eAdjst = SvxAdjust::Center;  eAnchor = SDRTEXTHORZADJUST_CENTER;
++                    eAdjst = SvxAdjust::Center;
+                 }
+                 else if (nSlot == SID_ATTR_PARA_ADJUST_RIGHT) {
+-                    eAdjst = SvxAdjust::Right;  eAnchor = SDRTEXTHORZADJUST_RIGHT;
++                    eAdjst = SvxAdjust::Right;
+                 }
+                 else if (nSlot == SID_ATTR_PARA_ADJUST_START) {
+-                    eAdjst = SvxAdjust::ParaStart;  eAnchor = SDRTEXTHORZADJUST_LEFT;
++                    eAdjst = SvxAdjust::ParaStart;
+                 }
+                 else if (nSlot == SID_ATTR_PARA_ADJUST_END) {
+-                    eAdjst = SvxAdjust::ParaEnd;  eAnchor = SDRTEXTHORZADJUST_RIGHT;
++                    eAdjst = SvxAdjust::ParaEnd;
+                 }
+                 else {
+-                    eAdjst = SvxAdjust::Block;  eAnchor = SDRTEXTHORZADJUST_BLOCK;
++                    eAdjst = SvxAdjust::Block;
+                 }
+ 
+                 aNewAttr.Put(SvxAdjustItem(eAdjst, EE_PARA_JUST));
+-                // set anchor
+-                ESelection aSel = pOLV->GetSelection();
+-                aSel.Adjust();
+-                sal_Int32 nStartPara = aSel.start.nPara;
+-                if (!aSel.HasRange())
+-                    nStartPara = 0;
+-
+-                if (nStartPara == 0)
+-                    aNewAttr.Put(SdrTextHorzAdjustItem(eAnchor));
+-
+                 rReq.Done( aNewAttr );
+                 pArgs = rReq.GetArgs();
+             }
+--- a/sd/source/ui/view/drviews2.cxx
++++ b/sd/source/ui/view/drviews2.cxx
+@@ -4770,7 +4770,9 @@
+         break;
+     }
+ 
+-    mpDrawView->SetAttributes(aNewAttr);
++    // Bigger and smaller letters are set already. An empty change would be a step to undo that does nothing.
++    if (aNewAttr.Count())
++        mpDrawView->SetAttributes(aNewAttr);
+     rReq.Done();
+     Cancel();
+ }
+--- a/sd/source/ui/view/sdview.cxx
++++ b/sd/source/ui/view/sdview.cxx
+@@ -17,6 +17,8 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <editeng/eeitem.hxx>
++#include <svl/itemiter.hxx>
+ #include <config_features.h>
+ 
+ #include <com/sun/star/embed/NoVisualAreaSizeException.hpp>
+@@ -510,6 +512,15 @@
+ 
+ bool View::SetAttributes(const SfxItemSet& rSet, bool bReplaceAll, bool /*bSlide*/, bool /*bMaster*/)
+ {
++    // What is for the box and not for its words is a step of the document. The words written until then are one before it.
++    if (IsTextEdit() && rSet.Count())
++    {
++        bool bWords = bReplaceAll;
++        for (SfxItemIter aItems(rSet); !bWords && !aItems.IsAtEnd(); aItems.Next())
++            bWords = aItems.GetCurWhich() >= EE_ITEMS_START && aItems.GetCurWhich() <= EE_ITEMS_END;
++        if (!bWords)
++            SdrEndTextEdit(true);
++    }
+     bool bOk = FmFormView::SetAttributes(rSet, bReplaceAll);
+     return bOk;
+ }
+--- a/sd/source/ui/view/viewshe3.cxx
++++ b/sd/source/ui/view/viewshe3.cxx
+@@ -97,7 +97,7 @@
+ 
+     if(SfxItemState::DEFAULT == rSet.GetItemState(SID_UNDO))
+     {
+-        SfxUndoManager* pUndoManager = ImpGetUndoManager();
++        SfxUndoManager* pUndoManager = ImpGetUndoManager(false);
+         if(pUndoManager)
+         {
+             if(pUndoManager->GetUndoActionCount() != 0)
+@@ -127,7 +127,7 @@
+     if(SfxItemState::DEFAULT != rSet.GetItemState(SID_REDO))
+         return;
+ 
+-    SfxUndoManager* pUndoManager = ImpGetUndoManager();
++    SfxUndoManager* pUndoManager = ImpGetUndoManager(true);
+     if(!pUndoManager)
+         return;
+ 
+--- a/sd/source/ui/view/viewshel.cxx
++++ b/sd/source/ui/view/viewshel.cxx
+@@ -1278,6 +1278,18 @@
+     return nullptr;
+ }
+ 
++SfxUndoManager* ViewShell::ImpGetUndoManager(bool bRedo) const
++{
++    SfxUndoManager* pWords = ImpGetUndoManager();
++    SfxUndoManager* pAll = GetDocSh() ? GetDocSh()->GetUndoManager() : nullptr;
++    if (!pWords || !pAll || pWords == pAll)
++        return pWords;
++    // What is new in the box is newer than everything in the document: see View::SetAttributes.
++    if (pWords->GetUndoActionCount() || (bRedo && pWords->GetRedoActionCount()))
++        return pWords;
++    return pAll;
++}
++
+ void ViewShell::ImpGetUndoStrings(SfxItemSet &rSet) const
+ {
+     SfxUndoManager* pUndoManager = ImpGetUndoManager();
+@@ -1361,7 +1373,7 @@
+     if (pSlideSorterViewShell)
+         xWatcher.reset(new KeepSlideSorterInSyncWithPageChanges(pSlideSorterViewShell->GetSlideSorter()));
+ 
+-    SfxUndoManager* pUndoManager = ImpGetUndoManager();
++    SfxUndoManager* pUndoManager = ImpGetUndoManager(false);
+     sal_uInt16 nNumber(1);
+     const SfxItemSet* pReqArgs = rReq.GetArgs();
+     bool bRepair = false;
+@@ -1379,7 +1391,10 @@
+ 
+     if(nNumber && pUndoManager)
+     {
+-        sal_uInt16 nCount(pUndoManager->GetUndoActionCount());
++        size_t nCount(pUndoManager->GetUndoActionCount());
++        if (SfxUndoManager* pAll = GetDocSh() ? GetDocSh()->GetUndoManager() : nullptr;
++            pAll && pAll != ImpGetUndoManager())
++            nCount = pAll->GetUndoActionCount() + ImpGetUndoManager()->GetUndoActionCount();
+         if(nCount >= nNumber)
+         {
+             if (comphelper::LibreOfficeKit::isActive() && !bRepair)
+@@ -1397,8 +1412,17 @@
+             {
+                 // when UndoStack is cleared by ModifyPageUndoAction
+                 // the nCount may have changed, so test GetUndoActionCount()
+-                while (nNumber && pUndoManager->GetUndoActionCount())
++                while (nNumber && (pUndoManager = ImpGetUndoManager(false))
++                       && pUndoManager->GetUndoActionCount())
+                 {
++                    // Nothing of what was written is left to undo: the step before may be the box itself.
++                    if (SfxUndoManager* pWords = ImpGetUndoManager();
++                        pWords != pUndoManager && !pWords->GetUndoActionCount())
++                    {
++                        const std::shared_ptr<ViewShell> pMain = GetViewShellBase().GetMainViewShell();
++                        if (::sd::View* pView = pMain ? pMain->GetView() : GetView())
++                            pView->SdrEndTextEdit(true);
++                    }
+                     pUndoManager->Undo();
+                     --nNumber;
+                 }
+@@ -1432,7 +1456,7 @@
+     if (pSlideSorterViewShell)
+         xWatcher.reset(new KeepSlideSorterInSyncWithPageChanges(pSlideSorterViewShell->GetSlideSorter()));
+ 
+-    SfxUndoManager* pUndoManager = ImpGetUndoManager();
++    SfxUndoManager* pUndoManager = ImpGetUndoManager(true);
+     sal_uInt16 nNumber(1);
+     const SfxItemSet* pReqArgs = rReq.GetArgs();
+     bool bRepair = false;
+@@ -1449,7 +1473,10 @@
+ 
+     if(nNumber && pUndoManager)
+     {
+-        sal_uInt16 nCount(pUndoManager->GetRedoActionCount());
++        size_t nCount(pUndoManager->GetRedoActionCount());
++        if (SfxUndoManager* pAll = GetDocSh() ? GetDocSh()->GetUndoManager() : nullptr;
++            pAll && pAll != ImpGetUndoManager())
++            nCount = pAll->GetRedoActionCount() + ImpGetUndoManager()->GetRedoActionCount();
+         if(nCount >= nNumber)
+         {
+             if (comphelper::LibreOfficeKit::isActive() && !bRepair)
+@@ -1467,7 +1494,8 @@
+             {
+                 // when UndoStack is cleared by ModifyPageRedoAction
+                 // the nCount may have changed, so test GetRedoActionCount()
+-                while (nNumber && pUndoManager->GetRedoActionCount())
++                while (nNumber && (pUndoManager = ImpGetUndoManager(true))
++                       && pUndoManager->GetRedoActionCount())
+                 {
+                     pUndoManager->Redo();
+                     --nNumber;
+--- a/svx/source/svdraw/svdedxv.cxx
++++ b/svx/source/svdraw/svdedxv.cxx
+@@ -2431,7 +2431,9 @@
+         bool bNoEEItems = !SearchOutlinerItems(*pSet, bReplaceAll, &bOnlyEEItems);
+         // everything selected? -> attributes to the border, too
+         // if no EEItems, attributes to the border only
+-        if (bAllTextSelected || bNoEEItems)
++        // While the words have steps to undo of their own, what is for words goes to the words only:
++        // one undo would else leave it on the border.
++        if ((bAllTextSelected && !mpLocalTextEditUndoManager) || bNoEEItems)
+         {
+             if (mxSelectionController.is())
+                 bRet = mxSelectionController->SetAttributes(*pSet, bReplaceAll);
+@@ -2507,9 +2509,12 @@
+             // and now the attributes to the EditEngine
+             if (bReplaceAll)
+             {
++                mpTextEditOutlinerView->GetOutliner().UndoActionStart(OLUNDO_ATTR);
+                 mpTextEditOutlinerView->RemoveAttribs(true);
+             }
+             mpTextEditOutlinerView->SetAttribs(rSet);
++            if (bReplaceAll)
++                mpTextEditOutlinerView->GetOutliner().UndoActionEnd();
+ 
+             const Outliner& rTEOutliner = mpTextEditOutlinerView->GetOutliner();
+             if (rTEOutliner.IsModified())

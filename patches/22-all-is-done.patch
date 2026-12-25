@@ -1,0 +1,72 @@
+A command .uno:QuillnestFence answers when everything that was posted before it is done. Without it the engine can say that
+it is ready while half of the typed words are still waiting, and a file saved then misses them.
+
+--- a/desktop/source/lib/init.cxx
++++ b/desktop/source/lib/init.cxx
+@@ -5314,6 +5314,34 @@
+     return std::find(std::begin(denyList), std::end(denyList), command) == std::end(denyList);
+ }
+ 
++namespace
++{
++/// Quillnest: see doc_postUnoCommand().
++struct Fence
++{
++    std::weak_ptr<CallbackFlushHandler> mpHandler;
++    OString maCommand;
++    /// Words that are still being put together are posted once more by their first event.
++    int mnRounds = 2;
++};
++
++void AnswerFence(void* pData, void*)
++{
++    std::unique_ptr<Fence> pFence(static_cast<Fence*>(pData));
++    if (--pFence->mnRounds > 0)
++    {
++        Application::PostUserEvent(LINK_NONMEMBER(pFence.release(), AnswerFence));
++        return;
++    }
++    if (std::shared_ptr<CallbackFlushHandler> pHandler = pFence->mpHandler.lock())
++    {
++        tools::JsonWriter aJson;
++        aJson.put("commandName", pFence->maCommand);
++        pHandler->queue(LOK_CALLBACK_UNO_COMMAND_RESULT, aJson.finishAndGetAsOString());
++    }
++}
++}
++
+ static void doc_postUnoCommand(LibreOfficeKitDocument* pThis, const char* pCommand, const char* pArguments, bool bNotifyWhenFinished)
+ {
+     comphelper::ProfileZone aZone("doc_postUnoCommand");
+@@ -5331,6 +5359,20 @@
+ 
+     LibLODocument_Impl* pDocument = static_cast<LibLODocument_Impl*>(pThis);
+ 
++    // Quillnest: answers when every key, mouse event and command that was posted before is done, and tells
++    // it after everything that those have caused. The result of a command that does nothing can come
++    // earlier, because it goes out with messages that wait already.
++    if (aCommand.startsWith(".uno:QuillnestFence"))
++    {
++        auto it = pDocument->mpCallbackFlushHandlers.find(SfxLokHelper::getViewId(pDocument->mnDocumentId));
++        if (it != pDocument->mpCallbackFlushHandlers.end())
++        {
++            Fence* pFence = new Fence{ it->second, OString(pCommand) };
++            Application::PostUserEvent(LINK_NONMEMBER(pFence, AnswerFence));
++        }
++        return;
++    }
++
+     std::vector<beans::PropertyValue> aPropertyValuesVector(jsonToPropertyValuesVector(pArguments));
+ 
+     if (!vcl::lok::isUnipoll())
+@@ -6725,6 +6767,10 @@
+     {
+         return getDocReadOnly(pThis);
+     }
++    else if (aCommand == ".uno:QuillnestFence")
++    {
++        return convertOString("{}"_ostr); // this engine has it
++    }
+     else if (aCommand == ".uno:LanguageStatus")
+     {
+         return getLanguages(pCommand);

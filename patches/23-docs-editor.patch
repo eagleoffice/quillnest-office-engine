@@ -1,0 +1,3083 @@
+The door for the app's Docs editor.
+
+getCommandValues(".uno:Quillnest?{...}") answers questions and does work that the engine otherwise only does through its own
+dialogs: styles, theme colours, page set-up, columns, sections, lists, finding and replacing with formatting, headings, captions,
+references, tables, spelling, synonyms, mail merge, comparing, protection. Questions and answers are JSON, and every change is one step for undo.
+The deeds are listed at the end of each file.
+
+--- a/sw/Library_sw.mk
++++ b/sw/Library_sw.mk
+@@ -779,6 +779,16 @@
+     sw/source/uibase/uiview/viewsrch \
+     sw/source/uibase/uiview/viewstat \
+     sw/source/uibase/uiview/viewtab \
++    sw/source/uibase/quillnest/find \
++    sw/source/uibase/quillnest/ink \
++    sw/source/uibase/quillnest/look \
++    sw/source/uibase/quillnest/parts \
++    sw/source/uibase/quillnest/quillnest \
++    sw/source/uibase/quillnest/reach \
++    sw/source/uibase/quillnest/review \
++    sw/source/uibase/quillnest/table \
++    sw/source/uibase/quillnest/value \
++    sw/source/uibase/quillnest/words \
+     sw/source/uibase/uno/SwXDocumentSettings \
+     sw/source/uibase/uno/SwXFilterOptions \
+     sw/source/uibase/uno/dlelstnr \
+--- a/sw/source/uibase/uno/loktxdoc.cxx
++++ b/sw/source/uibase/uno/loktxdoc.cxx
+@@ -40,6 +40,7 @@
+ #include <doc.hxx>
+ #include <docsh.hxx>
+ #include <fmtrfmrk.hxx>
++#include <quillnest.hxx>
+ #include <wrtsh.hxx>
+ #include <txtrfmrk.hxx>
+ #include <ndtxt.hxx>
+@@ -1164,7 +1165,7 @@
+         = { u"TextFormFields", u"TextFormField", u"SetDocumentProperties",
+             u"Bookmarks",      u"Fields",        u"Sections",
+             u"Bookmark",       u"Field",         u"Layout",
+-            u"QuillnestParagraph" };
++            u"QuillnestParagraph", u"Quillnest" };
+ 
+     return std::find(vForward.begin(), vForward.end(), rCommand) != vForward.end();
+ }
+@@ -1213,6 +1214,8 @@
+ void SwXTextDocument::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand)
+ {
+     using namespace std::string_view_literals;
++    if (constexpr std::string_view aDoor(".uno:Quillnest?"); m_pDocShell && rCommand.starts_with(aDoor))
++        return sw::quillnest::answer(*this, *m_pDocShell, rCommand.substr(aDoor.size()), rJsonWriter);
+     std::map<OUString, OUString> aMap
+         = SfxLokHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+ 
+--- /dev/null
++++ b/sw/source/uibase/inc/quillnest.hxx
+@@ -0,0 +1,135 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++#pragma once
++
++#include <com/sun/star/beans/XPropertySet.hpp>
++#include <com/sun/star/text/XTextRange.hpp>
++#include <com/sun/star/text/XTextViewCursor.hpp>
++#include <com/sun/star/uno/Any.hxx>
++
++#include <rtl/ref.hxx>
++#include <rtl/ustring.hxx>
++#include <tools/json_writer.hxx>
++
++#include <boost/property_tree/ptree.hpp>
++
++#include <initializer_list>
++#include <stdexcept>
++#include <string_view>
++#include <vector>
++
++class SwDoc;
++class SwDocShell;
++class SwPaM;
++class SwView;
++class SwWrtShell;
++class SwXTextDocument;
++
++/**
++ * The one door for what the app's Docs editor asks beside the engine's own commands. A question and its answer are JSON.
++ * Everything that changes the file can be undone in one step. The caller holds the engine's lock.
++ */
++namespace sw::quillnest
++{
++/// A question that can't be answered. The app knows the words and says them in the user's language.
++struct Refused : std::runtime_error
++{
++    using std::runtime_error::runtime_error;
++};
++
++/// What is asked.
++class Question
++{
++    const boost::property_tree::ptree* mpTree;
++
++public:
++    explicit Question(const boost::property_tree::ptree& rTree)
++        : mpTree(&rTree)
++    {
++    }
++    bool has(const char* pName) const { return mpTree->find(pName) != mpTree->not_found(); }
++    OUString text(const char* pName, const OUString& rElse = OUString()) const;
++    /// Refuses when it is missing.
++    OUString needed(const char* pName) const;
++    sal_Int32 whole(const char* pName, sal_Int32 nElse = 0) const;
++    bool yes(const char* pName, bool bElse = false) const;
++    std::vector<Question> list(const char* pName) const;
++    std::vector<OUString> texts(const char* pName) const;
++    Question part(const char* pName) const;
++    /// The value itself, for the items of a list.
++    OUString self() const;
++    const boost::property_tree::ptree& tree() const { return *mpTree; }
++};
++
++/// The open file and the view that the user works in.
++struct Desk
++{
++    SwDocShell& rShell;
++    SwDoc& rDoc;
++    SwView& rView;
++    SwWrtShell& rWriter;
++    rtl::Reference<SwXTextDocument> xModel;
++
++    css::uno::Reference<css::text::XTextViewCursor> cursor() const;
++    /// What a question is about: see reach.cxx.
++    css::uno::Reference<css::uno::XInterface> target(const Question& rAsk) const;
++    css::uno::Reference<css::beans::XPropertySet> style(const OUString& rFamily, const OUString& rName) const;
++    /// "node", "start", "end" as the app got them from "find" and "paragraphs". Refuses when the text isn't there any more.
++    void place(const Question& rAsk, SwPaM& rFound) const;
++    /// Refuses when the caret or the selection is where nobody may write: in an index or a protected part.
++    void writable() const;
++};
++
++/**
++ * Everything done while it lives is one step for undo, and the screen is drawn once. While that waits ("bHeld"), Writer takes every selection for text.
++ * "bHeads" marks a step that gives pages a header or footer: only then does the engine take their words away with the step.
++ */
++class OneStep
++{
++    const Desk& mrDesk;
++    const bool mbHeld;
++
++public:
++    OneStep(const Desk& rDesk, const Question& rAsk, const OUString& rElse, bool bHeld = true, bool bHeads = false);
++    ~OneStep();
++};
++
++using Answer = tools::JsonWriter;
++using Deed = void (*)(const Desk&, const Question&, Answer&);
++
++struct Entry
++{
++    std::string_view aName;
++    Deed pDeed;
++};
++
++/// Writes a value of any kind. Objects become null.
++void put(Answer& rAnswer, const OString& rName, const css::uno::Any& rValue);
++/// The value in [rTree] as [rType]. A part of a structure that isn't named stays as in [rBefore].
++css::uno::Any read(const boost::property_tree::ptree& rTree, const css::uno::Type& rType, const css::uno::Any& rBefore = css::uno::Any());
++/// Sets every value of [rValues] that the object knows, and refuses the others.
++void set(const css::uno::Reference<css::beans::XPropertySet>& xOn, const Question& rValues);
++/// Whether these values give the page style "xOn" a header or footer that it hasn't got, or take one away.
++bool turnsHeads(const css::uno::Reference<css::beans::XPropertySet>& xOn, const Question& rValues);
++void putRects(const Desk& rDesk, const SwPaM& rText, Answer& rAnswer);
++
++// One list for each file.
++extern const std::initializer_list<Entry> aReachDeeds;
++extern const std::initializer_list<Entry> aLookDeeds;
++extern const std::initializer_list<Entry> aFindDeeds;
++extern const std::initializer_list<Entry> aPartDeeds;
++extern const std::initializer_list<Entry> aTableDeeds;
++extern const std::initializer_list<Entry> aWordDeeds;
++extern const std::initializer_list<Entry> aReviewDeeds;
++extern const std::initializer_list<Entry> aInkDeeds;
++
++void answer(SwXTextDocument& rModel, SwDocShell& rShell, std::string_view aQuestion, Answer& rAnswer);
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/find.cxx
+@@ -0,0 +1,333 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Finding words and formatting, replacing them, and reading the paragraphs.
++
++#include <quillnest.hxx>
++
++#include <IDocumentContentOperations.hxx>
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <ndtxt.hxx>
++#include <pagefrm.hxx>
++#include <pam.hxx>
++#include <rootfrm.hxx>
++#include <txtfrm.hxx>
++#include <unotextrange.hxx>
++#include <unotxdoc.hxx>
++#include <viscrs.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/container/XIndexAccess.hpp>
++#include <com/sun/star/util/SearchAlgorithms2.hpp>
++#include <com/sun/star/util/XPropertyReplace.hpp>
++#include <com/sun/star/util/XReplaceable.hpp>
++#include <comphelper/sequence.hxx>
++#include <rtl/ustrbuf.hxx>
++#include <i18nlangtag/languagetag.hxx>
++#include <i18nutil/searchopt.hxx>
++#include <i18nutil/unicode.hxx>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++/// Words of the look that is searched or put in, for instance {"CharWeight": 150}. "ParaStyleName" finds the paragraphs of a style.
++uno::Sequence<beans::PropertyValue> look(const Desk& rDesk, const Question& rValues)
++{
++    const uno::Reference<beans::XPropertySet> xCursor(rDesk.cursor(), uno::UNO_QUERY_THROW);
++    const auto xInfo = xCursor->getPropertySetInfo();
++    std::vector<beans::PropertyValue> aAll;
++    for (const auto& [rKey, rItem] : rValues.tree())
++    {
++        beans::PropertyValue aOne;
++        aOne.Name = OUString::fromUtf8(std::string_view(rKey));
++        if (!xInfo->hasPropertyByName(aOne.Name))
++            throw Refused("no such value: " + rKey);
++        aOne.Value = read(rItem, xInfo->getPropertyByName(aOne.Name).Type);
++        aAll.push_back(aOne);
++    }
++    return comphelper::containerToSequence(aAll);
++}
++
++/// The pattern for a text in which * stands for any letters and ? for one. The descriptor of Writer knows patterns only.
++OUString asPattern(const OUString& rText)
++{
++    OUStringBuffer aAll;
++    for (sal_Int32 i = 0; i < rText.getLength(); ++i)
++    {
++        const sal_Unicode cOne = rText[i];
++        if (cOne == '*')
++            aAll.append(".*?");
++        else if (cOne == '?')
++            aAll.append('.');
++        else
++        {
++            if (std::u16string_view(u"\\^$.|+()[]{}-").find(cOne) != std::u16string_view::npos)
++                aAll.append('\\');
++            aAll.append(cOne);
++        }
++    }
++    return aAll.makeStringAndClear();
++}
++
++/// A text to put in where the search goes by a pattern, so that none of its signs means something else.
++OUString asPlain(const OUString& rText) { return rText.replaceAll("\\", "\\\\").replaceAll("$", "\\$").replaceAll("&", "\\&"); }
++
++/**
++ * "text" with "case", "words", "wildcards", "regex", "similar" and "back"; "look" for formatting, also without a text;
++ * "style" for the paragraphs of a style (its shown name).
++ */
++uno::Reference<util::XReplaceDescriptor> wanted(const Desk& rDesk, const Question& rAsk)
++{
++    const uno::Reference<util::XReplaceDescriptor> xWanted = rDesk.xModel->createReplaceDescriptor();
++    const bool bStyle = rAsk.has("style"), bSigns = !bStyle && !rAsk.yes("regex") && rAsk.yes("wildcards");
++    xWanted->setSearchString(bStyle ? rAsk.text("style") : bSigns ? asPattern(rAsk.text("text")) : rAsk.text("text"));
++    const auto on = [&](const OUString& rName, const char* pAsk) { xWanted->setPropertyValue(rName, uno::Any(rAsk.yes(pAsk))); };
++    on(u"SearchCaseSensitive"_ustr, "case");
++    on(u"SearchWords"_ustr, "words");
++    on(u"SearchBackwards"_ustr, "back");
++    // These three shut each other out, so only the one that is wanted is named.
++    if (rAsk.yes("regex"))
++        on(u"SearchRegularExpression"_ustr, "regex");
++    else if (bSigns)
++        on(u"SearchRegularExpression"_ustr, "wildcards");
++    else if (rAsk.yes("similar"))
++        on(u"SearchSimilarity"_ustr, "similar");
++    if (bStyle)
++        xWanted->setPropertyValue(u"SearchStyles"_ustr, uno::Any(true));
++    if (rAsk.has("look"))
++    {
++        const uno::Reference<util::XPropertyReplace> xLook(xWanted, uno::UNO_QUERY_THROW);
++        xLook->setSearchAttributes(look(rDesk, rAsk.part("look")));
++        xLook->setValueSearch(true);
++    }
++    return xWanted;
++}
++
++sal_Int32 pageOf(const Desk& rDesk, const SwTextNode& rText, sal_Int32 nAt)
++{
++    const SwPosition aPlace(rText, nAt);
++    const std::pair<Point, bool> aHint(Point(), false);
++    const SwContentFrame* pFrame = rText.getLayoutFrame(rDesk.rWriter.GetLayout(), &aPlace, &aHint);
++    return pFrame ? pFrame->GetPhyPageNum() : 0;
++}
++
++void putPlace(const Desk& rDesk, const SwPaM& rFound, Answer& rAnswer)
++{
++    const auto [pStart, pEnd] = rFound.StartEnd();
++    rAnswer.put("node", sal_Int32(pStart->GetNodeIndex()));
++    rAnswer.put("start", pStart->GetContentIndex());
++    rAnswer.put("end", pEnd->GetContentIndex());
++    if (pStart->GetNodeIndex() != pEnd->GetNodeIndex())
++        rAnswer.put("last", sal_Int32(pEnd->GetNodeIndex()));
++    if (const SwTextNode* pText = pStart->GetNode().GetTextNode())
++        rAnswer.put("page", pageOf(rDesk, *pText, pStart->GetContentIndex()));
++}
++
++/// Up to "most" places, with the words round each one. "rects" asks for where they are drawn, "from" skips the first ones.
++void find(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    if (rAsk.text("text").isEmpty() && !rAsk.has("look") && !rAsk.has("style"))
++        throw Refused("nothing to find");
++    const uno::Reference<container::XIndexAccess> xFound = rDesk.xModel->findAll(wanted(rDesk, rAsk));
++    const sal_Int32 nAll = xFound ? xFound->getCount() : 0;
++    rAnswer.put("count", nAll);
++    const sal_Int32 nFrom = std::max<sal_Int32>(0, rAsk.whole("from")), nMost = rAsk.whole("most", 500), nRound = rAsk.whole("round", 40);
++    const auto aList = rAnswer.startArray("places");
++    for (sal_Int32 i = nFrom; i < nAll && i - nFrom < nMost; ++i)
++    {
++        const uno::Reference<text::XTextRange> xOne(xFound->getByIndex(i), uno::UNO_QUERY);
++        SwUnoInternalPaM aPlace(rDesk.rDoc);
++        if (!xOne || !::sw::XTextRangeToSwPaM(aPlace, xOne))
++            continue;
++        const auto aOne = rAnswer.startStruct();
++        putPlace(rDesk, aPlace, rAnswer);
++        rAnswer.put("text", aPlace.GetText());
++        const auto [pStart, pEnd] = aPlace.StartEnd();
++        const SwTextNode* pFirst = pStart->GetNode().GetTextNode();
++        const SwTextNode* pLast = pEnd->GetNode().GetTextNode();
++        if (pFirst && pLast)
++        {
++            const sal_Int32 nBefore = std::max<sal_Int32>(0, pStart->GetContentIndex() - nRound);
++            rAnswer.put("before", pFirst->GetText().copy(nBefore, pStart->GetContentIndex() - nBefore));
++            rAnswer.put("after", pLast->GetText().copy(pEnd->GetContentIndex(), std::min(nRound, pLast->Len() - pEnd->GetContentIndex())));
++        }
++        if (rAsk.yes("rects"))
++            putRects(rDesk, aPlace, rAnswer);
++    }
++}
++
++/// "with" replaces what was found, everywhere or only at the place "at". "newLook" also changes how it looks.
++void replace(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const bool bText = rAsk.has("with");
++    if (!rAsk.has("at"))
++    {
++        const auto xWanted = wanted(rDesk, rAsk);
++        // Without words of its own the change keeps what was found.
++        if (!bText && !rAsk.yes("regex") && !rAsk.yes("wildcards"))
++        {
++            const OneStep aStep(rDesk, rAsk, u"Replace all"_ustr);
++            const uno::Reference<container::XIndexAccess> xFound = rDesk.xModel->findAll(xWanted);
++            const sal_Int32 nAll = xFound ? xFound->getCount() : 0;
++            for (sal_Int32 i = 0; i < nAll; ++i)
++                set(uno::Reference<beans::XPropertySet>(xFound->getByIndex(i), uno::UNO_QUERY_THROW), rAsk.part("newLook"));
++            return rAnswer.put("count", nAll);
++        }
++        const bool bSigns = !rAsk.yes("regex") && rAsk.yes("wildcards");
++        xWanted->setReplaceString(!bText ? u"&"_ustr : bSigns ? asPlain(rAsk.text("with")) : rAsk.text("with"));
++        if (rAsk.has("newLook"))
++            uno::Reference<util::XPropertyReplace>(xWanted, uno::UNO_QUERY_THROW)->setReplaceAttributes(look(rDesk, rAsk.part("newLook")));
++        const OneStep aStep(rDesk, rAsk, u"Replace all"_ustr);
++        return rAnswer.put("count", rDesk.xModel->replaceAll(xWanted));
++    }
++    SwPaM aPlace(*rDesk.rWriter.GetCursor()->GetPoint());
++    rDesk.place(rAsk.part("at"), aPlace);
++    const OneStep aStep(rDesk, rAsk, u"Replace"_ustr);
++    SwWrtShell& rWriter = rDesk.rWriter;
++    rWriter.EnterStdMode();
++    rWriter.SwCursorShell::SetSelection(aPlace);
++    const SwNodeOffset nNode = aPlace.Start()->GetNodeIndex();
++    const sal_Int32 nStart = aPlace.Start()->GetContentIndex();
++    sal_Int32 nLength = aPlace.GetText().getLength();
++    if (bText)
++    {
++        OUString aNew = rAsk.text("with");
++        if (rAsk.yes("regex"))
++        {
++            i18nutil::SearchOptions2 aHow;
++            aHow.AlgorithmType2 = util::SearchAlgorithms2::REGEXP;
++            aHow.searchString = rAsk.text("text");
++            aHow.replaceString = aNew;
++            if (!rAsk.yes("case"))
++                aHow.transliterateFlags = TransliterationFlags::IGNORE_CASE;
++            if (const std::optional<OUString> oFilled = ::sw::ReplaceBackReferences(aHow, &aPlace, rWriter.GetLayout()))
++                aNew = *oFilled;
++        }
++        if (!rWriter.SwEditShell::Replace(aNew, false))
++            throw Refused("protected");
++        nLength = aNew.getLength();
++    }
++    if (rAsk.has("newLook"))
++    {
++        SwTextNode* pText = rDesk.rDoc.GetNodes()[nNode]->GetTextNode();
++        const SwPosition aFrom(*pText, nStart), aTo(*pText, std::min(nStart + nLength, pText->Len()));
++        set(uno::Reference<beans::XPropertySet>(SwXTextRange::CreateXTextRange(rDesk.rDoc, aFrom, &aTo)), rAsk.part("newLook"));
++    }
++    rAnswer.put("count", 1);
++}
++
++/**
++ * Takes the signs away that stand round the words at the place "at", "open" before and "close" behind them, and gives the words the
++ * look "newLook". What is written next looks as before.
++ */
++void dress(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    SwPaM aPlace(*rWriter.GetCursor()->GetPoint());
++    rDesk.place(rAsk.part("at"), aPlace);
++    const auto [pStart, pEnd] = aPlace.StartEnd();
++    SwTextNode* pText = pStart->GetNode().GetTextNode();
++    const sal_Int32 nOpen = rAsk.whole("open"), nClose = rAsk.whole("close"), nStart = pStart->GetContentIndex(), nEnd = pEnd->GetContentIndex() - nClose;
++    if (!pText || pStart->GetNodeIndex() != pEnd->GetNodeIndex() || nOpen < 0 || nClose < 0 || nStart + nOpen >= nEnd)
++        throw Refused("gone");
++    const OneStep aStep(rDesk, rAsk, u"Format"_ustr);
++    rWriter.EnterStdMode();
++    const auto drop = [&](sal_Int32 nFrom, sal_Int32 nCount) {
++        SwPaM aSigns(*pText, nFrom, *pText, nFrom + nCount);
++        if (nCount)
++            rDesk.rDoc.getIDocumentContentOperations().DeleteRange(aSigns);
++    };
++    drop(nEnd, nClose);
++    drop(nStart, nOpen);
++    const SwPosition aFrom(*pText, nStart), aTo(*pText, nEnd - nOpen);
++    set(uno::Reference<beans::XPropertySet>(SwXTextRange::CreateXTextRange(rDesk.rDoc, aFrom, &aTo)), rAsk.part("newLook"));
++    rWriter.SwCursorShell::SetSelection(SwPaM(aTo));
++    rWriter.DontExpandFormat();
++}
++
++/// Selects a place, or puts the caret there when it is empty.
++void select(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    SwPaM aPlace(*rDesk.rWriter.GetCursor()->GetPoint());
++    rDesk.place(rAsk, aPlace);
++    rDesk.rWriter.EnterStdMode();
++    if (*aPlace.GetPoint() == *aPlace.GetMark())
++        aPlace.DeleteMark();
++    rDesk.rWriter.SwCursorShell::SetSelection(aPlace);
++    if (aPlace.HasMark())
++        putRects(rDesk, aPlace, rAnswer);
++}
++
++void where(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    if (rAsk.has("node"))
++    {
++        SwPaM aPlace(*rDesk.rWriter.GetCursor()->GetPoint());
++        rDesk.place(rAsk, aPlace);
++        return putRects(rDesk, aPlace, rAnswer);
++    }
++    putPlace(rDesk, *rDesk.rWriter.GetCursor(), rAnswer);
++    rAnswer.put("text", rDesk.rWriter.GetCursor()->GetText());
++}
++
++/// "most" paragraphs from the node "from" on, in the order of the document: the body, or "all" with notes, headers and frames first.
++void paragraphs(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const SwNodes& rNodes = rDesk.rDoc.GetNodes();
++    const SwNodeOffset nBody = rNodes.GetEndOfExtras().GetIndex();
++    const SwNodeOffset nFrom = std::max(rAsk.yes("all") ? SwNodeOffset(0) : nBody, SwNodeOffset(rAsk.whole("from")));
++    const sal_Int32 nMost = rAsk.whole("most", 500);
++    SwRootFrame* pLayout = rDesk.rWriter.GetLayout();
++    sal_Int32 nDone = 0;
++    SwNodeOffset nNode = nFrom;
++    {
++        const auto aList = rAnswer.startArray("paragraphs");
++        for (; nNode < rNodes.Count() && nDone < nMost; ++nNode)
++        {
++            const SwTextNode* pText = rNodes[nNode]->GetTextNode();
++            if (!pText || !pText->getLayoutFrame(pLayout) || pText->IsHidden())
++                continue;
++            ++nDone;
++            const auto aOne = rAnswer.startStruct();
++            rAnswer.put("node", sal_Int32(nNode));
++            rAnswer.put("text", pText->GetText());
++            // Fields and notes hold a mark in the text of the file and words on the page.
++            const OUString aShown = pText->GetExpandText(pLayout);
++            if (aShown != pText->GetText())
++                rAnswer.put("shown", aShown);
++            // Of the first letter, because a number or a sign belongs to no script.
++            sal_Int32 nLetter = 0;
++            while (nLetter < pText->Len() - 1 && !unicode::isAlpha(pText->GetText()[nLetter]))
++                ++nLetter;
++            rAnswer.put("language", LanguageTag::convertToBcp47(pText->GetLang(nLetter)));
++            rAnswer.put("page", pageOf(rDesk, *pText, 0));
++            if (const int nLevel = pText->GetAttrOutlineLevel())
++                rAnswer.put("level", nLevel);
++            if (const OUString aNumber = pText->GetNumString(true, MAXLEVEL, pLayout); !aNumber.isEmpty())
++                rAnswer.put("number", aNumber);
++            if (pText->FindTableNode())
++                rAnswer.put("table", true);
++            if (nNode < nBody)
++                rAnswer.put("aside", pText->FindFootnoteStartNode() ? "note" : pText->FindHeaderStartNode() ? "header" : pText->FindFooterStartNode() ? "footer" : "frame");
++        }
++    }
++    if (nNode < rNodes.Count())
++        rAnswer.put("next", sal_Int32(nNode));
++}
++}
++
++const std::initializer_list<Entry> aFindDeeds
++    = { { "find", find }, { "replace", replace }, { "dress", dress }, { "select", select }, { "where", where }, { "paragraphs", paragraphs } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/ink.cxx
+@@ -0,0 +1,166 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// What a pen draws on the pages.
++
++#include <quillnest.hxx>
++
++#include <IDocumentDrawModelAccess.hxx>
++#include <dcontact.hxx>
++#include <doc.hxx>
++#include <drawdoc.hxx>
++#include <ndtxt.hxx>
++#include <pagefrm.hxx>
++#include <pam.hxx>
++#include <rootfrm.hxx>
++#include <txtfrm.hxx>
++#include <unotextrange.hxx>
++#include <unotxdoc.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/awt/Point.hpp>
++#include <com/sun/star/beans/XPropertySet.hpp>
++#include <com/sun/star/container/XNamed.hpp>
++#include <com/sun/star/drawing/LineCap.hpp>
++#include <com/sun/star/drawing/LineJoint.hpp>
++#include <com/sun/star/lang/XComponent.hpp>
++#include <com/sun/star/lang/XMultiServiceFactory.hpp>
++#include <com/sun/star/text/HoriOrientation.hpp>
++#include <com/sun/star/text/RelOrientation.hpp>
++#include <com/sun/star/text/TextContentAnchorType.hpp>
++#include <com/sun/star/text/VertOrientation.hpp>
++#include <com/sun/star/text/WrapTextMode.hpp>
++#include <com/sun/star/text/XTextContent.hpp>
++#include <basegfx/polygon/b2dpolypolygontools.hxx>
++#include <comphelper/sequence.hxx>
++#include <o3tl/unit_conversion.hxx>
++#include <svx/svdopath.hxx>
++#include <svx/svdpage.hxx>
++#include <svx/unoapi.hxx>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++constexpr OUString INK = u"Ink"_ustr;
++
++/// The paragraph on this page that begins above the place, or else the first one that begins on the page.
++const SwTextFrame* beside(const SwPageFrame& rPage, const Point& rAt)
++{
++    const SwTextFrame* pFound = nullptr;
++    for (const SwContentFrame* pOne = rPage.FindFirstBodyContent(); pOne && pOne->FindPageFrame() == &rPage; pOne = pOne->GetNextContentFrame())
++    {
++        if (!pOne->IsTextFrame() || !pOne->IsInDocBody() || pOne->IsInTab() || static_cast<const SwTextFrame*>(pOne)->IsFollow())
++            continue;
++        if (pFound && pOne->getFrameArea().Top() > rAt.Y())
++            break;
++        pFound = static_cast<const SwTextFrame*>(pOne);
++    }
++    return pFound;
++}
++
++/**
++ * Lines of a pen as one drawing, which moves with the paragraph beside it. "lines" are lists of x and y in twips of the document, "width" is
++ * in hundredths of a millimetre, "clear" in percent.
++ */
++void ink(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    std::vector<std::vector<Point>> aLines;
++    tools::Rectangle aAll;
++    for (const Question& rLine : rAsk.list("lines"))
++    {
++        std::vector<sal_Int32> aNumbers;
++        for (const auto& [rKey, rItem] : rLine.tree())
++            aNumbers.push_back(read(rItem, cppu::UnoType<sal_Int32>::get()).get<sal_Int32>());
++        std::vector<Point> aOne;
++        for (size_t i = 0; i + 1 < aNumbers.size(); i += 2)
++        {
++            aOne.emplace_back(aNumbers[i], aNumbers[i + 1]);
++            aAll.Union(tools::Rectangle(aOne.back(), Size(1, 1)));
++        }
++        if (aOne.size() > 1)
++            aLines.push_back(std::move(aOne));
++    }
++    if (aLines.empty())
++        throw Refused("no lines");
++    const SwPageFrame* pPage = rDesk.rWriter.GetLayout()->GetPageAtPos(aAll.TopLeft(), nullptr, true);
++    if (!pPage)
++        throw Refused("not here");
++    const auto hundredths = [](tools::Long nTwips) { return static_cast<sal_Int32>(o3tl::convert(nTwips, o3tl::Length::twip, o3tl::Length::mm100)); };
++    std::vector<uno::Sequence<awt::Point>> aPoints;
++    for (const auto& rLine : aLines)
++    {
++        std::vector<awt::Point> aOne;
++        for (const Point& rPoint : rLine)
++            aOne.emplace_back(hundredths(rPoint.X() - aAll.Left()), hundredths(rPoint.Y() - aAll.Top()));
++        aPoints.push_back(comphelper::containerToSequence(aOne));
++    }
++
++    const OneStep aStep(rDesk, rAsk, INK);
++    const uno::Reference<lang::XMultiServiceFactory> xMaker(rDesk.xModel);
++    const uno::Reference<beans::XPropertySet> xInk(xMaker->createInstance(u"com.sun.star.drawing.PolyLineShape"_ustr), uno::UNO_QUERY_THROW);
++    const SwTextFrame* pBeside = beside(*pPage, aAll.TopLeft());
++    const auto value = [&](const OUString& rName, const auto& rValue) { xInk->setPropertyValue(rName, uno::Any(rValue)); };
++    value(u"AnchorType"_ustr, pBeside ? text::TextContentAnchorType_AT_PARAGRAPH : text::TextContentAnchorType_AT_PAGE);
++    if (!pBeside)
++        value(u"AnchorPageNo"_ustr, sal_Int16(pPage->GetPhyPageNum()));
++    SwPosition aWhere(*rDesk.rWriter.GetCursor()->GetPoint());
++    if (pBeside)
++        aWhere.Assign(*pBeside->GetTextNodeFirst());
++    const rtl::Reference<SwXTextRange> xWhere = SwXTextRange::CreateXTextRange(rDesk.rDoc, aWhere, nullptr);
++    xWhere->getText()->insertTextContent(xWhere, uno::Reference<text::XTextContent>(xInk, uno::UNO_QUERY_THROW), false);
++
++    // From now on the engine keeps the place that is given, and doesn't work one out from the lines.
++    if (auto* pFormat = dynamic_cast<SwDrawFrameFormat*>(::FindFrameFormat(SdrObject::getSdrObjectFromXShape(xInk))))
++        pFormat->PosAttrSet();
++    value(u"PolyPolygon"_ustr, comphelper::containerToSequence(aPoints));
++    value(u"LineColor"_ustr, rAsk.whole("colour"));
++    value(u"LineWidth"_ustr, rAsk.whole("width", 50));
++    value(u"LineTransparence"_ustr, sal_Int16(rAsk.whole("clear")));
++    value(u"LineCap"_ustr, drawing::LineCap_ROUND);
++    value(u"LineJoint"_ustr, drawing::LineJoint_ROUND);
++    value(u"TextWrap"_ustr, text::WrapTextMode_THROUGH);
++    value(u"Opaque"_ustr, true);
++    value(u"HoriOrient"_ustr, text::HoriOrientation::NONE);
++    value(u"HoriOrientRelation"_ustr, text::RelOrientation::PAGE_FRAME);
++    value(u"HoriOrientPosition"_ustr, hundredths(aAll.Left() - pPage->getFrameArea().Left()));
++    value(u"VertOrient"_ustr, text::VertOrientation::NONE);
++    value(u"VertOrientRelation"_ustr, pBeside ? text::RelOrientation::FRAME : text::RelOrientation::PAGE_FRAME);
++    value(u"VertOrientPosition"_ustr, hundredths(aAll.Top() - (pBeside ? pBeside->getFrameArea().Top() : pPage->getFrameArea().Top())));
++    uno::Reference<container::XNamed>(xInk, uno::UNO_QUERY_THROW)->setName(INK);
++}
++
++/// Takes away the pen's drawings within "room" of the place "x", "y".
++void rub(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const basegfx::B2DPoint aAt(rAsk.whole("x"), rAsk.whole("y"));
++    const double fRoom = rAsk.whole("room", 60);
++    std::vector<uno::Reference<lang::XComponent>> aGone;
++    if (const SwDrawModel* pModel = rDesk.rDoc.getIDocumentDrawModelAccess().GetDrawModel())
++        for (const rtl::Reference<SdrObject>& pOne : *pModel->GetPage(0))
++            // A drawing that comes from a file is a shape of another kind, but still has its lines.
++            if (pOne->GetName().startsWith(INK) && basegfx::utils::isInEpsilonRange(pOne->TakeXorPoly(), aAt, fRoom))
++                aGone.emplace_back(GetXShapeForSdrObject(pOne.get()), uno::UNO_QUERY);
++    if (!aGone.empty())
++    {
++        const OneStep aStep(rDesk, rAsk, INK);
++        for (const auto& xOne : aGone)
++            if (xOne)
++                xOne->dispose();
++    }
++    rAnswer.put("count", sal_Int32(aGone.size()));
++}
++}
++
++const std::initializer_list<Entry> aInkDeeds = { { "ink", ink }, { "rub", rub } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/look.cxx
+@@ -0,0 +1,226 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Styles, tables' styles and the colours of the theme.
++
++#include <quillnest.hxx>
++
++#include <ThemeColorChanger.hxx>
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <drawdoc.hxx>
++#include <IDocumentDrawModelAccess.hxx>
++#include <tblafmt.hxx>
++#include <unotxdoc.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/container/XNameContainer.hpp>
++#include <com/sun/star/container/XNamed.hpp>
++#include <com/sun/star/lang/XMultiServiceFactory.hpp>
++#include <com/sun/star/style/XStyle.hpp>
++#include <docmodel/theme/Theme.hxx>
++#include <editeng/brushitem.hxx>
++#include <editeng/colritem.hxx>
++#include <editeng/wghtitem.hxx>
++#include <o3tl/string_view.hxx>
++#include <svx/ColorSets.hxx>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++OUString written(const Color& rColour) { return rColour == COL_AUTO || rColour.IsFullyTransparent() ? OUString() : "#" + rColour.AsRGBHexString().toAsciiUpperCase(); }
++
++uno::Reference<container::XNameContainer> family(const Desk& rDesk, const OUString& rName)
++{
++    const uno::Reference<container::XNameAccess> xAll = rDesk.xModel->getStyleFamilies();
++    if (!xAll->hasByName(rName))
++        throw Refused("no such family");
++    return uno::Reference<container::XNameContainer>(xAll->getByName(rName), uno::UNO_QUERY_THROW);
++}
++
++/// The styles of "family". Those that the document doesn't have yet are listed by name only, unless "used" asks to leave them out.
++void styles(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const OUString aFamily = rAsk.needed("family");
++    const auto xStyles = family(rDesk, aFamily);
++    const std::vector<OUString> aNames = rAsk.texts("names");
++    const auto aList = rAnswer.startArray("styles");
++    for (const OUString& rName : xStyles->getElementNames())
++    {
++        const uno::Reference<style::XStyle> xStyle(xStyles->getByName(rName), uno::UNO_QUERY);
++        const uno::Reference<beans::XPropertySet> xValues(xStyle, uno::UNO_QUERY);
++        if (!xStyle || !xValues)
++            continue;
++        const auto xInfo = xValues->getPropertySetInfo();
++        const auto flag = [&](const OUString& rFlag) {
++            bool bOn = false;
++            return xInfo->hasPropertyByName(rFlag) && (xValues->getPropertyValue(rFlag) >>= bOn) && bOn;
++        };
++        const bool bThere = !xInfo->hasPropertyByName(u"IsPhysical"_ustr) || flag(u"IsPhysical"_ustr);
++        if (!bThere && rAsk.yes("used"))
++            continue;
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("item", rName);
++        OUString aShown = rName;
++        if (xInfo->hasPropertyByName(u"DisplayName"_ustr))
++            xValues->getPropertyValue(u"DisplayName"_ustr) >>= aShown;
++        rAnswer.put("label", aShown);
++        rAnswer.put("there", bThere);
++        rAnswer.put("own", bool(xStyle->isUserDefined()));
++        if (!bThere)
++            continue;
++        rAnswer.put("used", bool(xStyle->isInUse()));
++        rAnswer.put("hidden", flag(u"Hidden"_ustr));
++        rAnswer.put("parent", xStyle->getParentStyle());
++        if (aNames.empty())
++            continue;
++        const auto aValues = rAnswer.startNode("values");
++        for (const OUString& rValue : aNames)
++            if (xInfo->hasPropertyByName(rValue))
++                put(rAnswer, OUStringToOString(rValue, RTL_TEXTENCODING_UTF8), xValues->getPropertyValue(rValue));
++    }
++}
++
++/// A new style of "family": "item", its "parent" and the values in "set".
++void newStyle(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    const OUString aFamily = rAsk.needed("family"), aName = rAsk.needed("item");
++    const auto xStyles = family(rDesk, aFamily);
++    if (aName.isEmpty() || xStyles->hasByName(aName))
++        throw Refused("name taken");
++    static const std::initializer_list<std::pair<std::u16string_view, OUString>> aServices
++        = { { u"ParagraphStyles", u"com.sun.star.style.ParagraphStyle"_ustr }, { u"CharacterStyles", u"com.sun.star.style.CharacterStyle"_ustr },
++            { u"PageStyles", u"com.sun.star.style.PageStyle"_ustr }, { u"FrameStyles", u"com.sun.star.style.FrameStyle"_ustr },
++            { u"NumberingStyles", u"com.sun.star.style.NumberingStyle"_ustr } };
++    for (const auto& [rFamily, rService] : aServices)
++        if (rFamily == aFamily)
++        {
++            const OneStep aStep(rDesk, rAsk, u"New style"_ustr);
++            const uno::Reference<style::XStyle> xNew(uno::Reference<lang::XMultiServiceFactory>(rDesk.xModel)->createInstance(rService), uno::UNO_QUERY_THROW);
++            xStyles->insertByName(aName, uno::Any(xNew));
++            if (rAsk.has("parent"))
++                xNew->setParentStyle(rAsk.text("parent"));
++            set(uno::Reference<beans::XPropertySet>(xNew, uno::UNO_QUERY_THROW), rAsk.part("set"));
++            return;
++        }
++    throw Refused("no such family");
++}
++
++/// Changes "item" of "family": "to" (a new name), "parent" and "set".
++void changeStyle(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    const uno::Reference<style::XStyle> xStyle(rDesk.style(rAsk.needed("family"), rAsk.needed("item")), uno::UNO_QUERY_THROW);
++    const OneStep aStep(rDesk, rAsk, u"Change style"_ustr, true, turnsHeads(uno::Reference<beans::XPropertySet>(xStyle, uno::UNO_QUERY_THROW), rAsk.part("set")));
++    if (rAsk.has("parent"))
++        xStyle->setParentStyle(rAsk.text("parent"));
++    set(uno::Reference<beans::XPropertySet>(xStyle, uno::UNO_QUERY_THROW), rAsk.part("set"));
++    if (rAsk.has("to") && rAsk.text("to") != rAsk.text("item"))
++    {
++        if (!xStyle->isUserDefined())
++            throw Refused("built in");
++        if (family(rDesk, rAsk.text("family"))->hasByName(rAsk.text("to")))
++            throw Refused("name taken");
++        xStyle->setName(rAsk.text("to"));
++    }
++}
++
++void dropStyle(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    const uno::Reference<style::XStyle> xStyle(rDesk.style(rAsk.needed("family"), rAsk.needed("item")), uno::UNO_QUERY_THROW);
++    if (!xStyle->isUserDefined())
++        throw Refused("built in");
++    const OneStep aStep(rDesk, rAsk, u"Delete style"_ustr);
++    family(rDesk, rAsk.text("family"))->removeByName(rAsk.text("item"));
++}
++
++/// The styles for tables, each with the look of its 16 kinds of cells for a small picture.
++void tableStyles(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    const SwTableAutoFormatTable& rAll = rDesk.rDoc.GetTableStyles();
++    const auto aList = rAnswer.startArray("styles");
++    for (size_t i = 0; i < rAll.size(); ++i)
++    {
++        const auto* pStyle = rAll.GetData(i);
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("item", pStyle->GetName().toString());
++        const auto aCells = rAnswer.startArray("cells");
++        for (size_t nCell = 0; nCell < 16; ++nCell)
++        {
++            const auto* pCell = pStyle->GetField(nCell);
++            const auto aCell = rAnswer.startStruct();
++            rAnswer.put("fill", written(pCell->GetBackground().GetColor()));
++            rAnswer.put("ink", written(pCell->GetColor().GetValue()));
++            rAnswer.put("bold", pCell->GetWeight().GetWeight() >= WEIGHT_BOLD);
++        }
++    }
++}
++
++constexpr std::array<std::pair<const char*, model::ThemeColorType>, 12> aThemeColours{ {
++    { "dark1", model::ThemeColorType::Dark1 }, { "light1", model::ThemeColorType::Light1 }, { "dark2", model::ThemeColorType::Dark2 }, { "light2", model::ThemeColorType::Light2 },
++    { "accent1", model::ThemeColorType::Accent1 }, { "accent2", model::ThemeColorType::Accent2 }, { "accent3", model::ThemeColorType::Accent3 },
++    { "accent4", model::ThemeColorType::Accent4 }, { "accent5", model::ThemeColorType::Accent5 }, { "accent6", model::ThemeColorType::Accent6 },
++    { "link", model::ThemeColorType::Hyperlink }, { "followed", model::ThemeColorType::FollowedHyperlink },
++} };
++
++void put(Answer& rAnswer, const model::ColorSet& rSet)
++{
++    rAnswer.put("item", rSet.getName());
++    for (const auto& [pName, eType] : aThemeColours)
++        rAnswer.put(pName, written(rSet.getColor(eType)));
++}
++
++/// The colours of the document's theme and the sets to choose from. "use" takes one of them, "colours" (with "item") a set of one's own.
++void theme(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    std::shared_ptr<model::ColorSet> pNew;
++    if (rAsk.has("use"))
++    {
++        const model::ColorSet* pKnown = svx::ColorSets::get().getColorSet(rAsk.text("use"));
++        if (!pKnown)
++            throw Refused("no such colours");
++        pNew = std::make_shared<model::ColorSet>(*pKnown);
++    }
++    else if (rAsk.has("colours"))
++    {
++        pNew = std::make_shared<model::ColorSet>(rAsk.text("item", u"Quillnest"_ustr));
++        for (const auto& [pName, eType] : aThemeColours)
++        {
++            const OUString aColour = rAsk.part("colours").needed(pName);
++            pNew->add(eType, Color(ColorTransparency, o3tl::toUInt32(aColour.startsWith("#") ? aColour.subView(1) : aColour.subView(0), 16)));
++        }
++    }
++    if (pNew)
++    {
++        const OneStep aStep(rDesk, rAsk, u"Theme"_ustr);
++        ThemeColorChanger(&rDesk.rShell).apply(pNew);
++        return;
++    }
++    if (const SwDrawModel* pModel = rDesk.rDoc.getIDocumentDrawModelAccess().GetDrawModel())
++        if (const auto& pTheme = pModel->getTheme(); pTheme && pTheme->getColorSet())
++        {
++            const auto aNow = rAnswer.startNode("now");
++            put(rAnswer, *pTheme->getColorSet());
++        }
++    const auto aList = rAnswer.startArray("sets");
++    for (const model::ColorSet& rSet : svx::ColorSets::get().getColorSetVector())
++    {
++        const auto aOne = rAnswer.startStruct();
++        put(rAnswer, rSet);
++    }
++}
++}
++
++const std::initializer_list<Entry> aLookDeeds = { { "styles", styles }, { "newStyle", newStyle }, { "changeStyle", changeStyle },
++                                                  { "dropStyle", dropStyle }, { "tableStyles", tableStyles }, { "theme", theme } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/parts.cxx
+@@ -0,0 +1,520 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// The parts of a document: its headings, objects, captions, references, sections and the fields of a mail merge.
++
++#include <quillnest.hxx>
++
++#include <IDocumentFieldsAccess.hxx>
++#include <IDocumentListItems.hxx>
++#include <IDocumentMarkAccess.hxx>
++#include <IDocumentOutlineNodes.hxx>
++#include <IDocumentUndoRedo.hxx>
++#include <IMark.hxx>
++#include <SwNodeNum.hxx>
++#include <authfld.hxx>
++#include <caption.hxx>
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <expfld.hxx>
++#include <fldmgr.hxx>
++#include <fmtfld.hxx>
++#include <frmfmt.hxx>
++#include <ndtxt.hxx>
++#include <pagedesc.hxx>
++#include <pagefrm.hxx>
++#include <pam.hxx>
++#include <reffld.hxx>
++#include <rootfrm.hxx>
++#include <swtable.hxx>
++#include <txtfrm.hxx>
++#include <unofldmid.h>
++#include <unotxdoc.hxx>
++#include <view.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/container/XEnumerationAccess.hpp>
++#include <com/sun/star/container/XIndexAccess.hpp>
++#include <com/sun/star/container/XNamed.hpp>
++#include <com/sun/star/drawing/XDrawPage.hpp>
++#include <com/sun/star/drawing/XShape.hpp>
++#include <com/sun/star/style/NumberingType.hpp>
++#include <com/sun/star/text/XDependentTextField.hpp>
++#include <com/sun/star/text/XDocumentIndex.hpp>
++#include <com/sun/star/text/XTextTable.hpp>
++#include <com/sun/star/util/XRefreshable.hpp>
++
++#include <set>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++const SwOutlineNodes& headings(const Desk& rDesk) { return rDesk.rDoc.GetNodes().GetOutLineNds(); }
++
++SwOutlineNodes::size_type heading(const Desk& rDesk, const Question& rAsk)
++{
++    const sal_Int32 nNr = rAsk.whole("nr", -1);
++    if (nNr < 0 || o3tl::make_unsigned(nNr) >= headings(rDesk).size())
++        throw Refused("gone");
++    return nNr;
++}
++
++int level(const SwOutlineNodes& rAll, size_t nAt) { return rAll[nAt]->GetTextNode()->GetAttrOutlineLevel(); }
++
++/// Every heading with its place. "here" is the one that the caret stands under.
++void outline(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    const SwOutlineNodes& rAll = headings(rDesk);
++    if (const auto nHere = rWriter.GetOutlinePos(); nHere < rAll.size())
++        rAnswer.put("here", sal_Int32(nHere));
++    const auto aList = rAnswer.startArray("headings");
++    for (size_t i = 0; i < rAll.size(); ++i)
++    {
++        const SwTextNode* pText = rAll[i]->GetTextNode();
++        const SwContentFrame* pFrame = pText ? pText->getLayoutFrame(rWriter.GetLayout()) : nullptr;
++        if (!pFrame)
++            continue;
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("nr", sal_Int32(i));
++        rAnswer.put("node", sal_Int32(pText->GetIndex()));
++        rAnswer.put("level", pText->GetAttrOutlineLevel());
++        rAnswer.put("text", pText->GetExpandText(rWriter.GetLayout()));
++        if (const OUString aNumber = pText->GetNumString(true, MAXLEVEL, rWriter.GetLayout()); !aNumber.isEmpty())
++            rAnswer.put("number", aNumber);
++        rAnswer.put("page", pFrame->GetPhyPageNum());
++        rAnswer.put("top", sal_Int64(pFrame->getFrameArea().Top()));
++        rAnswer.put("moves", rWriter.IsOutlineMovable(i));
++    }
++}
++
++/// Moves the heading "nr" with all that belongs to it. "before" is the heading it shall stand in front of; without it, it goes to the end.
++void moveHeading(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    const SwOutlineNodes& rAll = headings(rDesk);
++    const size_t nFrom = heading(rDesk, rAsk);
++    size_t nEnd = nFrom + 1;
++    while (nEnd < rAll.size() && level(rAll, nEnd) > level(rAll, nFrom))
++        ++nEnd;
++    const size_t nTo = rAsk.has("before") ? std::max<sal_Int32>(0, rAsk.whole("before")) : rAll.size();
++    if (nTo > rAll.size())
++        throw Refused("gone");
++    if (nTo >= nFrom && nTo <= nEnd)
++        return;
++    if (!rWriter.IsOutlineMovable(nFrom))
++        throw Refused("not movable");
++    const OneStep aStep(rDesk, rAsk, u"Move heading"_ustr);
++    rWriter.EnterStdMode();
++    rWriter.GotoOutline(nFrom);
++    rWriter.Push();
++    rWriter.MakeOutlineSel(nFrom, nFrom, true);
++    const auto nWay = nTo < nFrom ? static_cast<SwOutlineNodes::difference_type>(nTo) - static_cast<SwOutlineNodes::difference_type>(nFrom)
++                                  : static_cast<SwOutlineNodes::difference_type>(nTo - nEnd);
++    const bool bDone = rWriter.MoveOutlinePara(nWay);
++    rWriter.ClearMark();
++    rWriter.Pop(SwCursorShell::PopMode::DeleteCurrent);
++    if (!bDone)
++        throw Refused("not movable");
++}
++
++/// Makes the heading "nr" and those below it "by" levels lower, or higher when it is negative.
++void levelHeading(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    const SwOutlineNodes& rAll = headings(rDesk);
++    const size_t nFrom = heading(rDesk, rAsk);
++    const int nBy = rAsk.whole("by");
++    int nLowest = level(rAll, nFrom);
++    for (size_t i = nFrom + 1; i < rAll.size() && level(rAll, i) > level(rAll, nFrom); ++i)
++        nLowest = std::max(nLowest, level(rAll, i));
++    if (!nBy || level(rAll, nFrom) + nBy < 1 || nLowest + nBy > MAXLEVEL)
++        throw Refused("no such level");
++    const OneStep aStep(rDesk, rAsk, u"Heading level"_ustr);
++    rWriter.EnterStdMode();
++    rWriter.GotoOutline(nFrom);
++    rWriter.Push();
++    rWriter.MakeOutlineSel(nFrom, nFrom, true);
++    const bool bDone = rWriter.OutlineUpDown(static_cast<short>(nBy));
++    rWriter.ClearMark();
++    rWriter.Pop(SwCursorShell::PopMode::DeleteCurrent);
++    if (!bDone)
++        throw Refused("protected");
++}
++
++/// "to": page, heading ("nr"), bookmark, table, shape, section ("item"), header, footer, body, note, noteText, start, end.
++void go(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    const OUString aTo = rAsk.needed("to"), aName = rAsk.text("item");
++    bool bDone = true;
++    if (aTo != "shape")
++        rWriter.EnterStdMode();
++    if (aTo == "page")
++        bDone = rWriter.GotoPage(static_cast<sal_uInt16>(rAsk.whole("nr")), true);
++    else if (aTo == "heading")
++        rWriter.GotoOutline(heading(rDesk, rAsk));
++    else if (aTo == "bookmark")
++    {
++        IDocumentMarkAccess& rMarks = *rWriter.getIDocumentMarkAccess();
++        const auto aMark = rMarks.findMark(SwMarkName(aName));
++        bDone = aMark != rMarks.getAllMarksEnd();
++        if (bDone)
++            rWriter.GotoMark(*aMark);
++    }
++    else if (aTo == "table")
++        bDone = rWriter.GotoTable(UIName(aName));
++    else if (aTo == "shape")
++    {
++        bDone = rWriter.GotoFly(UIName(aName), FLYCNTTYPE_ALL, true);
++        if (bDone)
++        {
++            rWriter.HideCursor();
++            rWriter.EnterSelFrameMode();
++        }
++    }
++    else if (aTo == "section")
++        bDone = rWriter.GotoRegion(aName);
++    else if (aTo == "header" || aTo == "footer")
++    {
++        const bool bHeader = aTo == "header";
++        if (rAsk.has("nr"))
++            rWriter.GotoPage(static_cast<sal_uInt16>(rAsk.whole("nr")), true);
++        bDone = bHeader ? rWriter.GotoHeaderText() : rWriter.GotoFooterText();
++    }
++    else if (aTo == "body")
++    {
++        // Out of a header, note or frame, to the page that is shown.
++        if (rWriter.IsCursorInFootnote())
++            bDone = rWriter.GotoFootnoteAnchor();
++        else
++            bDone = rWriter.GotoPage(rWriter.GetPhyPageNum(), true);
++    }
++    else if (aTo == "note")
++        bDone = rWriter.IsCursorInFootnote() ? rWriter.GotoFootnoteAnchor() : rAsk.yes("back") ? rWriter.GotoPrevFootnoteAnchor() : rWriter.GotoNextFootnoteAnchor();
++    else if (aTo == "noteText")
++        bDone = rWriter.GotoFootnoteText();
++    else if (aTo == "start" || aTo == "end")
++        bDone = aTo == "start" ? rWriter.SttEndDoc(true) : rWriter.SttEndDoc(false);
++    else
++        throw Refused("no such part");
++    if (!bDone)
++        throw Refused("gone");
++    rAnswer.put("page", rWriter.GetPhyPageNum());
++}
++
++/// Everything beside the words: "kind" table, picture, frame, object or drawing, with its name and the words for who can't see it.
++void things(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    const auto aList = rAnswer.startArray("things");
++    const auto values = [&](const char* pKind, const uno::Reference<uno::XInterface>& xOne) {
++        const uno::Reference<container::XNamed> xNamed(xOne, uno::UNO_QUERY);
++        const uno::Reference<beans::XPropertySet> xValues(xOne, uno::UNO_QUERY);
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("kind", pKind);
++        if (xNamed)
++            rAnswer.put("item", xNamed->getName());
++        if (!xValues)
++            return;
++        const auto xInfo = xValues->getPropertySetInfo();
++        for (const auto& [pName, rName] : { std::pair{ "title", u"Title"_ustr }, { "words", u"Description"_ustr }, { "decorative", u"Decorative"_ustr }, { "width", u"Width"_ustr }, { "height", u"Height"_ustr },
++                                            { "headerRows", u"HeaderRowCount"_ustr }, { "repeats", u"RepeatHeadline"_ustr }, { "anchor", u"AnchorType"_ustr }, { "wrap", u"TextWrap"_ustr }, { "class", u"CLSID"_ustr } })
++            if (xInfo->hasPropertyByName(rName))
++                put(rAnswer, pName, xValues->getPropertyValue(rName));
++        if (const uno::Reference<text::XTextTable> xTable(xOne, uno::UNO_QUERY); xTable)
++        {
++            rAnswer.put("rows", xTable->getRows()->getCount());
++            rAnswer.put("columns", xTable->getColumns()->getCount());
++        }
++        if (const uno::Reference<drawing::XShape> xShape(xOne, uno::UNO_QUERY); xShape)
++            rAnswer.put("shape", xShape->getShapeType());
++    };
++    for (const auto& [pKind, xAll] : { std::pair{ "table", rDesk.xModel->getTextTables() }, { "picture", rDesk.xModel->getGraphicObjects() }, { "frame", rDesk.xModel->getTextFrames() }, { "object", rDesk.xModel->getEmbeddedObjects() } })
++        for (const OUString& rName : xAll->getElementNames())
++            values(pKind, uno::Reference<uno::XInterface>(xAll->getByName(rName), uno::UNO_QUERY));
++    const uno::Reference<drawing::XDrawPage> xPage = rDesk.xModel->getDrawPage();
++    for (sal_Int32 i = 0, n = xPage->getCount(); i < n; ++i)
++    {
++        const uno::Reference<drawing::XShape> xShape(xPage->getByIndex(i), uno::UNO_QUERY);
++        // Pictures and frames were listed above.
++        if (xShape && !xShape->getShapeType().startsWith("FrameShape"))
++            values("drawing", xShape);
++    }
++}
++
++/// A caption beside what is selected, or the table at the caret: "label" (Figure), "text", "above", "separator", "numbers" (1, A, i).
++void caption(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    InsCaptionOpt aHow;
++    aHow.UseCaption() = true;
++    aHow.SetCategory(rAsk.needed("label"));
++    aHow.SetCaption(rAsk.text("text"));
++    aHow.SetPos(rAsk.yes("above") ? 0 : 1);
++    aHow.SetNumSeparator(rAsk.text("separator", u": "_ustr));
++    aHow.SetSeparator(u"."_ustr);
++    aHow.SetNumType(static_cast<sal_uInt16>(rAsk.whole("numbers", style::NumberingType::ARABIC)));
++    aHow.SetLevel(static_cast<sal_uInt16>(rAsk.whole("chapters", MAXLEVEL)));
++    aHow.CopyAttributes() = true;
++    if (rDesk.rWriter.GetSelectionType() == SelectionType::Text)
++        throw Refused("nothing to name");
++    const OneStep aStep(rDesk, rAsk, u"Caption"_ustr, false);
++    rDesk.rView.InsertCaption(&aHow);
++}
++
++/// What a reference can point at: headings, numbered paragraphs, bookmarks, captions by their label, footnotes and endnotes.
++void aims(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    const auto aList = rAnswer.startArray("aims");
++    const auto one = [&](const char* pKind, sal_Int32 nNr, const OUString& rText, const OUString& rName) {
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("kind", pKind);
++        rAnswer.put("nr", nNr);
++        rAnswer.put("text", rText);
++        if (!rName.isEmpty())
++            rAnswer.put("item", rName);
++    };
++    IDocumentOutlineNodes::tSortedOutlineNodeList aHeadings;
++    rWriter.getIDocumentOutlineNodesAccess()->getOutlineNodes(aHeadings);
++    for (size_t i = 0; i < aHeadings.size(); ++i)
++        one("heading", i, rWriter.getIDocumentOutlineNodesAccess()->getOutlineText(i, rWriter.GetLayout(), true, false, false), OUString());
++    IDocumentListItems::tSortedNodeNumList aNumbers;
++    rWriter.getIDocumentListItemsAccess()->getNumItems(aNumbers);
++    for (size_t i = 0; i < aNumbers.size(); ++i)
++        one("number", i, rWriter.getIDocumentListItemsAccess()->getListItemText(*aNumbers[i], *rWriter.GetLayout()), OUString());
++    IDocumentMarkAccess& rMarks = *rWriter.getIDocumentMarkAccess();
++    sal_Int32 nMark = 0;
++    for (auto pMark = rMarks.getBookmarksBegin(); pMark != rMarks.getBookmarksEnd(); ++pMark, ++nMark)
++        if (IDocumentMarkAccess::GetType(**pMark) == IDocumentMarkAccess::MarkType::BOOKMARK)
++            one("bookmark", nMark, (*pMark)->GetName().toString(), (*pMark)->GetName().toString());
++    for (size_t i = 0, n = rWriter.GetFieldTypeCount(SwFieldIds::SetExp); i < n; ++i)
++    {
++        auto* pLabel = static_cast<SwSetExpFieldType*>(rWriter.GetFieldType(i, SwFieldIds::SetExp));
++        if (!(pLabel->GetType() & SwGetSetExpType::Sequence))
++            continue;
++        SwSeqFieldList aCaptions;
++        pLabel->GetSeqFieldList(aCaptions, rWriter.GetLayout());
++        for (size_t k = 0; k < aCaptions.Count(); ++k)
++            one("caption", aCaptions[k].nSeqNo, aCaptions[k].sDlgEntry, pLabel->GetName().toString());
++    }
++    for (const bool bEnd : { false, true })
++    {
++        SwSeqFieldList aNotes;
++        rWriter.GetSeqFootnoteList(aNotes, bEnd);
++        for (size_t k = 0; k < aNotes.Count(); ++k)
++            one(bEnd ? "endnote" : "footnote", aNotes[k].nSeqNo, aNotes[k].sDlgEntry, OUString());
++    }
++}
++
++/// A reference to one of the aims: "kind", "nr", "item" and "show" (page, text, number, aboveBelow, label, caption, wholeNumber).
++void refer(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    const OUString aKind = rAsk.needed("kind"), aShow = rAsk.text("show", u"text"_ustr);
++    const sal_Int32 nNr = rAsk.whole("nr");
++    const bool bNumbered = aKind == "heading" || aKind == "number";
++    RefFieldFormat eShow = RefFieldFormat::Content;
++    if (aShow == "page")
++        eShow = RefFieldFormat::Page;
++    else if (aShow == "aboveBelow")
++        eShow = RefFieldFormat::UpDown;
++    else if (aShow == "number")
++        eShow = bNumbered ? RefFieldFormat::Number : RefFieldFormat::Numbering;
++    else if (aShow == "wholeNumber")
++        eShow = RefFieldFormat::NumberFullContext;
++    else if (aShow == "label")
++        eShow = RefFieldFormat::CategoryAndNumber;
++    else if (aShow == "caption")
++        eShow = RefFieldFormat::CaptionText;
++    rDesk.writable();
++    const OneStep aStep(rDesk, rAsk, u"Reference"_ustr);
++    ReferencesSubtype eType = ReferencesSubtype::Bookmark;
++    OUString aName = rAsk.text("item"), aNumber;
++    const auto mark = [&](const SwTextNode& rText, IDocumentMarkAccess::MarkType eMark) { aName = rWriter.getIDocumentMarkAccess()->getMarkForTextNode(rText, eMark)->GetName().toString(); };
++    if (aKind == "heading")
++    {
++        IDocumentOutlineNodes::tSortedOutlineNodeList aAll;
++        rWriter.getIDocumentOutlineNodesAccess()->getOutlineNodes(aAll);
++        if (nNr < 0 || o3tl::make_unsigned(nNr) >= aAll.size())
++            throw Refused("gone");
++        mark(*aAll[nNr], IDocumentMarkAccess::MarkType::CROSSREF_HEADING_BOOKMARK);
++    }
++    else if (aKind == "number")
++    {
++        IDocumentListItems::tSortedNodeNumList aAll;
++        rWriter.getIDocumentListItemsAccess()->getNumItems(aAll);
++        if (nNr < 0 || o3tl::make_unsigned(nNr) >= aAll.size())
++            throw Refused("gone");
++        mark(*aAll[nNr]->GetTextNode(), IDocumentMarkAccess::MarkType::CROSSREF_NUMITEM_BOOKMARK);
++    }
++    else if (aKind != "bookmark")
++    {
++        eType = aKind == "caption" ? ReferencesSubtype::SequenceField : aKind == "endnote" ? ReferencesSubtype::Endnote : ReferencesSubtype::Footnote;
++        aNumber = OUString::number(nNr);
++    }
++    SwInsertField_Data aField(SwFieldTypesEnum::GetRef, static_cast<sal_uInt16>(eType), aName, aNumber, static_cast<sal_uInt32>(eShow), &rWriter);
++    if (!SwFieldMgr(&rWriter).InsertField(aField))
++        throw Refused("protected");
++}
++
++/// Brings contents, indexes, captions, references and page numbers up to date.
++void refresh(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const OneStep aStep(rDesk, rAsk, u"Update"_ustr);
++    uno::Reference<util::XRefreshable>(rDesk.xModel->getTextFields(), uno::UNO_QUERY_THROW)->refresh();
++    const auto xAll = rDesk.xModel->getDocumentIndexes();
++    for (sal_Int32 i = 0, n = xAll->getCount(); i < n; ++i)
++        uno::Reference<text::XDocumentIndex>(xAll->getByIndex(i), uno::UNO_QUERY_THROW)->update();
++    rAnswer.put("count", xAll->getCount());
++}
++
++/// The indexes of the document, with the kind of each.
++void indexes(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    const auto xAll = rDesk.xModel->getDocumentIndexes();
++    const auto aList = rAnswer.startArray("indexes");
++    for (sal_Int32 i = 0, n = xAll->getCount(); i < n; ++i)
++    {
++        const uno::Reference<text::XDocumentIndex> xOne(xAll->getByIndex(i), uno::UNO_QUERY_THROW);
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("nr", i);
++        rAnswer.put("service", xOne->getServiceName());
++        put(rAnswer, "title", uno::Reference<beans::XPropertySet>(xOne, uno::UNO_QUERY_THROW)->getPropertyValue(u"Title"_ustr));
++    }
++}
++
++/// The sources that the document names, each with the values of its reference.
++void sources(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    const auto aList = rAnswer.startArray("sources");
++    auto* pType = static_cast<SwAuthorityFieldType*>(rDesk.rWriter.GetFieldType(SwFieldIds::TableOfAuthorities, OUString()));
++    if (!pType)
++        return;
++    // Only what the document really names: the engine also keeps entries that nothing uses any more.
++    std::vector<SwFormatField*> aAll;
++    pType->GatherFields(aAll);
++    std::set<OUString> aSeen;
++    for (const SwFormatField* pOne : aAll)
++    {
++        if (!pOne->GetTextField())
++            continue;
++        const SwAuthEntry* pEntry = static_cast<const SwAuthorityField*>(pOne->GetField())->GetAuthEntry();
++        if (!pEntry || !aSeen.insert(pEntry->GetAuthorField(AUTH_FIELD_IDENTIFIER)).second)
++            continue;
++        const auto aOne = rAnswer.startStruct();
++        for (const auto& [pName, eField] : { std::pair{ "Identifier", AUTH_FIELD_IDENTIFIER }, { "BibiliographicType", AUTH_FIELD_AUTHORITY_TYPE }, { "Author", AUTH_FIELD_AUTHOR }, { "Title", AUTH_FIELD_TITLE },
++                                             { "Year", AUTH_FIELD_YEAR }, { "Publisher", AUTH_FIELD_PUBLISHER }, { "URL", AUTH_FIELD_URL } })
++            rAnswer.put(pName, pEntry->GetAuthorField(eField));
++    }
++}
++
++/// Changes the source "item" in every reference to it: "fields" are its new values.
++void source(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const OUString aName = rAsk.needed("item");
++    const uno::Any aValues = read(rAsk.part("fields").tree(), cppu::UnoType<uno::Sequence<beans::PropertyValue>>::get());
++    std::vector<SwFormatField*> aAll;
++    if (const SwFieldType* pType = rDesk.rWriter.GetFieldType(SwFieldIds::TableOfAuthorities, OUString()))
++        pType->GatherFields(aAll);
++    const OneStep aStep(rDesk, rAsk, u"Source"_ustr);
++    sal_Int32 nDone = 0;
++    for (SwFormatField* pOne : aAll)
++    {
++        const auto* pOld = static_cast<const SwAuthorityField*>(pOne->GetField());
++        if (!pOne->GetTextField() || pOld->GetFieldText(AUTH_FIELD_IDENTIFIER) != aName)
++            continue;
++        const std::unique_ptr<SwField> pNew = pOld->CopyField();
++        pNew->PutValue(aValues, FIELD_PROP_PROP_SEQ);
++        rDesk.rDoc.getIDocumentFieldsAccess().UpdateField(pOne->GetTextField(), *pNew, true);
++        ++nDone;
++    }
++    if (!nDone)
++        throw Refused("gone");
++    rAnswer.put("count", nDone);
++}
++
++/**
++ * A new section with pages of its own from the caret on: a break to a copy of the page style that is used there. "set" changes the copy,
++ * "restart" is the number of its first page. What stood behind the caret up to the next section gets the new style.
++ */
++void section(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    rDesk.writable();
++    SwWrtShell& rWriter = rDesk.rWriter;
++    if (rWriter.IsCursorInTable() || rWriter.IsInHeaderFooter() || rWriter.IsCursorInFootnote())
++        throw Refused("not here");
++    const OneStep aStep(rDesk, rAsk, u"Section"_ustr);
++    const SwPageDesc aNow = rWriter.GetPageDesc(rWriter.GetCurPageDesc());
++    UIName aName;
++    for (sal_Int32 i = 1;; ++i)
++    {
++        aName = UIName(rAsk.text("item", u"Section"_ustr) + " " + OUString::number(i));
++        if (!rDesk.rDoc.FindPageDesc(aName))
++            break;
++    }
++    SwPageDesc* pNew = rDesk.rDoc.MakePageDesc(aName, &aNow, false);
++    // Pages that follow stay in the new section, unless the style has its own way, for instance a first page.
++    if (aNow.GetFollow() == rDesk.rDoc.FindPageDesc(aNow.GetName()) || aNow.GetFollow()->GetName() == aNow.GetName())
++        pNew->SetFollow(pNew);
++    std::optional<sal_uInt16> oFirst;
++    if (rAsk.has("restart"))
++        oFirst = static_cast<sal_uInt16>(rAsk.whole("restart", 1));
++    rWriter.InsertPageBreak(&aName, oFirst);
++    set(rDesk.style(u"PageStyles"_ustr, aName.toString()), rAsk.part("set"));
++    rAnswer.put("item", aName.toString());
++}
++
++/// The names of the merge fields, or with "fill" their values: every field shows the words given for it.
++void merge(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    std::vector<std::pair<OUString, uno::Reference<beans::XPropertySet>>> aFields;
++    const uno::Reference<container::XEnumeration> xAll = rDesk.xModel->getTextFields()->createEnumeration();
++    while (xAll->hasMoreElements())
++    {
++        const uno::Reference<text::XDependentTextField> xOne(xAll->nextElement(), uno::UNO_QUERY);
++        const uno::Reference<beans::XPropertySet> xMaster(xOne ? xOne->getTextFieldMaster() : nullptr);
++        if (!xMaster || !xMaster->getPropertySetInfo()->hasPropertyByName(u"DataColumnName"_ustr))
++            continue;
++        OUString aName;
++        xMaster->getPropertyValue(u"DataColumnName"_ustr) >>= aName;
++        aFields.emplace_back(aName, uno::Reference<beans::XPropertySet>(xOne, uno::UNO_QUERY_THROW));
++    }
++    if (rAsk.has("fill"))
++    {
++        // It only shows what a letter will be, so it is no step that the user could take back.
++        const ::sw::UndoGuard aGuard(rDesk.rDoc.GetIDocumentUndoRedo());
++        const Question aFill = rAsk.part("fill");
++        for (const auto& [rName, xField] : aFields)
++        {
++            const OString aKey = OUStringToOString(rName, RTL_TEXTENCODING_UTF8);
++            if (!aFill.has(aKey.getStr()))
++                continue;
++            const uno::Any aWords(aFill.text(aKey.getStr()));
++            xField->setPropertyValue(u"Content"_ustr, aWords);
++            xField->setPropertyValue(u"CurrentPresentation"_ustr, aWords);
++        }
++        return;
++    }
++    const auto aList = rAnswer.startArray("fields");
++    for (const auto& [rName, xField] : aFields)
++        rAnswer.putSimpleValue(rName);
++}
++}
++
++const std::initializer_list<Entry> aPartDeeds
++    = { { "outline", outline }, { "moveHeading", moveHeading }, { "levelHeading", levelHeading }, { "go", go }, { "things", things }, { "caption", caption },
++        { "aims", aims }, { "refer", refer }, { "refresh", refresh }, { "indexes", indexes }, { "section", section }, { "merge", merge },
++        { "sources", sources }, { "source", source } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/quillnest.cxx
+@@ -0,0 +1,199 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++#include <quillnest.hxx>
++
++#include <UndoManager.hxx>
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <ndtxt.hxx>
++#include <pam.hxx>
++#include <swundo.hxx>
++#include <unotxdoc.hxx>
++#include <view.hxx>
++#include <viscrs.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/frame/XController.hpp>
++#include <com/sun/star/text/XTextViewCursorSupplier.hpp>
++
++#include <boost/property_tree/json_parser.hpp>
++
++#include <map>
++#include <sstream>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++OUString decoded(const std::string& rText) { return OUString::fromUtf8(std::string_view(rText)); }
++}
++
++OUString Question::text(const char* pName, const OUString& rElse) const
++{
++    const auto aFound = mpTree->find(pName);
++    return aFound == mpTree->not_found() ? rElse : decoded(aFound->second.data());
++}
++
++OUString Question::needed(const char* pName) const
++{
++    if (!has(pName))
++        throw Refused(std::string("missing ") + pName);
++    return text(pName);
++}
++
++sal_Int32 Question::whole(const char* pName, sal_Int32 nElse) const
++{
++    const auto aFound = mpTree->find(pName);
++    return aFound == mpTree->not_found() ? nElse : OString(aFound->second.data()).toInt32();
++}
++
++bool Question::yes(const char* pName, bool bElse) const
++{
++    const auto aFound = mpTree->find(pName);
++    return aFound == mpTree->not_found() ? bElse : aFound->second.data() == "true";
++}
++
++std::vector<Question> Question::list(const char* pName) const
++{
++    std::vector<Question> aAll;
++    const auto aFound = mpTree->find(pName);
++    if (aFound != mpTree->not_found())
++        for (const auto& [rKey, rItem] : aFound->second)
++            aAll.emplace_back(rItem);
++    return aAll;
++}
++
++std::vector<OUString> Question::texts(const char* pName) const
++{
++    std::vector<OUString> aAll;
++    for (const Question& rItem : list(pName))
++        aAll.push_back(rItem.self());
++    return aAll;
++}
++
++Question Question::part(const char* pName) const
++{
++    static const boost::property_tree::ptree aNothing;
++    const auto aFound = mpTree->find(pName);
++    return Question(aFound == mpTree->not_found() ? aNothing : aFound->second);
++}
++
++OUString Question::self() const { return decoded(mpTree->data()); }
++
++uno::Reference<text::XTextViewCursor> Desk::cursor() const
++{
++    const uno::Reference<text::XTextViewCursorSupplier> xView(rView.GetController(), uno::UNO_QUERY_THROW);
++    return xView->getViewCursor();
++}
++
++void Desk::place(const Question& rAsk, SwPaM& rFound) const
++{
++    const SwNodeOffset nNode(rAsk.whole("node", -1));
++    if (nNode < SwNodeOffset(0) || nNode >= rDoc.GetNodes().Count())
++        throw Refused("gone");
++    SwTextNode* pText = rDoc.GetNodes()[nNode]->GetTextNode();
++    const sal_Int32 nStart = rAsk.whole("start"), nEnd = rAsk.whole("end", nStart);
++    const SwNodeOffset nLast(rAsk.whole("last", sal_Int32(nNode)));
++    SwTextNode* pLast = nLast >= nNode && nLast < rDoc.GetNodes().Count() ? rDoc.GetNodes()[nLast]->GetTextNode() : nullptr;
++    if (!pText || !pLast || nStart < 0 || nEnd < 0 || nStart > pText->Len() || nEnd > pLast->Len())
++        throw Refused("gone");
++    rFound.DeleteMark();
++    rFound.GetPoint()->Assign(*pText, nStart);
++    rFound.SetMark();
++    rFound.GetPoint()->Assign(*pLast, nEnd);
++    // What was found before may be another text by now.
++    if (rAsk.has("text") && rFound.GetText() != rAsk.text("text"))
++        throw Refused("gone");
++}
++
++void Desk::writable() const
++{
++    if (rWriter.HasReadonlySel())
++        throw Refused("protected");
++}
++
++OneStep::OneStep(const Desk& rDesk, const Question& rAsk, const OUString& rElse, bool bHeld, bool bHeads)
++    : mrDesk(rDesk)
++    , mbHeld(bHeld)
++{
++    // Named after this view: a step without a view counts as somebody else's, and then this view can't undo it.
++    const OUString aName = rAsk.text("name", rElse);
++    mrDesk.rDoc.GetUndoManager().EnterListAction(aName, aName, bHeads ? static_cast<sal_uInt16>(SwUndoId::HEADER_FOOTER) : 0, mrDesk.rView.GetViewShellId());
++    if (mbHeld)
++        mrDesk.rWriter.StartAllAction();
++}
++
++OneStep::~OneStep()
++{
++    if (mbHeld)
++        mrDesk.rWriter.EndAllAction();
++    mrDesk.rDoc.GetUndoManager().LeaveListAction();
++}
++
++void putRects(const Desk& rDesk, const SwPaM& rText, Answer& rAnswer)
++{
++    SwShellCursor aShown(rDesk.rWriter, *rText.Start());
++    aShown.SetMark();
++    *aShown.GetMark() = *rText.End();
++    aShown.FillRects();
++    const auto aList = rAnswer.startArray("rects");
++    for (const SwRect& rRect : aShown)
++    {
++        const auto aOne = rAnswer.startAnonArray();
++        for (const tools::Long nSide : { rRect.Left(), rRect.Top(), rRect.Width(), rRect.Height() })
++            rAnswer.putSimpleValue(OUString::number(nSide));
++    }
++}
++
++void answer(SwXTextDocument& rModel, SwDocShell& rShell, std::string_view aQuestion, Answer& rAnswer)
++{
++    SwView* pView = rShell.GetView();
++    SwWrtShell* pWriter = rShell.GetWrtShell();
++    if (!pView || !pWriter)
++        return rAnswer.put("problem", "no view");
++
++    static const std::map<std::string_view, Deed> aDeeds = [] {
++        std::map<std::string_view, Deed> aAll;
++        for (const auto& rList : { aReachDeeds, aLookDeeds, aFindDeeds, aPartDeeds, aTableDeeds, aWordDeeds, aReviewDeeds, aInkDeeds })
++            for (const Entry& rEntry : rList)
++                aAll.emplace(rEntry.aName, rEntry.pDeed);
++        return aAll;
++    }();
++
++    try
++    {
++        boost::property_tree::ptree aTree;
++        std::istringstream aStream{ std::string(aQuestion) };
++        boost::property_tree::read_json(aStream, aTree);
++        const auto aDeed = aDeeds.find(aTree.get<std::string>("do", ""));
++        if (aDeed == aDeeds.end())
++            return rAnswer.put("problem", "unknown");
++        const Desk aDesk{ rShell, *rShell.GetDoc(), *pView, *pWriter, &rModel };
++        aDeed->second(aDesk, Question(aTree), rAnswer);
++    }
++    catch (const Refused& rWhy)
++    {
++        rAnswer.put("problem", rWhy.what());
++    }
++    catch (const boost::property_tree::ptree_error&)
++    {
++        rAnswer.put("problem", "not understood");
++    }
++    catch (const uno::Exception& rWhy)
++    {
++        rAnswer.put("problem", "refused");
++        rAnswer.put("why", rWhy.Message);
++    }
++}
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/reach.cxx
+@@ -0,0 +1,520 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Reading and changing the parts of a document through the engine's own object model.
++
++#include <quillnest.hxx>
++
++#include <IDocumentContentOperations.hxx>
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <ndtxt.hxx>
++#include <pam.hxx>
++#include <unotextrange.hxx>
++#include <unotxdoc.hxx>
++#include <view.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/beans/XPropertyState.hpp>
++#include <com/sun/star/container/XEnumerationAccess.hpp>
++#include <com/sun/star/container/XIndexReplace.hpp>
++#include <com/sun/star/container/XNameAccess.hpp>
++#include <com/sun/star/container/XNamed.hpp>
++#include <com/sun/star/document/XEmbeddedObjectSupplier.hpp>
++#include <com/sun/star/drawing/XDrawPage.hpp>
++#include <com/sun/star/drawing/XDrawPageSupplier.hpp>
++#include <com/sun/star/drawing/XShapes.hpp>
++#include <com/sun/star/lang/XComponent.hpp>
++#include <com/sun/star/lang/XMultiServiceFactory.hpp>
++#include <com/sun/star/lang/XSingleServiceFactory.hpp>
++#include <com/sun/star/script/Invocation.hpp>
++#include <com/sun/star/script/XInvocation.hpp>
++#include <com/sun/star/text/TextColumn.hpp>
++#include <com/sun/star/text/XDependentTextField.hpp>
++#include <com/sun/star/text/XDocumentIndex.hpp>
++#include <com/sun/star/text/XTextColumns.hpp>
++#include <com/sun/star/text/XTextContent.hpp>
++#include <com/sun/star/text/XTextTable.hpp>
++#include <com/sun/star/text/XTextTableCursor.hpp>
++#include <com/sun/star/view/XSelectionSupplier.hpp>
++#include <com/sun/star/view/XViewSettingsSupplier.hpp>
++#include <comphelper/processfactory.hxx>
++#include <comphelper/propertyvalue.hxx>
++#include <comphelper/sequence.hxx>
++#include <rtl/ustrbuf.hxx>
++#include <comphelper/sequenceashashmap.hxx>
++#include <o3tl/temporary.hxx>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++using Thing = uno::Reference<uno::XInterface>;
++
++Thing found(const Thing& xThing, const char* pWhat)
++{
++    if (!xThing)
++        throw Refused(std::string("no ") + pWhat);
++    return xThing;
++}
++
++/// What the caret stands in, for instance its table or its field.
++Thing around(const Desk& rDesk, const OUString& rName)
++{
++    const uno::Reference<beans::XPropertySet> xCursor(rDesk.cursor(), uno::UNO_QUERY_THROW);
++    return Thing(xCursor->getPropertyValue(rName), uno::UNO_QUERY);
++}
++
++Thing named(const uno::Reference<container::XNameAccess>& xAll, const OUString& rName)
++{
++    return xAll->hasByName(rName) ? Thing(xAll->getByName(rName), uno::UNO_QUERY) : Thing();
++}
++
++Thing selected(const Desk& rDesk)
++{
++    const uno::Reference<view::XSelectionSupplier> xView(rDesk.rView.GetController(), uno::UNO_QUERY_THROW);
++    return Thing(xView->getSelection(), uno::UNO_QUERY);
++}
++
++/// A picture, frame, chart or drawing: by its name, else the one that is selected.
++Thing shape(const Desk& rDesk, const Question& rAsk)
++{
++    const OUString aName = rAsk.text("item");
++    if (aName.isEmpty())
++    {
++        const Thing xOne = selected(rDesk);
++        // Drawings come as a collection.
++        if (const uno::Reference<drawing::XShapes> xMany(xOne, uno::UNO_QUERY); xMany && xMany->getCount() == 1)
++            return Thing(xMany->getByIndex(0), uno::UNO_QUERY);
++        if (uno::Reference<text::XTextRange>(xOne, uno::UNO_QUERY) || uno::Reference<text::XTextTableCursor>(xOne, uno::UNO_QUERY))
++            return Thing();
++        return uno::Reference<beans::XPropertySet>(xOne, uno::UNO_QUERY) ? xOne : Thing();
++    }
++    for (const auto& xAll : { rDesk.xModel->getGraphicObjects(), rDesk.xModel->getTextFrames(), rDesk.xModel->getEmbeddedObjects() })
++        if (const Thing xOne = named(xAll, aName))
++            return xOne;
++    const uno::Reference<drawing::XDrawPage> xPage = rDesk.xModel->getDrawPage();
++    for (sal_Int32 i = 0, n = xPage->getCount(); i < n; ++i)
++        if (const uno::Reference<container::XNamed> xOne(xPage->getByIndex(i), uno::UNO_QUERY); xOne && xOne->getName() == aName)
++            return xOne;
++    return Thing();
++}
++
++Thing table(const Desk& rDesk, const Question& rAsk)
++{
++    const OUString aName = rAsk.text("item");
++    return aName.isEmpty() ? around(rDesk, u"TextTable"_ustr) : named(rDesk.xModel->getTextTables(), aName);
++}
++
++Thing index(const Desk& rDesk, const Question& rAsk)
++{
++    if (!rAsk.has("nr"))
++        return around(rDesk, u"DocumentIndex"_ustr);
++    const auto xAll = rDesk.xModel->getDocumentIndexes();
++    const sal_Int32 nNr = rAsk.whole("nr");
++    return nNr >= 0 && nNr < xAll->getCount() ? Thing(xAll->getByIndex(nNr), uno::UNO_QUERY) : Thing();
++}
++
++uno::Reference<script::XInvocation> open(const Thing& xThing)
++{
++    const auto xMaker = script::Invocation::create(comphelper::getProcessComponentContext());
++    return uno::Reference<script::XInvocation>(xMaker->createInstanceWithArguments({ uno::Any(xThing) }), uno::UNO_QUERY_THROW);
++}
++
++uno::Any free(const Question& rValue) { return read(rValue.tree(), cppu::UnoType<uno::Any>::get()); }
++
++uno::Any call(const Desk& rDesk, const Thing& xThing, const Question& rStep)
++{
++    if (rStep.has("take"))
++        return uno::Reference<beans::XPropertySet>(xThing, uno::UNO_QUERY_THROW)->getPropertyValue(rStep.text("take"));
++    std::vector<uno::Any> aWith;
++    for (const Question& rValue : rStep.list("with"))
++        if (rValue.has("on"))
++            aWith.emplace_back(rDesk.target(rValue));
++        else
++            aWith.push_back(free(rValue));
++    uno::Sequence<sal_Int16> aOutPlaces;
++    uno::Sequence<uno::Any> aOut;
++    return open(xThing)->invoke(rStep.needed("call"), comphelper::containerToSequence(aWith), aOutPlaces, aOut);
++}
++
++uno::Reference<beans::XPropertySet> values(const Desk& rDesk, const Question& rAsk)
++{
++    const uno::Reference<beans::XPropertySet> xOn(rDesk.target(rAsk), uno::UNO_QUERY);
++    if (!xOn)
++        throw Refused("no values");
++    return xOn;
++}
++
++/// "names": the values wanted, else all. What differs within a selection is null. "states" tells what was set by hand.
++void get(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const auto xOn = values(rDesk, rAsk);
++    const auto xInfo = xOn->getPropertySetInfo();
++    std::vector<OUString> aNames = rAsk.texts("names");
++    if (aNames.empty())
++        for (const beans::Property& rOne : xInfo->getProperties())
++            aNames.push_back(rOne.Name);
++    const uno::Reference<beans::XPropertyState> xState(xOn, uno::UNO_QUERY);
++    std::vector<OUString> aOwn;
++    {
++        const auto aValues = rAnswer.startNode("values");
++        for (const OUString& rName : aNames)
++        {
++            if (!xInfo->hasPropertyByName(rName))
++                continue;
++            try
++            {
++                uno::Any aValue;
++                const beans::PropertyState eState = xState ? xState->getPropertyState(rName) : beans::PropertyState_DIRECT_VALUE;
++                if (eState != beans::PropertyState_AMBIGUOUS_VALUE)
++                    aValue = xOn->getPropertyValue(rName);
++                if (eState == beans::PropertyState_DIRECT_VALUE)
++                    aOwn.push_back(rName);
++                put(rAnswer, OUStringToOString(rName, RTL_TEXTENCODING_UTF8), aValue);
++            }
++            catch (const uno::Exception&)
++            {
++                // Some values can only be written.
++            }
++        }
++    }
++    if (rAsk.yes("states"))
++    {
++        const auto aList = rAnswer.startArray("own");
++        for (const OUString& rName : aOwn)
++            rAnswer.putSimpleValue(rName);
++    }
++}
++
++/// "set": the new values. "reset": names that go back to what the style says.
++void change(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    if (rAsk.text("on") == "words")
++        rDesk.writable();
++    const auto xOn = values(rDesk, rAsk);
++    const OneStep aStep(rDesk, rAsk, u"Format"_ustr, true, turnsHeads(xOn, rAsk.part("set")));
++    for (const OUString& rName : rAsk.texts("reset"))
++        uno::Reference<beans::XPropertyState>(xOn, uno::UNO_QUERY_THROW)->setPropertyToDefault(rName);
++    set(xOn, rAsk.part("set"));
++}
++
++/// Calls a function of the part: "call" and "with". A plain answer comes back as "value".
++void ask(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const Thing xThing = rDesk.target(rAsk);
++    if (rAsk.yes("quiet"))
++        return put(rAnswer, "value"_ostr, call(rDesk, xThing, rAsk));
++    const OneStep aStep(rDesk, rAsk, u"Change"_ustr);
++    put(rAnswer, "value"_ostr, call(rDesk, xThing, rAsk));
++}
++
++/**
++ * Puts a part of the kind "service" at the caret: a field, a note, an index, a frame, a chart. "master" is what a field stands for,
++ * "set" its values before it is put in and "after" those that need its place, "inner" those of the document within a chart or formula.
++ * "over" replaces the selection, "choose" selects the new part.
++ */
++void insert(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    rDesk.writable();
++    const OneStep aStep(rDesk, rAsk, u"Insert"_ustr);
++    const uno::Reference<lang::XMultiServiceFactory> xMaker(rDesk.xModel);
++    const uno::Reference<text::XTextContent> xNew(xMaker->createInstance(rAsk.needed("service")), uno::UNO_QUERY_THROW);
++    if (rAsk.has("master"))
++    {
++        const Question aMaster = rAsk.part("master");
++        const uno::Reference<beans::XPropertySet> xMaster(xMaker->createInstance(aMaster.needed("service")), uno::UNO_QUERY_THROW);
++        set(xMaster, aMaster.part("set"));
++        uno::Reference<text::XDependentTextField>(xNew, uno::UNO_QUERY_THROW)->attachTextFieldMaster(xMaster);
++    }
++    const uno::Reference<beans::XPropertySet> xValues(xNew, uno::UNO_QUERY);
++    if (rAsk.has("set"))
++        set(xValues, rAsk.part("set"));
++    const auto xCursor = rDesk.cursor();
++    xCursor->getText()->insertTextContent(xCursor, xNew, rAsk.yes("over"));
++    if (rAsk.has("after"))
++        set(xValues, rAsk.part("after"));
++    // Nobody can write into an index, so a document may not end with one.
++    if (uno::Reference<text::XDocumentIndex>(xNew, uno::UNO_QUERY))
++        if (const uno::Reference<text::XTextRange> xEnd = uno::Reference<text::XTextDocument>(rDesk.xModel)->getText()->getEnd(); xCursor->getText() == xEnd->getText())
++        {
++            SwNodes& rNodes = rDesk.rDoc.GetNodes();
++            const SwNode& rLast = *rNodes[rNodes.GetEndOfContent().GetIndex() - 1];
++            if (rLast.IsEndNode() && rLast.FindSectionNode())
++                rDesk.rDoc.getIDocumentContentOperations().AppendTextNode(o3tl::temporary(SwPosition(rLast)));
++        }
++    if (rAsk.has("inner"))
++        set(uno::Reference<beans::XPropertySet>(uno::Reference<document::XEmbeddedObjectSupplier>(xNew, uno::UNO_QUERY_THROW)->getEmbeddedObject(), uno::UNO_QUERY_THROW), rAsk.part("inner"));
++    if (rAsk.yes("choose"))
++        uno::Reference<view::XSelectionSupplier>(rDesk.rView.GetController(), uno::UNO_QUERY_THROW)->select(uno::Any(xNew));
++    if (const uno::Reference<container::XNamed> xNamed(xNew, uno::UNO_QUERY); xNamed)
++        rAnswer.put("item", xNamed->getName());
++}
++
++/// Takes a part out of the document. The words within an index or a section go or stay as the engine does it.
++void remove(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    const uno::Reference<lang::XComponent> xOne(rDesk.target(rAsk), uno::UNO_QUERY_THROW);
++    const OneStep aStep(rDesk, rAsk, u"Delete"_ustr);
++    xOne->dispose();
++}
++
++/// The levels of a list or of the headings. "set" is a list of the levels to change, each with "level" and its values.
++void levels(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const bool bHeadings = rAsk.text("on") == "headings";
++    uno::Reference<beans::XPropertySet> xOn;
++    uno::Reference<container::XIndexReplace> xRules;
++    if (bHeadings)
++        xRules = rDesk.xModel->getChapterNumberingRules();
++    else
++    {
++        xOn = values(rDesk, rAsk);
++        xOn->getPropertyValue(u"NumberingRules"_ustr) >>= xRules;
++        // Words that are in no list yet get a new one.
++        if (!xRules && rAsk.has("set"))
++            xRules.set(uno::Reference<lang::XMultiServiceFactory>(rDesk.xModel)->createInstance(u"com.sun.star.text.NumberingRules"_ustr), uno::UNO_QUERY);
++    }
++    if (rAsk.has("set"))
++    {
++        const OneStep aStep(rDesk, rAsk, u"List"_ustr);
++        if (!xRules)
++            throw Refused("no list");
++        for (const Question& rLevel : rAsk.list("set"))
++        {
++            const sal_Int32 nLevel = rLevel.whole("level");
++            if (nLevel < 0 || nLevel >= xRules->getCount())
++                throw Refused("no such level");
++            uno::Sequence<beans::PropertyValue> aBefore;
++            xRules->getByIndex(nLevel) >>= aBefore;
++            std::vector<beans::PropertyValue> aNew;
++            for (const auto& [rKey, rItem] : rLevel.part("values").tree())
++            {
++                const OUString aName = OUString::fromUtf8(std::string_view(rKey));
++                uno::Any aOld;
++                for (const beans::PropertyValue& rOld : aBefore)
++                    if (rOld.Name == aName)
++                        aOld = rOld.Value;
++                beans::PropertyValue aOne;
++                aOne.Name = aName;
++                aOne.Value = read(rItem, aOld.hasValue() ? aOld.getValueType() : cppu::UnoType<uno::Any>::get(), aOld);
++                aNew.push_back(aOne);
++            }
++            // The engine shows and saves the whole pattern of a number, and leaves it as it was when only its parts change.
++            const auto named = [&aNew](std::u16string_view aName) { return std::any_of(aNew.begin(), aNew.end(), [&](const beans::PropertyValue& rOne) { return rOne.Name == aName; }); };
++            if (!named(u"ListFormat") && (named(u"Prefix") || named(u"Suffix") || named(u"ParentNumbering")))
++            {
++                comphelper::SequenceAsHashMap aAll(aBefore);
++                aAll.update(comphelper::SequenceAsHashMap(comphelper::containerToSequence(aNew)));
++                OUStringBuffer aPattern(aAll.getUnpackedValueOrDefault(u"Prefix"_ustr, OUString()));
++                const sal_Int32 nShown = std::max<sal_Int32>(1, aAll.getUnpackedValueOrDefault(u"ParentNumbering"_ustr, sal_Int16(1)));
++                for (sal_Int32 i = std::max<sal_Int32>(0, nLevel + 1 - nShown); i <= nLevel; ++i)
++                    aPattern.append("%" + OUString::number(i + 1) + (i < nLevel ? u"%."_ustr : u"%"_ustr));
++                aPattern.append(aAll.getUnpackedValueOrDefault(u"Suffix"_ustr, OUString()));
++                aNew.push_back(comphelper::makePropertyValue(u"ListFormat"_ustr, aPattern.makeStringAndClear()));
++            }
++            xRules->replaceByIndex(nLevel, uno::Any(comphelper::containerToSequence(aNew)));
++        }
++        if (xOn)
++            xOn->setPropertyValue(u"NumberingRules"_ustr, uno::Any(xRules));
++        return;
++    }
++    const auto aList = rAnswer.startArray("levels");
++    for (sal_Int32 i = 0, n = xRules ? xRules->getCount() : 0; i < n; ++i)
++    {
++        uno::Sequence<beans::PropertyValue> aValues;
++        xRules->getByIndex(i) >>= aValues;
++        const auto aOne = rAnswer.startStruct();
++        for (const beans::PropertyValue& rValue : aValues)
++            if (rValue.Value.getValueTypeClass() != uno::TypeClass_INTERFACE)
++                put(rAnswer, OUStringToOString(rValue.Name, RTL_TEXTENCODING_UTF8), rValue.Value);
++    }
++}
++
++/**
++ * Columns of a page style, section or frame: "count", "gap" (hundredths of a millimetre), "shares" (how wide each is beside the others),
++ * "line" (its width; 0 for none) and "lineColour". Without "count" it only answers. "wrap" puts the selected paragraphs into a new section.
++ */
++void columns(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    if (rAsk.yes("wrap"))
++        rDesk.writable();
++    const OneStep aStep(rDesk, rAsk, u"Columns"_ustr);
++    uno::Reference<beans::XPropertySet> xOn;
++    const uno::Reference<lang::XMultiServiceFactory> xMaker(rDesk.xModel);
++    if (rAsk.yes("wrap"))
++    {
++        const uno::Reference<text::XTextContent> xSection(xMaker->createInstance(u"com.sun.star.text.TextSection"_ustr), uno::UNO_QUERY_THROW);
++        const auto xCursor = rDesk.cursor();
++        xCursor->getText()->insertTextContent(xCursor, xSection, true);
++        xOn.set(xSection, uno::UNO_QUERY_THROW);
++    }
++    else
++        xOn = values(rDesk, rAsk);
++    uno::Reference<text::XTextColumns> xColumns(xOn->getPropertyValue(u"TextColumns"_ustr), uno::UNO_QUERY);
++    if (!rAsk.has("count"))
++    {
++        rAnswer.put("count", xColumns ? std::max<sal_Int32>(1, xColumns->getColumnCount()) : 1);
++        if (!xColumns)
++            return;
++        const uno::Reference<beans::XPropertySet> xLook(xColumns, uno::UNO_QUERY_THROW);
++        for (const auto& [pName, rName] : { std::pair{ "gap", u"AutomaticDistance"_ustr }, { "line", u"SeparatorLineWidth"_ustr }, { "lineColour", u"SeparatorLineColor"_ustr }, { "hasLine", u"SeparatorLineIsOn"_ustr } })
++            put(rAnswer, pName, xLook->getPropertyValue(rName));
++        const auto aList = rAnswer.startArray("shares");
++        for (const text::TextColumn& rOne : xColumns->getColumns())
++            rAnswer.putSimpleValue(OUString::number(rOne.Width));
++        return;
++    }
++    const sal_Int32 nCount = std::clamp<sal_Int32>(rAsk.whole("count"), 1, 20);
++    xColumns.set(xMaker->createInstance(u"com.sun.star.text.TextColumns"_ustr), uno::UNO_QUERY_THROW);
++    xColumns->setColumnCount(static_cast<sal_Int16>(nCount));
++    const uno::Reference<beans::XPropertySet> xLook(xColumns, uno::UNO_QUERY_THROW);
++    const sal_Int32 nGap = rAsk.whole("gap", 1250);
++    const std::vector<OUString> aShares = rAsk.texts("shares");
++    if (aShares.size() == static_cast<size_t>(nCount))
++    {
++        uno::Sequence<text::TextColumn> aEach = xColumns->getColumns();
++        for (sal_Int32 i = 0; i < nCount; ++i)
++        {
++            text::TextColumn& rOne = aEach.getArray()[i];
++            rOne.Width = std::max<sal_Int32>(1, aShares[i].toInt32());
++            rOne.LeftMargin = i ? nGap / 2 : 0;
++            rOne.RightMargin = i < nCount - 1 ? nGap / 2 : 0;
++        }
++        xColumns->setColumns(aEach);
++    }
++    else
++        xLook->setPropertyValue(u"AutomaticDistance"_ustr, uno::Any(nGap));
++    if (const sal_Int32 nLine = rAsk.whole("line"); nLine > 0 && nCount > 1)
++    {
++        xLook->setPropertyValue(u"SeparatorLineIsOn"_ustr, uno::Any(true));
++        xLook->setPropertyValue(u"SeparatorLineWidth"_ustr, uno::Any(nLine));
++        xLook->setPropertyValue(u"SeparatorLineColor"_ustr, uno::Any(rAsk.whole("lineColour")));
++        xLook->setPropertyValue(u"SeparatorLineRelativeHeight"_ustr, uno::Any(sal_Int8(100)));
++    }
++    xOn->setPropertyValue(u"TextColumns"_ustr, uno::Any(xColumns));
++}
++}
++
++uno::Reference<beans::XPropertySet> Desk::style(const OUString& rFamily, const OUString& rName) const
++{
++    const uno::Reference<container::XNameAccess> xFamilies = xModel->getStyleFamilies();
++    if (!xFamilies->hasByName(rFamily))
++        throw Refused("no such family");
++    const uno::Reference<container::XNameAccess> xStyles(xFamilies->getByName(rFamily), uno::UNO_QUERY_THROW);
++    if (!xStyles->hasByName(rName))
++        throw Refused("no such style");
++    return uno::Reference<beans::XPropertySet>(xStyles->getByName(rName), uno::UNO_QUERY_THROW);
++}
++
++/**
++ * "on": words (the selection, or the paragraph at the caret), text (with the place from "find"), page (with "item" a page style, else the
++ * one at the caret), style (with "family" and "item"), table, cells (selected, or "cell"), rows (all, or "nr"), columns, shape, section,
++ * field, control, index (at the caret or "nr"), document, settings, view, properties, footnotes, endnotes, lines, headings,
++ * inner (the document within a chart or formula). "then" goes on from there: a list of "take" or "call" with "with".
++ */
++uno::Reference<uno::XInterface> Desk::target(const Question& rAsk) const
++{
++    const OUString aOn = rAsk.text("on", u"words"_ustr);
++    Thing xThing;
++    if (aOn == "words")
++    {
++        const Thing xSelected = selected(*this);
++        xThing = uno::Reference<text::XTextTableCursor>(xSelected, uno::UNO_QUERY) ? xSelected : Thing(cursor());
++    }
++    else if (aOn == "text")
++    {
++        SwPaM aPlace(*rWriter.GetCursor()->GetPoint());
++        place(rAsk, aPlace);
++        const auto xRange = SwXTextRange::CreateXTextRange(rDoc, *aPlace.Start(), aPlace.End());
++        xThing = xRange->getText()->createTextCursorByRange(xRange);
++    }
++    else if (aOn == "page")
++    {
++        OUString aName = rAsk.text("item");
++        if (aName.isEmpty())
++            uno::Reference<beans::XPropertySet>(cursor(), uno::UNO_QUERY_THROW)->getPropertyValue(u"PageStyleName"_ustr) >>= aName;
++        xThing = style(u"PageStyles"_ustr, aName);
++    }
++    else if (aOn == "style")
++        xThing = style(rAsk.needed("family"), rAsk.needed("item"));
++    else if (aOn == "table")
++        xThing = found(table(*this, rAsk), "table");
++    else if (aOn == "cells")
++    {
++        if (rAsk.has("cell"))
++            xThing = found(uno::Reference<text::XTextTable>(found(table(*this, rAsk), "table"), uno::UNO_QUERY_THROW)->getCellByName(rAsk.text("cell")), "cell");
++        else
++        {
++            const Thing xSelected = selected(*this);
++            xThing = uno::Reference<text::XTextTableCursor>(xSelected, uno::UNO_QUERY) ? xSelected : found(around(*this, u"Cell"_ustr), "cell");
++        }
++    }
++    else if (aOn == "rows" || aOn == "columns")
++    {
++        const uno::Reference<text::XTextTable> xTable(found(table(*this, rAsk), "table"), uno::UNO_QUERY_THROW);
++        const uno::Reference<container::XIndexAccess> xAll(aOn == "rows" ? Thing(xTable->getRows()) : Thing(xTable->getColumns()), uno::UNO_QUERY_THROW);
++        xThing = xAll;
++        if (rAsk.has("nr"))
++        {
++            if (rAsk.whole("nr") < 0 || rAsk.whole("nr") >= xAll->getCount())
++                throw Refused("no row");
++            xThing.set(xAll->getByIndex(rAsk.whole("nr")), uno::UNO_QUERY);
++        }
++    }
++    else if (aOn == "shape")
++        xThing = found(shape(*this, rAsk), "shape");
++    else if (aOn == "inner")
++        xThing = found(uno::Reference<document::XEmbeddedObjectSupplier>(found(shape(*this, rAsk), "shape"), uno::UNO_QUERY_THROW)->getEmbeddedObject(), "object");
++    else if (aOn == "section")
++        xThing = found(rAsk.has("item") ? named(xModel->getTextSections(), rAsk.text("item")) : around(*this, u"TextSection"_ustr), "section");
++    else if (aOn == "bookmark")
++        xThing = found(named(xModel->getBookmarks(), rAsk.needed("item")), "bookmark");
++    else if (aOn == "field")
++        xThing = found(around(*this, u"TextField"_ustr), "field");
++    else if (aOn == "note")
++    {
++        xThing = around(*this, u"Footnote"_ustr);
++        if (!xThing)
++            xThing = found(around(*this, u"Endnote"_ustr), "note");
++    }
++    else if (aOn == "control")
++        xThing = found(around(*this, u"ContentControl"_ustr), "control");
++    else if (aOn == "index")
++        xThing = found(index(*this, rAsk), "index");
++    else if (aOn == "document")
++        xThing = cppu::getXWeak(xModel.get());
++    else if (aOn == "settings")
++        xThing = uno::Reference<lang::XMultiServiceFactory>(xModel)->createInstance(u"com.sun.star.document.Settings"_ustr);
++    else if (aOn == "view")
++        xThing = uno::Reference<view::XViewSettingsSupplier>(rView.GetController(), uno::UNO_QUERY_THROW)->getViewSettings();
++    else if (aOn == "properties")
++        xThing = xModel->getDocumentProperties();
++    else if (aOn == "footnotes")
++        xThing = xModel->getFootnoteSettings();
++    else if (aOn == "endnotes")
++        xThing = xModel->getEndnoteSettings();
++    else if (aOn == "lines")
++        xThing = xModel->getLineNumberingProperties();
++    else if (aOn == "headings")
++        xThing = xModel->getChapterNumberingRules();
++    else
++        throw Refused("no such part");
++    for (const Question& rStep : rAsk.list("then"))
++        xThing = found(Thing(call(*this, xThing, rStep), uno::UNO_QUERY), "such part");
++    return xThing;
++}
++
++const std::initializer_list<Entry> aReachDeeds
++    = { { "get", get }, { "set", change }, { "call", ask }, { "insert", insert }, { "remove", remove }, { "levels", levels }, { "columns", columns } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/review.cxx
+@@ -0,0 +1,239 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Two documents beside each other, and what others may do with a document.
++
++#include <quillnest.hxx>
++
++#include <AccessibilityCheck.hxx>
++#include <AccessibilityIssue.hxx>
++#include <IDocumentRedlineAccess.hxx>
++#include <IDocumentSettingAccess.hxx>
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <ndtxt.hxx>
++#include <redline.hxx>
++#include <unotxdoc.hxx>
++#include <view.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/beans/PropertyValue.hpp>
++#include <comphelper/docpasswordhelper.hxx>
++#include <comphelper/propertyvalue.hxx>
++#include <comphelper/sequenceashashmap.hxx>
++#include <comphelper/sequence.hxx>
++#include <rtl/ustrbuf.hxx>
++
++using namespace css;
++using comphelper::DocPasswordHelper;
++
++namespace sw::quillnest
++{
++namespace
++{
++constexpr OUString PROTECTION = u"DocumentProtection"_ustr;
++constexpr OUString GRAB_BAG = u"InteropGrabBag"_ustr;
++
++/**
++ * Marks the differences to the document at "address" as tracked changes: what only this one has as new, what only the other has as
++ * deleted. With "merge" the tracked changes of the other, a copy of this one, are taken over with their authors.
++ * "count" is how many changes there are more than before.
++ */
++void compare(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    SwWrtShell& rWriter = rDesk.rWriter;
++    IDocumentRedlineAccess& rChanges = rDesk.rDoc.getIDocumentRedlineAccess();
++    if (rChanges.GetRedlinePassword().hasElements())
++        throw Refused("protected");
++    SfxObjectShellRef xOther;
++    SfxObjectShellLock xHeld;
++    const int nFound = SwFindDocShell(xOther, xHeld, rAsk.needed("address"), rAsk.text("password"), rAsk.text("filter"), 0, &rDesk.rShell, nullptr);
++    if (!nFound || !xOther)
++        throw Refused("not opened");
++    const auto nBefore = rChanges.GetRedlineTable().size();
++    {
++        const OneStep aStep(rDesk, rAsk, u"Compare"_ustr);
++        rWriter.EnterStdMode();
++        const SwDoc& rOther = *static_cast<SwDocShell*>(xOther.get())->GetDoc();
++        rAsk.yes("merge") ? rWriter.MergeDoc(rOther) : rWriter.CompareDoc(rOther);
++    }
++    if (nFound == 2)
++        xOther->DoClose();
++    const auto nNow = rChanges.GetRedlineTable().size();
++    rAnswer.put("count", sal_Int32(nNow) - sal_Int32(nBefore));
++}
++
++uno::Sequence<beans::PropertyValue> bag(const Desk& rDesk)
++{
++    uno::Sequence<beans::PropertyValue> aAll;
++    rDesk.xModel->getPropertyValue(GRAB_BAG) >>= aAll;
++    return aAll;
++}
++
++/// Word hashes the short number that old versions made of a password, not the password itself.
++OUString shortened(std::u16string_view aPassword)
++{
++    const sal_uInt32 nOld = DocPasswordHelper::GetWordHashAsUINT32(aPassword);
++    OUStringBuffer aText;
++    for (int nByte = 0; nByte < 4; ++nByte)
++    {
++        const sal_uInt32 nOne = (nOld >> (8 * nByte)) & 0xFF;
++        if (nOne < 16)
++            aText.append('0');
++        aText.append(OUString::number(nOne, 16).toAsciiUpperCase());
++    }
++    return aText.makeStringAndClear();
++}
++
++void answerProtection(const Desk& rDesk, Answer& rAnswer)
++{
++    const comphelper::SequenceAsHashMap aAll(bag(rDesk));
++    const comphelper::SequenceAsHashMap aNow(aAll.getValue(PROTECTION));
++    OUString aKind = aNow.getUnpackedValueOrDefault(u"edit"_ustr, OUString());
++    if (!aNow.getUnpackedValueOrDefault(u"enforcement"_ustr, OUString()).toBoolean() && aNow.getUnpackedValueOrDefault(u"enforcement"_ustr, OUString()) != "1")
++        aKind.clear();
++    if (aKind.isEmpty() && rDesk.rDoc.getIDocumentSettingAccess().get(DocumentSettingId::PROTECT_FORM))
++        aKind = "forms";
++    if (aKind.isEmpty() && rDesk.rDoc.getIDocumentRedlineAccess().GetRedlinePassword().hasElements())
++        aKind = "trackedChanges";
++    rAnswer.put("kind", aKind);
++    rAnswer.put("password", !aKind.isEmpty() && !aNow.getUnpackedValueOrDefault(u"hash"_ustr, OUString()).isEmpty());
++}
++
++/**
++ * What others may do with the document: "kind" is none, readOnly, comments, trackedChanges or forms, as in Word. Without "kind" it only
++ * answers. "password" is needed to take a protection away that was made with one, and else becomes the password of the new one.
++ */
++void protect(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    if (!rAsk.has("kind"))
++        return answerProtection(rDesk, rAnswer);
++    const OUString aKind = rAsk.text("kind"), aPassword = rAsk.text("password");
++    if (aKind != "none" && aKind != "readOnly" && aKind != "comments" && aKind != "trackedChanges" && aKind != "forms")
++        throw Refused("no such kind");
++    comphelper::SequenceAsHashMap aAll(bag(rDesk));
++    const uno::Sequence<beans::PropertyValue> aBefore = aAll.getUnpackedValueOrDefault(PROTECTION, uno::Sequence<beans::PropertyValue>());
++    const comphelper::SequenceAsHashMap aNow(aBefore);
++    const OUString aEnforced = aNow.getUnpackedValueOrDefault(u"enforcement"_ustr, OUString());
++    if ((aEnforced == "1" || aEnforced.toBoolean()) && !aNow.getUnpackedValueOrDefault(u"hash"_ustr, OUString()).isEmpty())
++    {
++        const auto aInfo = DocPasswordHelper::ConvertPasswordInfo(aBefore);
++        // The engine's own files use the password as it is.
++        if (!DocPasswordHelper::IsModifyPasswordCorrect(shortened(aPassword), aInfo) && !DocPasswordHelper::IsModifyPasswordCorrect(aPassword, aInfo))
++            throw Refused("wrong password");
++    }
++
++    std::vector<beans::PropertyValue> aNew;
++    if (aKind != "none")
++    {
++        aNew = { comphelper::makePropertyValue(u"edit"_ustr, aKind), comphelper::makePropertyValue(u"enforcement"_ustr, u"1"_ustr) };
++        if (!aPassword.isEmpty())
++        {
++            const comphelper::SequenceAsHashMap aMade(DocPasswordHelper::GenerateNewModifyPasswordInfoOOXML(shortened(aPassword)));
++            aNew.insert(aNew.end(), { comphelper::makePropertyValue(u"cryptProviderType"_ustr, u"rsaAES"_ustr),
++                                      comphelper::makePropertyValue(u"cryptAlgorithmClass"_ustr, u"hash"_ustr),
++                                      comphelper::makePropertyValue(u"cryptAlgorithmType"_ustr, u"typeAny"_ustr),
++                                      comphelper::makePropertyValue(u"cryptAlgorithmSid"_ustr, u"14"_ustr),
++                                      comphelper::makePropertyValue(u"cryptSpinCount"_ustr, OUString::number(aMade.getUnpackedValueOrDefault(u"iteration-count"_ustr, sal_Int32(0)))),
++                                      comphelper::makePropertyValue(u"hash"_ustr, aMade.getUnpackedValueOrDefault(u"hash"_ustr, OUString())),
++                                      comphelper::makePropertyValue(u"salt"_ustr, aMade.getUnpackedValueOrDefault(u"salt"_ustr, OUString())) });
++        }
++        aAll[PROTECTION] <<= comphelper::containerToSequence(aNew);
++    }
++    else
++        aAll.erase(PROTECTION);
++    rDesk.xModel->setPropertyValue(GRAB_BAG, uno::Any(aAll.getAsConstPropertyValueList()));
++
++    // The engine keeps to it by itself where it can. The app does the rest.
++    IDocumentRedlineAccess& rChanges = rDesk.rDoc.getIDocumentRedlineAccess();
++    rDesk.rDoc.getIDocumentSettingAccess().set(DocumentSettingId::PROTECT_FORM, aKind == "forms");
++    if (aKind == "trackedChanges")
++    {
++        rDesk.rShell.SetChangeRecording(true);
++        rChanges.SetRedlinePassword({ sal_Int8(1) });
++    }
++    else
++        rChanges.SetRedlinePassword({});
++    rDesk.rShell.SetSecurityOptOpenReadOnly(aKind == "readOnly");
++    rDesk.rShell.SetModified();
++    answerProtection(rDesk, rAnswer);
++}
++/// The short word for what shuts people out. What isn't named is a matter of taste, or of how a PDF is made, and isn't told.
++std::string_view barrier(sfx::AccessibilityIssueID eWhich)
++{
++    using Id = sfx::AccessibilityIssueID;
++    switch (eWhich)
++    {
++        case Id::DOCUMENT_TITLE:
++            return "title";
++        case Id::NO_ALT_GRAPHIC:
++        case Id::NO_ALT_OLE:
++        case Id::NO_ALT_SHAPE:
++            return "noWords";
++        case Id::TABLE_MERGE_SPLIT:
++            return "merged";
++        case Id::TEXT_NEW_LINES:
++        case Id::TEXT_SPACES:
++            return "empty";
++        case Id::HYPERLINK_IS_TEXT:
++        case Id::HYPERLINK_SHORT:
++            return "link";
++        case Id::TEXT_CONTRAST:
++            return "faint";
++        case Id::HEADINGS_NOT_IN_ORDER:
++        case Id::HEADING_START:
++        case Id::HEADING_ORDER:
++            return "skips";
++        case Id::FLOATING_TEXT:
++            return "floats";
++        default:
++            return {};
++    }
++}
++
++/// What shuts people out who can't see well. "go" is the number of one to go to.
++void access(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    AccessibilityCheck aCheck(&rDesk.rDoc);
++    aCheck.check();
++    const sal_Int32 nGo = rAsk.whole("go", -1);
++    const auto aList = rAnswer.startArray("barriers");
++    sal_Int32 nNr = -1;
++    for (const auto& pOne : aCheck.getIssueCollection().getIssues())
++    {
++        ++nNr;
++        const auto aWhich = barrier(pOne->m_eIssueID);
++        if (aWhich.empty())
++            continue;
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("nr", nNr);
++        rAnswer.put("which", OString(aWhich));
++        rAnswer.put("goes", pOne->canGotoIssue());
++        if (auto* pOurs = dynamic_cast<AccessibilityIssue*>(pOne.get()))
++        {
++            if (const SwTextNode* pText = pOurs->getNode() ? pOurs->getNode()->GetTextNode() : nullptr)
++            {
++                rAnswer.put("text", pText->GetText().copy(0, std::min<sal_Int32>(80, pText->GetText().getLength())));
++                rAnswer.put("node", sal_Int32(pText->GetIndex().get()));
++                rAnswer.put("start", pOurs->getStart());
++                rAnswer.put("end", pOurs->getEnd());
++            }
++        }
++        if (nNr == nGo && pOne->canGotoIssue())
++            pOne->gotoIssue();
++    }
++    if (nGo > nNr)
++        throw Refused("gone");
++}
++}
++
++const std::initializer_list<Entry> aReviewDeeds = { { "compare", compare }, { "protect", protect }, { "access", access } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/table.cxx
+@@ -0,0 +1,176 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Work on tables that the engine otherwise only does through its own dialogs.
++
++#include <quillnest.hxx>
++
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <fmtlsplt.hxx>
++#include <itabenum.hxx>
++#include <pam.hxx>
++#include <sortopt.hxx>
++#include <swtable.hxx>
++#include <tblafmt.hxx>
++#include <unotxdoc.hxx>
++#include <view.hxx>
++#include <wrtsh.hxx>
++
++#include <i18nlangtag/languagetag.hxx>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++void inTable(const Desk& rDesk)
++{
++    if (!rDesk.rWriter.IsCursorInTable())
++        throw Refused("no table");
++}
++
++/**
++ * Sorts the selected rows of a table, or the selected paragraphs. "keys" holds up to three of "column" (from 1), "down" and "number";
++ * "columns" sorts from left to right; "separator" splits paragraphs. Nothing selected means the whole table; "header" leaves its first rows out.
++ */
++void sort(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    SwWrtShell& rWriter = rDesk.rWriter;
++    SwSortOptions aHow;
++    for (const Question& rKey : rAsk.list("keys"))
++        aHow.aKeys.emplace_back(static_cast<sal_uInt16>(std::max<sal_Int32>(1, rKey.whole("column", 1))), rKey.yes("number") ? OUString() : u"alphanumeric"_ustr,
++                                rKey.yes("down") ? SwSortOrder::Descending : SwSortOrder::Ascending);
++    if (aHow.aKeys.empty() || aHow.aKeys.size() > 3)
++        throw Refused("no keys");
++    for (size_t i = 0; i < aHow.aKeys.size(); ++i)
++        aHow.aKeys[i].bIsNumeric = rAsk.list("keys")[i].yes("number");
++    aHow.eDirection = rAsk.yes("columns") ? SwSortDirection::Columns : SwSortDirection::Rows;
++    const OUString aSeparator = rAsk.text("separator", u"\t"_ustr);
++    aHow.cDeli = aSeparator.isEmpty() ? u'\t' : aSeparator[0];
++    aHow.nLanguage = rAsk.has("language") ? LanguageTag(rAsk.text("language")).getLanguageType() : LANGUAGE_SYSTEM;
++    aHow.bTable = rWriter.IsTableMode() || rWriter.IsCursorInTable();
++    aHow.bIgnoreCase = !rAsk.yes("case");
++    // Not held: the engine only turns to whole cells when it may work the selection out.
++    const OneStep aStep(rDesk, rAsk, u"Sort"_ustr, false);
++    if (aHow.bTable && !rWriter.IsTableMode())
++    {
++        const sal_uInt16 nHeader = rAsk.yes("header") ? std::max<sal_uInt16>(1, rWriter.GetRowsToRepeat()) : 0;
++        const SwTable& rTable = rWriter.IsCursorInTable()->GetTable();
++        const SwTableLines& rLines = rTable.GetTabLines();
++        if (rTable.IsTableComplex())
++            throw Refused("merged cells");
++        if (rLines.size() < nHeader + size_t(2))
++            throw Refused("too small");
++        // The first cell that takes part, then up to the last one.
++        rWriter.GotoTable(UIName(rTable.GetFrameFormat()->GetName()));
++        for (sal_uInt16 i = 0; i < nHeader; ++i)
++            for (size_t k = 0; k < rLines[i]->GetTabBoxes().size(); ++k)
++                rWriter.GoNextCell(false);
++        const SwTableBox* pFirst = rLines[nHeader]->GetTabBoxes().front();
++        const SwTableBox* pLast = rLines.back()->GetTabBoxes().back();
++        SwPaM aAll(*pFirst->GetSttNd(), SwNodeOffset(1), 0);
++        aAll.SetMark();
++        aAll.GetPoint()->Assign(*pLast->GetSttNd(), SwNodeOffset(1));
++        rWriter.SwCursorShell::SetSelection(aAll);
++    }
++    if (!rWriter.Sort(aHow))
++        throw Refused("not sortable");
++    if (aHow.bTable)
++        rWriter.EnterStdMode();
++}
++
++sal_Unicode separator(const Question& rAsk)
++{
++    const OUString aText = rAsk.text("separator", u"\t"_ustr);
++    // An empty one stands for a new paragraph.
++    return aText.isEmpty() || aText == "\n" ? u'\0' : aText[0];
++}
++
++/// Makes a table from the selected paragraphs, split at "separator". "header" repeats the first row, "item" is a table style.
++void toTable(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    SwWrtShell& rWriter = rDesk.rWriter;
++    if (!rWriter.HasSelection() || rWriter.IsCursorInTable())
++        throw Refused("nothing selected");
++    const OneStep aStep(rDesk, rAsk, u"Text to table"_ustr);
++    SwInsertTableFlags eHow = SwInsertTableFlags::DefaultBorder | SwInsertTableFlags::SplitLayout;
++    if (rAsk.yes("header"))
++        eHow |= SwInsertTableFlags::Headline;
++    const sal_Unicode cAt = separator(rAsk);
++    if (!rWriter.TextToTable(SwInsertTableOptions(eHow, rAsk.yes("header") ? 1 : 0), cAt ? cAt : u'\x0a', rAsk.has("item") ? rDesk.rDoc.GetTableStyles().FindAutoFormat(TableStyleName(rAsk.text("item"))) : nullptr))
++        throw Refused("not possible");
++}
++
++/// Makes paragraphs from the table at the caret, with "separator" between the cells.
++void toText(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    inTable(rDesk);
++    const OneStep aStep(rDesk, rAsk, u"Table to text"_ustr);
++    const sal_Unicode cAt = separator(rAsk);
++    rDesk.rWriter.EnterStdMode();
++    if (!rDesk.rWriter.TableToText(cAt ? cAt : u'\x0a'))
++        throw Refused("not possible");
++}
++
++/// "item" is the table style, "header" how many rows are repeated on every page.
++void tableLook(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    inTable(rDesk);
++    SwWrtShell& rWriter = rDesk.rWriter;
++    if (!rAsk.has("item") && !rAsk.has("header"))
++    {
++        rAnswer.put("item", rWriter.IsCursorInTable()->GetTable().GetTableStyleName().toString());
++        rAnswer.put("header", sal_Int32(rWriter.GetRowsToRepeat()));
++        return;
++    }
++    const OneStep aStep(rDesk, rAsk, u"Table style"_ustr);
++    if (rAsk.has("item"))
++    {
++        const auto* pStyle = rDesk.rDoc.GetTableStyles().FindAutoFormat(TableStyleName(rAsk.text("item")));
++        if (!pStyle)
++            throw Refused("no such style");
++        if (!rWriter.SetTableStyle(*pStyle))
++            throw Refused("not possible");
++    }
++    if (rAsk.has("header"))
++        rWriter.SetRowsToRepeat(static_cast<sal_uInt16>(rAsk.whole("header")));
++}
++
++/// Splits the cell or cells into "count" beside each other, or below each other with "rows".
++void splitCells(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    inTable(rDesk);
++    const sal_Int32 nCount = rAsk.whole("count", 2);
++    if (nCount < 2 || nCount > 63)
++        throw Refused("no such number");
++    const OneStep aStep(rDesk, rAsk, u"Split cells"_ustr);
++    rDesk.rWriter.SplitTab(!rAsk.yes("rows"), static_cast<sal_uInt16>(nCount - 1), rAsk.yes("even"));
++}
++
++/// The table at the caret in two. The second one starts with the row of the caret.
++void splitTable(const Desk& rDesk, const Question& rAsk, Answer&)
++{
++    rDesk.writable();
++    inTable(rDesk);
++    const OneStep aStep(rDesk, rAsk, u"Split table"_ustr);
++    rDesk.rWriter.SplitTable(rAsk.yes("header") ? SplitTable_HeadlineOption::ContentCopy : SplitTable_HeadlineOption::NONE);
++}
++}
++
++const std::initializer_list<Entry> aTableDeeds = { { "sort", sort }, { "toTable", toTable }, { "toText", toText }, { "tableLook", tableLook },
++                                                   { "splitCells", splitCells }, { "splitTable", splitTable } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/value.cxx
+@@ -0,0 +1,242 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Values between JSON and the engine's own object model. The kind of a value always comes from the engine, never from the JSON.
++
++#include <quillnest.hxx>
++
++#include <com/sun/star/beans/XMultiPropertySet.hpp>
++#include <com/sun/star/reflection/XIdlArray.hpp>
++#include <com/sun/star/reflection/XIdlClass.hpp>
++#include <com/sun/star/reflection/XIdlField2.hpp>
++#include <com/sun/star/reflection/theCoreReflection.hpp>
++#include <comphelper/processfactory.hxx>
++#include <cppu/unotype.hxx>
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++uno::Reference<reflection::XIdlClass> kind(const uno::Type& rType)
++{
++    const auto xAll = reflection::theCoreReflection::get(comphelper::getProcessComponentContext());
++    return uno::Reference<reflection::XIdlClass>(xAll->forName(rType.getTypeName()), uno::UNO_SET_THROW);
++}
++
++/// A structure and those it stands on, the lowest first.
++std::vector<uno::Reference<reflection::XIdlField2>> fields(const uno::Type& rType)
++{
++    std::vector<uno::Reference<reflection::XIdlField2>> aAll;
++    for (const auto& xField : kind(rType)->getFields())
++        aAll.emplace_back(xField, uno::UNO_QUERY_THROW);
++    return aAll;
++}
++
++void write(Answer& rAnswer, const uno::Any& rValue, const char* pName)
++{
++    const auto simple = [&](const OUString& rText, std::string_view aRaw) {
++        if (pName)
++            aRaw.empty() ? rAnswer.put(std::string_view(pName), rText) : rAnswer.putRaw(OString("\"" + OString(pName) + "\":" + aRaw));
++        else
++            aRaw.empty() ? rAnswer.putSimpleValue(rText) : rAnswer.putRaw(aRaw);
++    };
++    switch (rValue.getValueTypeClass())
++    {
++        case uno::TypeClass_BOOLEAN:
++            return simple(OUString(), rValue.get<bool>() ? "true" : "false");
++        case uno::TypeClass_BYTE:
++        case uno::TypeClass_SHORT:
++        case uno::TypeClass_UNSIGNED_SHORT:
++        case uno::TypeClass_LONG:
++        case uno::TypeClass_UNSIGNED_LONG:
++        case uno::TypeClass_HYPER:
++            return simple(OUString(), OString::number(rValue.get<sal_Int64>()));
++        case uno::TypeClass_FLOAT:
++        case uno::TypeClass_DOUBLE:
++        {
++            const double fValue = rValue.get<double>();
++            return simple(OUString(), std::isfinite(fValue) ? OString::number(fValue) : OString("null"));
++        }
++        case uno::TypeClass_ENUM:
++            return simple(OUString(), OString::number(*static_cast<const sal_Int32*>(rValue.getValue())));
++        case uno::TypeClass_CHAR:
++            return simple(OUString(*static_cast<const sal_Unicode*>(rValue.getValue())), {});
++        case uno::TypeClass_STRING:
++            return simple(rValue.get<OUString>(), {});
++        case uno::TypeClass_STRUCT:
++        {
++            const auto each = [&] {
++                for (const auto& xField : fields(rValue.getValueType()))
++                    write(rAnswer, xField->get(rValue), OUStringToOString(xField->getName(), RTL_TEXTENCODING_UTF8).getStr());
++            };
++            if (pName)
++            {
++                const auto aOne = rAnswer.startNode(pName);
++                return each();
++            }
++            const auto aOne = rAnswer.startStruct();
++            return each();
++        }
++        case uno::TypeClass_SEQUENCE:
++        {
++            const auto xArray = kind(rValue.getValueType())->getArray();
++            const auto each = [&] {
++                for (sal_Int32 i = 0, n = xArray->getLen(rValue); i < n; ++i)
++                    write(rAnswer, xArray->get(rValue, i), nullptr);
++            };
++            if (pName)
++            {
++                const auto aList = rAnswer.startArray(pName);
++                return each();
++            }
++            const auto aList = rAnswer.startAnonArray();
++            return each();
++        }
++        default:
++            return simple(OUString(), "null");
++    }
++}
++}
++
++void put(Answer& rAnswer, const OString& rName, const uno::Any& rValue) { write(rAnswer, rValue, rName.getStr()); }
++
++uno::Any read(const boost::property_tree::ptree& rTree, const uno::Type& rType, const uno::Any& rBefore)
++{
++    const OString aRaw(rTree.data());
++    const auto whole = [&] {
++        // An empty cell of a chart. JSON has no such number.
++        if (aRaw == "nan")
++            return std::numeric_limits<double>::quiet_NaN();
++        if (aRaw.isEmpty() || !std::all_of(aRaw.getStr(), aRaw.getStr() + aRaw.getLength(), [](char c) { return (c >= '0' && c <= '9') || c == '-' || c == '.' || c == 'e' || c == 'E' || c == '+'; }))
++            throw Refused("no number");
++        return aRaw.toDouble();
++    };
++    switch (rType.getTypeClass())
++    {
++        case uno::TypeClass_BOOLEAN:
++            return uno::Any(aRaw == "true");
++        case uno::TypeClass_BYTE:
++            return uno::Any(static_cast<sal_Int8>(whole()));
++        case uno::TypeClass_SHORT:
++            return uno::Any(static_cast<sal_Int16>(whole()));
++        case uno::TypeClass_UNSIGNED_SHORT:
++            return uno::Any(static_cast<sal_uInt16>(whole()));
++        case uno::TypeClass_LONG:
++            return uno::Any(static_cast<sal_Int32>(whole()));
++        case uno::TypeClass_UNSIGNED_LONG:
++            return uno::Any(static_cast<sal_uInt32>(whole()));
++        case uno::TypeClass_HYPER:
++            return uno::Any(static_cast<sal_Int64>(whole()));
++        case uno::TypeClass_FLOAT:
++            return uno::Any(static_cast<float>(whole()));
++        case uno::TypeClass_DOUBLE:
++            return uno::Any(whole());
++        case uno::TypeClass_STRING:
++            return uno::Any(OUString::fromUtf8(aRaw));
++        case uno::TypeClass_CHAR:
++        {
++            const OUString aText = OUString::fromUtf8(aRaw);
++            const sal_Unicode cOne = aText.isEmpty() ? u'\0' : aText[0];
++            return uno::Any(&cOne, rType);
++        }
++        case uno::TypeClass_ENUM:
++        {
++            const sal_Int32 nValue = static_cast<sal_Int32>(whole());
++            return uno::Any(&nValue, rType);
++        }
++        case uno::TypeClass_STRUCT:
++        {
++            uno::Any aValue(rBefore);
++            if (aValue.getValueType() != rType)
++                kind(rType)->createObject(aValue);
++            for (const auto& xField : fields(rType))
++            {
++                const auto aFound = rTree.find(std::string(OUStringToOString(xField->getName(), RTL_TEXTENCODING_UTF8)));
++                if (aFound != rTree.not_found())
++                    xField->set(aValue, read(aFound->second, uno::Type(xField->getType()->getTypeClass(), xField->getType()->getName()), xField->get(aValue)));
++            }
++            return aValue;
++        }
++        case uno::TypeClass_SEQUENCE:
++        {
++            const auto xKind = kind(rType);
++            const auto xArray = xKind->getArray();
++            const auto xItem = xKind->getComponentType();
++            const uno::Type aItem(xItem->getTypeClass(), xItem->getName());
++            uno::Any aValue;
++            xKind->createObject(aValue);
++            xArray->realloc(aValue, rTree.size());
++            sal_Int32 i = 0;
++            for (const auto& [rKey, rItem] : rTree)
++                xArray->set(aValue, i++, read(rItem, aItem));
++            return aValue;
++        }
++        case uno::TypeClass_ANY:
++            // Only here the JSON decides: {"kind":"short","value":5}, or else a text.
++            if (rBefore.hasValue())
++                return read(rTree, rBefore.getValueType(), rBefore);
++            if (const auto aKind = rTree.find("kind"); aKind != rTree.not_found())
++            {
++                const auto xAll = reflection::theCoreReflection::get(comphelper::getProcessComponentContext());
++                const auto xNamed = xAll->forName(OUString::fromUtf8(std::string_view(aKind->second.data())));
++                if (!xNamed)
++                    throw Refused("no such kind");
++                return read(rTree.get_child("value"), uno::Type(xNamed->getTypeClass(), xNamed->getName()));
++            }
++            return uno::Any(OUString::fromUtf8(aRaw));
++        default:
++            throw Refused("no such kind");
++    }
++}
++
++bool turnsHeads(const uno::Reference<beans::XPropertySet>& xOn, const Question& rValues)
++{
++    const auto xInfo = xOn->getPropertySetInfo();
++    for (const char* pName : { "HeaderIsOn", "FooterIsOn", "HeaderIsShared", "FooterIsShared", "FirstIsShared" })
++    {
++        const OUString aName = OUString::createFromAscii(pName);
++        bool bNow = false;
++        if (rValues.has(pName) && xInfo->hasPropertyByName(aName) && (xOn->getPropertyValue(aName) >>= bNow) && bNow != rValues.yes(pName))
++            return true;
++    }
++    return false;
++}
++
++void set(const uno::Reference<beans::XPropertySet>& xOn, const Question& rValues)
++{
++    const auto xInfo = xOn->getPropertySetInfo();
++    for (const auto& [rKey, rItem] : rValues.tree())
++    {
++        const OUString aName = OUString::fromUtf8(std::string_view(rKey));
++        if (!xInfo->hasPropertyByName(aName))
++            throw Refused("no such value: " + rKey);
++        const beans::Property aKind = xInfo->getPropertyByName(aName);
++        // Only structures and open kinds need what was there before.
++        uno::Any aBefore;
++        if (aKind.Type.getTypeClass() == uno::TypeClass_STRUCT || aKind.Type.getTypeClass() == uno::TypeClass_ANY)
++            aBefore = xOn->getPropertyValue(aName);
++        const uno::Any aValue = read(rItem, aKind.Type, aBefore);
++        // A new header or footer is made for all pages. The other one would lose what it says on a first page of its own, so both are told at once.
++        if ((aName == "HeaderIsOn" || aName == "FooterIsOn") && aValue == uno::Any(true) && xOn->getPropertyValue(aName) == uno::Any(false)
++            && xOn->getPropertyValue(u"FirstIsShared"_ustr) == uno::Any(false))
++            uno::Reference<beans::XMultiPropertySet>(xOn, uno::UNO_QUERY_THROW)
++                ->setPropertyValues({ aName, u"FirstIsShared"_ustr }, { aValue, uno::Any(false) });
++        else
++            xOn->setPropertyValue(aName, aValue);
++    }
++}
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sw/source/uibase/quillnest/words.cxx
+@@ -0,0 +1,240 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of Quillnest's changes to LibreOffice.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// Counting, spelling, synonyms and what the engine changes while the user types.
++
++#include <quillnest.hxx>
++
++#include <doc.hxx>
++#include <docsh.hxx>
++#include <docstat.hxx>
++#include <modeltoviewhelper.hxx>
++#include <ndtxt.hxx>
++#include <pam.hxx>
++#include <rootfrm.hxx>
++#include <swscanner.hxx>
++#include <unotxdoc.hxx>
++#include <wrtsh.hxx>
++
++#include <com/sun/star/i18n/WordType.hpp>
++#include <com/sun/star/linguistic2/XDictionary.hpp>
++#include <com/sun/star/linguistic2/XHyphenator.hpp>
++#include <com/sun/star/linguistic2/XSpellChecker1.hpp>
++#include <com/sun/star/linguistic2/XThesaurus.hpp>
++#include <editeng/acorrcfg.hxx>
++#include <editeng/svxacorr.hxx>
++#include <editeng/unolingu.hxx>
++#include <i18nlangtag/languagetag.hxx>
++
++using namespace css;
++
++namespace sw::quillnest
++{
++namespace
++{
++void put(Answer& rAnswer, const SwDocStat& rCount)
++{
++    rAnswer.put("words", sal_Int64(rCount.nWord));
++    rAnswer.put("letters", sal_Int64(rCount.nChar));
++    rAnswer.put("lettersOnly", sal_Int64(rCount.nCharExcludingSpaces));
++    rAnswer.put("paragraphs", sal_Int64(rCount.nPara));
++}
++
++/// The document and, when something is selected, the selection.
++void count(const Desk& rDesk, const Question&, Answer& rAnswer)
++{
++    {
++        const auto aAll = rAnswer.startNode("all");
++        const SwDocStat& rAll = rDesk.rWriter.GetUpdatedDocStat();
++        put(rAnswer, rAll);
++        rAnswer.put("pages", sal_Int64(rAll.nPage));
++        rAnswer.put("tables", sal_Int64(rAll.nTable));
++        rAnswer.put("pictures", sal_Int64(rAll.nGrf));
++        rAnswer.put("objects", sal_Int64(rAll.nOLE));
++        rAnswer.put("comments", sal_Int64(rAll.nComments));
++    }
++    if (rDesk.rWriter.HasSelection())
++    {
++        const auto aSome = rAnswer.startNode("selected");
++        SwDocStat aStat;
++        rDesk.rWriter.CountWords(aStat);
++        put(rAnswer, aStat);
++    }
++}
++
++/// Up to "most" words that no dictionary knows, from the node "from" on. "next" is where to go on.
++void spelling(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
++{
++    const uno::Reference<linguistic2::XSpellChecker1> xSpell = LinguMgr::GetSpellChecker();
++    if (!xSpell)
++        throw Refused("no dictionary");
++    const SwNodes& rNodes = rDesk.rDoc.GetNodes();
++    const sal_Int32 nMost = rAsk.whole("most", 100), nLook = rAsk.whole("paragraphs", 400);
++    sal_Int32 nFound = 0, nLooked = 0;
++    SwNodeOffset nNode(std::max<sal_Int32>(0, rAsk.whole("from")));
++    {
++        const auto aList = rAnswer.startArray("words");
++        for (; nNode < rNodes.Count() && nFound < nMost && nLooked < nLook; ++nNode)
++        {
++            const SwTextNode* pText = rNodes[nNode]->GetTextNode();
++            if (!pText || !pText->Len() || !pText->getLayoutFrame(rDesk.rWriter.GetLayout()))
++                continue;
++            ++nLooked;
++            const ModelToViewHelper aSame;
++            SwScanner aWords(*pText, pText->GetText(), nullptr, aSame, i18n::WordType::DICTIONARY_WORD, 0, pText->Len());
++            while (aWords.NextWord())
++            {
++                const LanguageType eLanguage = pText->GetLang(aWords.GetBegin(), aWords.GetLen());
++                if (eLanguage == LANGUAGE_NONE || !xSpell->hasLanguage(static_cast<sal_uInt16>(eLanguage))
++                    || xSpell->isValid(aWords.GetWord(), static_cast<sal_uInt16>(eLanguage), {}))
++                    continue;
++                ++nFound;
++                const auto aOne = rAnswer.startStruct();
++                rAnswer.put("node", sal_Int32(nNode));
++                rAnswer.put("start", aWords.GetBegin());
++                rAnswer.put("end", aWords.GetEnd());
++                rAnswer.put("text", aWords.GetWord());
++                rAnswer.put("language", LanguageTag::convertToBcp47(eLanguage));
++            }
++        }
++    }
++    if (nNode < rNodes.Count())
++        rAnswer.put("next", sal_Int32(nNode));
++}
++
++LanguageType language(const Question& rAsk) { return LanguageTag(rAsk.needed("language")).getLanguageType(); }
++
++/// Is "word" right, and what else could be meant?
++void suggest(const Desk&, const Question& rAsk, Answer& rAnswer)
++{
++    const uno::Reference<linguistic2::XSpellChecker1> xSpell = LinguMgr::GetSpellChecker();
++    const auto eLanguage = static_cast<sal_uInt16>(language(rAsk));
++    if (!xSpell || !xSpell->hasLanguage(eLanguage))
++        throw Refused("no dictionary");
++    const uno::Reference<linguistic2::XSpellAlternatives> xOther = xSpell->spell(rAsk.needed("word"), eLanguage, {});
++    rAnswer.put("right", !xOther);
++    const auto aList = rAnswer.startArray("others");
++    if (xOther)
++        for (const OUString& rOne : xOther->getAlternatives())
++            rAnswer.putSimpleValue(rOne);
++}
++
++/// The meanings of "word", each with its synonyms.
++void synonyms(const Desk&, const Question& rAsk, Answer& rAnswer)
++{
++    const uno::Reference<linguistic2::XThesaurus> xBook = LinguMgr::GetThesaurus();
++    const lang::Locale aLanguage = LanguageTag::convertToLocale(language(rAsk));
++    if (!xBook || !xBook->hasLocale(aLanguage))
++        throw Refused("no dictionary");
++    const auto aList = rAnswer.startArray("meanings");
++    for (const auto& xMeaning : xBook->queryMeanings(rAsk.needed("word"), aLanguage, {}))
++    {
++        const auto aOne = rAnswer.startStruct();
++        rAnswer.put("meaning", xMeaning->getMeaning());
++        const auto aWords = rAnswer.startArray("words");
++        for (const OUString& rWord : xMeaning->querySynonyms())
++            rAnswer.putSimpleValue(rWord);
++    }
++}
++
++/// The languages that can be checked, hyphenated and looked up. "word" asks for how one word is hyphenated.
++void languages(const Desk&, const Question&, Answer& rAnswer)
++{
++    const auto list = [&](const char* pName, const uno::Reference<linguistic2::XSupportedLocales>& xBook) {
++        const auto aList = rAnswer.startArray(pName);
++        if (xBook)
++            for (const lang::Locale& rOne : xBook->getLocales())
++                rAnswer.putSimpleValue(LanguageTag::convertToBcp47(rOne));
++    };
++    list("thesaurus", LinguMgr::GetThesaurus());
++    list("hyphens", LinguMgr::GetHyphenator());
++    const auto aList = rAnswer.startArray("spelling");
++    if (const uno::Reference<linguistic2::XSpellChecker1> xSpell = LinguMgr::GetSpellChecker())
++        for (const sal_Int16 nOne : xSpell->getLanguages())
++            rAnswer.putSimpleValue(LanguageTag::convertToBcp47(LanguageType(static_cast<sal_uInt16>(nOne))));
++}
++
++/// Words of the user's own. They hold until the engine is closed, so the app keeps them and says them again.
++void know(const Desk&, const Question& rAsk, Answer&)
++{
++    const uno::Reference<linguistic2::XDictionary> xOwn = LinguMgr::GetIgnoreAllList();
++    if (!xOwn)
++        throw Refused("no dictionary");
++    if (rAsk.yes("clear"))
++        xOwn->clear();
++    for (const OUString& rWord : rAsk.texts("words"))
++        xOwn->add(rWord, false, OUString());
++    for (const OUString& rWord : rAsk.texts("forget"))
++        xOwn->remove(rWord);
++}
++
++struct Flag
++{
++    const char* pName;
++    ACFlags eFlag;
++};
++
++constexpr Flag aFlags[] = { { "sentences", ACFlags::CapitalStartSentence }, { "twoCapitals", ACFlags::CapitalStartWord }, { "ordinals", ACFlags::ChgOrdinalNumber },
++                            { "dashes", ACFlags::ChgToEnEmDash },           { "stars", ACFlags::ChgWeightUnderl },        { "links", ACFlags::SetINetAttr },
++                            { "words", ACFlags::Autocorrect },              { "quotes", ACFlags::ChgQuotes },             { "singleQuotes", ACFlags::ChgSglQuotes },
++                            { "capsLock", ACFlags::CorrectCapsLock },       { "doubleSpaces", ACFlags::IgnoreDoubleSpace } };
++
++/// What is changed while the user types. "set" turns single ones on or off, "add" and "drop" change the words of "language".
++void correct(const Desk&, const Question& rAsk, Answer& rAnswer)
++{
++    SvxAutoCorrCfg& rConfig = SvxAutoCorrCfg::Get();
++    SvxAutoCorrect& rCorrect = *rConfig.GetAutoCorrect();
++    SvxSwAutoFormatFlags& rFormat = rCorrect.GetSwFlags();
++    if (rAsk.has("set"))
++    {
++        const Question aSet = rAsk.part("set");
++        for (const Flag& rOne : aFlags)
++            if (aSet.has(rOne.pName))
++                rCorrect.SetAutoCorrFlag(rOne.eFlag, aSet.yes(rOne.pName));
++        rFormat.bSetNumRule = aSet.yes("lists", rFormat.bSetNumRule);
++        rFormat.bSetBorder = aSet.yes("lines", rFormat.bSetBorder);
++        rFormat.bCreateTable = aSet.yes("tables", rFormat.bCreateTable);
++        rFormat.bReplaceStylesByInput = aSet.yes("styles", rFormat.bReplaceStylesByInput);
++    }
++    if (rAsk.has("add") || rAsk.has("drop"))
++    {
++        std::vector<SvxAutocorrWord> aNew, aOld;
++        for (const Question& rPair : rAsk.list("add"))
++            aNew.emplace_back(rPair.needed("short"), rPair.needed("long"));
++        for (const OUString& rShort : rAsk.texts("drop"))
++            aOld.emplace_back(rShort, OUString());
++        rCorrect.MakeCombinedChanges(aNew, aOld, language(rAsk));
++    }
++    {
++        const auto aNow = rAnswer.startNode("now");
++        for (const Flag& rOne : aFlags)
++            rAnswer.put(rOne.pName, rCorrect.IsAutoCorrFlag(rOne.eFlag));
++        rAnswer.put("lists", bool(rFormat.bSetNumRule));
++        rAnswer.put("lines", bool(rFormat.bSetBorder));
++        rAnswer.put("tables", bool(rFormat.bCreateTable));
++        rAnswer.put("styles", bool(rFormat.bReplaceStylesByInput));
++    }
++    if (!rAsk.yes("list"))
++        return;
++    const auto aList = rAnswer.startArray("pairs");
++    if (const SvxAutocorrWordList* pAll = rCorrect.LoadAutocorrWordList(language(rAsk)))
++        for (const SvxAutocorrWord& rOne : pAll->getSortedContent())
++        {
++            const auto aOne = rAnswer.startStruct();
++            rAnswer.put("short", rOne.GetShort());
++            rAnswer.put("long", rOne.GetLong());
++        }
++}
++}
++
++const std::initializer_list<Entry> aWordDeeds = { { "count", count }, { "spelling", spelling }, { "suggest", suggest }, { "synonyms", synonyms },
++                                                  { "languages", languages }, { "know", know }, { "correct", correct } };
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */

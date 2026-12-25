@@ -1,0 +1,164 @@
+A contents list keeps its titles and page numbers when it is saved.
+
+The field with the page number was written round the last piece of an entry. When title and number look the same, that piece is both,
+so Word would put a number in the place of the title. The number is now a piece of its own, and the field stands round nothing else.
+The signs of that field were marked as hidden also in lists that hide nothing. On opening, the number was then hidden with them.
+
+--- a/sw/source/filter/ww8/wrtw8nds.cxx
++++ b/sw/source/filter/ww8/wrtw8nds.cxx
+@@ -367,6 +367,18 @@
+                 if( nPos >= nStartPos && nPos <= nMinPos )
+                     nMinPos = nPos;
+             }
++            if (pHt->Which() == RES_TXTATR_INETFMT && pHt->End())
++            {
++                // The page number of an entry in a table of contents is a run of its own, so that
++                // the field around it does not take in the words before it.
++                const SwSectionNode* pSection = m_rNode.FindSectionNode();
++                if (pSection && pSection->GetSection().GetType() == SectionType::ToxContent)
++                {
++                    const sal_Int32 nTab = m_rNode.GetText().lastIndexOf('\t', *pHt->End());
++                    if (nTab >= pHt->GetStart() && nTab + 1 >= nStartPos && nTab + 1 < nMinPos)
++                        nMinPos = nTab + 1;
++                }
++            }
+         }
+     }
+ 
+--- a/sw/source/filter/ww8/docxattributeoutput.cxx
++++ b/sw/source/filter/ww8/docxattributeoutput.cxx
+@@ -17,6 +17,8 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <unicode/uchar.h>
++
+ #include <memory>
+ #include "docxattributeoutput.hxx"
+ #include "docxhelper.hxx"
+@@ -1882,6 +1884,25 @@
+     m_pSerializer->mark(Tag_StartRun_3); // let's call it "postponed text"
+ }
+ 
++/// Whether this run is the page number at the end of an entry in a table of contents.
++static bool lcl_isPageNumber(const SwTextNode& rNode, sal_Int32 nPos, sal_Int32 nLen)
++{
++    const OUString& rText = rNode.GetText();
++    if (nPos < 1 || nLen < 1 || nPos + nLen > rText.getLength())
++        return false;
++    bool bDigit = false;
++    bool bRoman = true;
++    for (sal_Int32 i = nPos; i < nPos + nLen; ++i)
++    {
++        const sal_Unicode c = rText[i];
++        if (c <= ' ')
++            return false;
++        bDigit = bDigit || u_isdigit(c);
++        bRoman = bRoman && std::u16string_view(u"ivxlcdmIVXLCDM").find(c) != std::u16string_view::npos;
++    }
++    return bDigit || bRoman;
++}
++
+ void DocxAttributeOutput::EndRun(const SwTextNode* pNode, sal_Int32 nPos, sal_Int32 nLen, bool /*bLastRun*/)
+ {
+     int nFieldsInPrevHyperlink = m_nFieldsInHyperlink;
+@@ -2081,32 +2102,44 @@
+         StartRedline(m_pRedlineData.back());
+     }
+ 
+-    if (m_closeHyperlinkInThisRun && m_nHyperLinkCount.back() > 0 && !m_hyperLinkAnchor.isEmpty()
+-        && m_hyperLinkAnchor.startsWith("_Toc"))
++    const bool bTocLinkEnds = m_closeHyperlinkInThisRun && m_nHyperLinkCount.back() > 0
++                              && m_hyperLinkAnchor.startsWith("_Toc");
++    if (bTocLinkEnds && !(pNode && lcl_isPageNumber(*pNode, nPos, nLen)))
++        m_endPageRef = false; // words must not stand in a field that Word fills with a number
++    else if (bTocLinkEnds)
+     {
+         OUString sToken;
+         m_pSerializer->startElementNS(XML_w, XML_r);
+-        m_pSerializer->startElementNS(XML_w, XML_rPr);
+-        m_pSerializer->singleElementNS(XML_w, XML_webHidden);
+-        m_pSerializer->endElementNS( XML_w, XML_rPr );
++        if (GetExport().m_bHideTabLeaderAndPageNumbers)
++        {
++            m_pSerializer->startElementNS(XML_w, XML_rPr);
++            m_pSerializer->singleElementNS(XML_w, XML_webHidden);
++            m_pSerializer->endElementNS( XML_w, XML_rPr );
++        }
+         m_pSerializer->startElementNS(XML_w, XML_fldChar, FSNS(XML_w, XML_fldCharType), "begin");
+         m_pSerializer->endElementNS( XML_w, XML_fldChar );
+         m_pSerializer->endElementNS( XML_w, XML_r );
+ 
+ 
+         m_pSerializer->startElementNS(XML_w, XML_r);
+-        m_pSerializer->startElementNS(XML_w, XML_rPr);
+-        m_pSerializer->singleElementNS(XML_w, XML_webHidden);
+-        m_pSerializer->endElementNS( XML_w, XML_rPr );
++        if (GetExport().m_bHideTabLeaderAndPageNumbers)
++        {
++            m_pSerializer->startElementNS(XML_w, XML_rPr);
++            m_pSerializer->singleElementNS(XML_w, XML_webHidden);
++            m_pSerializer->endElementNS( XML_w, XML_rPr );
++        }
+         sToken = "PAGEREF " + m_hyperLinkAnchor + " \\h"; // '\h' Creates a hyperlink to the bookmarked paragraph.
+         DoWriteCmd( sToken );
+         m_pSerializer->endElementNS( XML_w, XML_r );
+ 
+         // Write the Field separator
+         m_pSerializer->startElementNS(XML_w, XML_r);
+-        m_pSerializer->startElementNS(XML_w, XML_rPr);
+-        m_pSerializer->singleElementNS(XML_w, XML_webHidden);
+-        m_pSerializer->endElementNS( XML_w, XML_rPr );
++        if (GetExport().m_bHideTabLeaderAndPageNumbers)
++        {
++            m_pSerializer->startElementNS(XML_w, XML_rPr);
++            m_pSerializer->singleElementNS(XML_w, XML_webHidden);
++            m_pSerializer->endElementNS( XML_w, XML_rPr );
++        }
+         m_pSerializer->singleElementNS( XML_w, XML_fldChar,
+                 FSNS( XML_w, XML_fldCharType ), "separate" );
+         m_pSerializer->endElementNS( XML_w, XML_r );
+@@ -2205,9 +2238,12 @@
+             {
+                 // Hyperlink is started and fldchar "end" needs to be written for PAGEREF
+                 m_pSerializer->startElementNS(XML_w, XML_r);
+-                m_pSerializer->startElementNS(XML_w, XML_rPr);
+-                m_pSerializer->singleElementNS(XML_w, XML_webHidden);
+-                m_pSerializer->endElementNS( XML_w, XML_rPr );
++                if (GetExport().m_bHideTabLeaderAndPageNumbers)
++                {
++                    m_pSerializer->startElementNS(XML_w, XML_rPr);
++                    m_pSerializer->singleElementNS(XML_w, XML_webHidden);
++                    m_pSerializer->endElementNS( XML_w, XML_rPr );
++                }
+                 m_pSerializer->singleElementNS( XML_w, XML_fldChar,
+                         FSNS( XML_w, XML_fldCharType ), "end" );
+                 m_pSerializer->endElementNS( XML_w, XML_r );
+--- a/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
+@@ -3535,11 +3535,25 @@
+         uno::Sequence<beans::PropertyValue> aValues = comphelper::containerToSequence(pPropertyMap->GetPropertyValues(/*bCharGrabBag=*/!IsInComments()));
+ 
+         if (IsInTOC() || m_bStartIndex || m_bStartBibliography)
++        {
++            bool bSaid = false;
+             for( auto& rValue : asNonConstRange(aValues) )
+             {
+                 if (rValue.Name == "CharHidden")
++                {
+                     rValue.Value <<= false;
++                    bSaid = true;
++                }
+             }
++            // Only the signs of the field round a page number are hidden, not the number itself.
++            if (!bSaid && IsOpenField()
++                && GetTopFieldContext()->getProperties()->getProperty(PROP_CHAR_HIDDEN))
++            {
++                aValues.realloc(aValues.getLength() + 1);
++                aValues.getArray()[aValues.getLength() - 1]
++                    = comphelper::makePropertyValue(u"CharHidden"_ustr, false);
++            }
++        }
+ 
+         MergeAtContentImageRedlineWithNext(xTextAppend);
+ 

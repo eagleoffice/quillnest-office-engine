@@ -1,0 +1,15 @@
+With two files open, one was painted through a view of the other, which then got the commands. A presentation whose
+view is not in front also answers through its own view.
+
+--- a/desktop/source/lib/init.cxx
++++ b/desktop/source/lib/init.cxx
+@@ -4412,7 +4412,8 @@
+     {
+         bool bIsInEdit = pViewShell->GetDrawView() && pViewShell->GetDrawView()->GetTextEditOutliner();
+ 
+-        if (!bIsInEdit && pViewShell != pCurrentViewShell)
++        // A view of another document cannot paint this one.
++        if (!bIsInEdit && pViewShell != pCurrentViewShell && pCurrentViewShell && pViewShell->GetDocId() == pCurrentViewShell->GetDocId())
+         {
+             if (pViewShell->getPart() == nPart && pViewShell->getEditMode() == nMode)
+             {

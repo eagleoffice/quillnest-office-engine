@@ -1,0 +1,13 @@
+The build for Android makes the engine only. LibreOffice would pack its own viewer as an APK at the end, and no APK is
+built here.
+
+--- a/RepositoryModule_host.mk
++++ b/RepositoryModule_host.mk
+@@ -48,7 +48,6 @@
+ endif
+ 
+ $(eval $(call gb_Module_add_moduledirs,libreoffice,\
+-	android \
+     $(if $(ENABLE_WASM_STRIP_BASIC_DRAW_MATH_IMPRESS),, \
+ 	animations \
+     ) \

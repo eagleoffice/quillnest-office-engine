@@ -1,0 +1,150 @@
+The Android engine gets what LibreOffice leaves out of its own Android viewer: the readers for Pages, Numbers, Keynote and HWP files, the newer charts, the fields and buttons in documents, and the calls by name that the Docs editor uses for equations.
+
+--- a/solenv/bin/native-code.py
++++ b/solenv/bin/native-code.py
+@@ -744,6 +744,126 @@
+     ("com_sun_star_text_DialogFactoryService_get_implementation", "#if !ENABLE_FUZZERS"),
+     ]
+ 
++# What LibreOffice's own Android viewer leaves out, so that files look as they do on a PC.
++document_constructor_list = [
++# files of Pages, Numbers, Keynote and Hangul, and very old ones of Excel and PowerPoint
++    "com_sun_star_comp_Calc_MSWorksCalcImportFilter_get_implementation",
++    "com_sun_star_comp_Calc_MWAWCalcImportFilter_get_implementation",
++    "com_sun_star_comp_Impress_MWAWPresentationImportFilter_get_implementation",
++    "hwpfilter_HwpImportFilter_get_implementation",
++    "org_libreoffice_comp_Calc_NumbersImportFilter_get_implementation",
++    "org_libreoffice_comp_Impress_KeynoteImportFilter_get_implementation",
++    "org_libreoffice_comp_Writer_PagesImportFilter_get_implementation",
++# calls by name, which the Docs editor uses for the parts of an equation
++    "stoc_InvocationService_get_implementation",
++# the newer kinds of charts
++    "com_sun_star_comp_chart2_DataTable_get_implementation",
++    "com_sun_star_comp_chart_BoxWhiskerChartType_get_implementation",
++    "com_sun_star_comp_chart_ClusteredColumnChartType_get_implementation",
++    "com_sun_star_comp_chart_FunnelChartType_get_implementation",
++    "com_sun_star_comp_chart_ParetoLineChartType_get_implementation",
++    "com_sun_star_comp_chart_RegionMapChartType_get_implementation",
++    "com_sun_star_comp_chart_SunburstChartType_get_implementation",
++    "com_sun_star_comp_chart_TreemapChartType_get_implementation",
++    "com_sun_star_comp_chart_WaterfallChartType_get_implementation",
++# fields and buttons in documents
++    "com_sun_star_comp_form_ONavigationBarControl_get_implementation",
++    "com_sun_star_comp_form_ONavigationBarModel_get_implementation",
++    "com_sun_star_form_ImageProducer_get_implementation",
++    "com_sun_star_form_OCurrencyControl_get_implementation",
++    "com_sun_star_form_OCurrencyModel_get_implementation",
++    "com_sun_star_form_OFileControlModel_get_implementation",
++    "com_sun_star_form_OFormattedControl_get_implementation",
++    "com_sun_star_form_OFormattedFieldWrapper_get_implementation",
++    "com_sun_star_form_OGroupBoxControl_get_implementation",
++    "com_sun_star_form_OHiddenModel_get_implementation",
++    "com_sun_star_form_OImageButtonControl_get_implementation",
++    "com_sun_star_form_OImageButtonModel_get_implementation",
++    "com_sun_star_form_OImageControlControl_get_implementation",
++    "com_sun_star_form_OImageControlModel_get_implementation",
++    "com_sun_star_form_OPatternControl_get_implementation",
++    "com_sun_star_form_OPatternModel_get_implementation",
++    "com_sun_star_form_OTimeControl_get_implementation",
++    "com_sun_star_form_OTimeModel_get_implementation",
++    "stardiv_Toolkit_DefaultGridColumnModel_get_implementation",
++    "stardiv_Toolkit_DefaultGridDataModel_get_implementation",
++    "stardiv_Toolkit_GridControlModel_get_implementation",
++    "stardiv_Toolkit_GridControl_get_implementation",
++    "stardiv_Toolkit_MutableTreeDataModel_get_implementation",
++    "stardiv_Toolkit_StdTabControllerModel_get_implementation",
++    "stardiv_Toolkit_TreeControlModel_get_implementation",
++    "stardiv_Toolkit_TreeControl_get_implementation",
++    "stardiv_Toolkit_UnoControlCurrencyFieldModel_get_implementation",
++    "stardiv_Toolkit_UnoControlEditModel_get_implementation",
++    "stardiv_Toolkit_UnoControlFileControlModel_get_implementation",
++    "stardiv_Toolkit_UnoControlFixedHyperlinkModel_get_implementation",
++    "stardiv_Toolkit_UnoControlFixedLineModel_get_implementation",
++    "stardiv_Toolkit_UnoControlImageControlModel_get_implementation",
++    "stardiv_Toolkit_UnoControlPatternFieldModel_get_implementation",
++    "stardiv_Toolkit_UnoControlProgressBarModel_get_implementation",
++    "stardiv_Toolkit_UnoControlRoadmapModel_get_implementation",
++    "stardiv_Toolkit_UnoControlTabPageContainerModel_get_implementation",
++    "stardiv_Toolkit_UnoControlTabPageContainer_get_implementation",
++    "stardiv_Toolkit_UnoControlTabPageModel_get_implementation",
++    "stardiv_Toolkit_UnoControlTabPage_get_implementation",
++    "stardiv_Toolkit_UnoControlTimeFieldModel_get_implementation",
++    "stardiv_Toolkit_UnoCurrencyFieldControl_get_implementation",
++    "stardiv_Toolkit_UnoDialogControl_get_implementation",
++    "stardiv_Toolkit_UnoEditControl_get_implementation",
++    "stardiv_Toolkit_UnoFileControl_get_implementation",
++    "stardiv_Toolkit_UnoFixedHyperlinkControl_get_implementation",
++    "stardiv_Toolkit_UnoFixedLineControl_get_implementation",
++    "stardiv_Toolkit_UnoFixedTextControl_get_implementation",
++    "stardiv_Toolkit_UnoFormattedFieldControl_get_implementation",
++    "stardiv_Toolkit_UnoFrameControl_get_implementation",
++    "stardiv_Toolkit_UnoFrameModel_get_implementation",
++    "stardiv_Toolkit_UnoImageControlControl_get_implementation",
++    "stardiv_Toolkit_UnoMultiPageControl_get_implementation",
++    "stardiv_Toolkit_UnoMultiPageModel_get_implementation",
++    "stardiv_Toolkit_UnoPageControl_get_implementation",
++    "stardiv_Toolkit_UnoPageModel_get_implementation",
++    "stardiv_Toolkit_UnoPatternFieldControl_get_implementation",
++    "stardiv_Toolkit_UnoProgressBarControl_get_implementation",
++    "stardiv_Toolkit_UnoRoadmapControl_get_implementation",
++    "stardiv_Toolkit_UnoScrollBarControl_get_implementation",
++    "stardiv_Toolkit_UnoSpinButtonControl_get_implementation",
++    "stardiv_Toolkit_UnoTimeFieldControl_get_implementation",
++# numbers in the letters of East Asia
++    "i18npool_CharToNumLower_zh_CN_get_implementation",
++    "i18npool_CharToNumLower_zh_TW_get_implementation",
++    "i18npool_CharToNumUpper_zh_CN_get_implementation",
++    "i18npool_CharToNumUpper_zh_TW_get_implementation",
++    "i18npool_FULLWIDTHKATAKANA_HALFWIDTHKATAKANA_get_implementation",
++    "i18npool_FULLWIDTH_HALFWIDTH_LIKE_ASC_get_implementation",
++    "i18npool_HALFWIDTHKATAKANA_FULLWIDTHKATAKANA_get_implementation",
++    "i18npool_HALFWIDTH_FULLWIDTH_LIKE_JIS_get_implementation",
++    "i18npool_NumToCharEastIndic_ar_get_implementation",
++    "i18npool_NumToTextAIUFullWidth_ja_JP_get_implementation",
++    "i18npool_NumToTextAIUHalfWidth_ja_JP_get_implementation",
++    "i18npool_NumToTextFormalHangul_ko_get_implementation",
++    "i18npool_NumToTextFormalLower_ko_get_implementation",
++    "i18npool_NumToTextFormalUpper_ko_get_implementation",
++    "i18npool_NumToTextHangulCircledJamo_ko_get_implementation",
++    "i18npool_NumToTextHangulCircledSyllable_ko_get_implementation",
++    "i18npool_NumToTextHangulJamo_ko_get_implementation",
++    "i18npool_NumToTextHangulSyllable_ko_get_implementation",
++    "i18npool_NumToTextIROHAFullWidth_ja_JP_get_implementation",
++    "i18npool_NumToTextIROHAHalfWidth_ja_JP_get_implementation",
++    "i18npool_NumToTextInformalHangul_ko_get_implementation",
++    "i18npool_NumToTextInformalLower_ko_get_implementation",
++    "i18npool_NumToTextInformalUpper_ko_get_implementation",
++# embedded objects, text in columns and the rest that documents use
++    "com_sun_star_comp_embed_DocumentCloser_get_implementation",
++    "com_sun_star_comp_embed_InstanceLocker",
++    "com_sun_star_comp_embed_PackageStructureCreator_get_implementation",
++    "com_sun_star_comp_graphic_GraphicRendererVCL_get_implementation",
++    "com_sun_star_comp_svx_TextColumns_get_implementation",
++    "com_sun_star_drawing_SvxUnoColorTable_get_implementation",
++    "com_sun_star_i18n_ScriptTypeDetector_get_implementation",
++    "com_sun_star_i18n_TextConversion_get_implementation",
++    "filter_GraphicExportFilter_get_implementation",
++    ]
++
+ factory_map = {
+     'core' : core_factory_list,
+     'edit' : edit_factory_list,
+@@ -754,7 +874,7 @@
+     }
+ 
+ constructor_map = {
+-    'core' : core_constructor_list,
++    'core' : core_constructor_list + document_constructor_list,
+     'edit' : edit_constructor_list,
+     'math' : math_constructor_list,
+     'calc' : calc_constructor_list,
+--- a/bin/lo-all-static-libs
++++ b/bin/lo-all-static-libs
+@@ -117,6 +117,7 @@
+      $WORKDIR/UnpackedTarball/libabw/src/lib/.libs/*.a \
+      $WORKDIR/UnpackedTarball/libcdr/src/lib/.libs/*.a \
+      $WORKDIR/UnpackedTarball/libepubgen/src/lib/.libs/*.a \
++     $WORKDIR/UnpackedTarball/libetonyek/src/lib/.libs/libetonyek-0.1.a \
+      $WORKDIR/UnpackedTarball/libexttextcat/src/.libs/*.a \
+      $WORKDIR/UnpackedTarball/libmspub/src/lib/.libs/*.a \
+      $WORKDIR/UnpackedTarball/libmwaw/src/lib/.libs/*.a \

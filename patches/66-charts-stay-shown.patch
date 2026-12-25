@@ -1,0 +1,18 @@
+Charts on slides stay shown when they are pressed twice
+
+Pressing an embedded object twice opens it in a window of its own. The editor has no such window: the chart vanished from
+the slide until something else was pressed.
+
+--- a/sd/source/ui/view/viewshe2.cxx
++++ b/sd/source/ui/view/viewshe2.cxx
+@@ -728,6 +728,10 @@
+ 
+ bool ViewShell::ActivateObject(SdrOle2Obj* pObj, sal_Int32 nVerb)
+ {
++    // A chart or a table of another program would open in a window of its own, which nobody sees. It stays a picture.
++    if (comphelper::LibreOfficeKit::isActive())
++        return false;
++
+     ErrCode aErrCode = ERRCODE_NONE;
+ 
+     SfxErrorContext aEC(ERRCTX_SO_DOVERB, GetFrameWeld(), RID_SO_ERRCTX);

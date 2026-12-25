@@ -1,0 +1,24 @@
+The colours of charts stay when a PowerPoint, Word or Excel file is saved
+
+A part of a chart whose colour is one of the theme's was written with no colour at all. The slices of a pie then all came
+back in the colour of the first one, and a series that has another colour of the theme than its place would give it, lost it.
+
+--- a/oox/source/export/chartexport.cxx
++++ b/oox/source/export/chartexport.cxx
+@@ -3202,9 +3202,13 @@
+     if (aFillStyle == FillStyle_SOLID &&
+             aComplexColor.getType() == model::ColorType::Theme &&
+             aComplexColor.getTransformations().empty()) {
+-        // If we're dealing with a theme color, then we don't want to export the
+-        // explicit value. We want it to remain implicit, as a theme.
+-        return;
++        // The color stays one of the theme, by its name. Without it, the slices of a pie all came back in the color of the first,
++        // and a series that has another color of the theme than its place would give it lost that one.
++        sal_Int16 nClear = 0;
++        if (GetProperty(xPropSet, u"FillTransparence"_ustr))
++            mAny >>= nClear;
++        if (nClear == 0 && sFillTransparenceGradientName.isEmpty() && WriteSchemeColor(u"FillComplexColor"_ustr, xPropSet))
++            return;
+     }
+ 
+     switch( aFillStyle )

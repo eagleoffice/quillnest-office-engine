@@ -1,0 +1,57 @@
+Objects of other programs stay pictures
+
+A file can hold a document or any other file as an object of the program that made it. It is kept, and shown as its
+picture. While DisableActiveContent is on, no program of the device is asked about it, which Windows would do as soon as
+the file is opened, and it is not unpacked or turned into something else. In a sheet of the app only a chart is entered by
+a double tap: anything else would take the keys and commands that are meant for the sheet.
+
+--- a/embeddedobj/source/msole/oleembed.cxx
++++ b/embeddedobj/source/msole/oleembed.cxx
+@@ -830,6 +830,10 @@
+ 
+ void SAL_CALL OleEmbeddedObject::doVerb( sal_Int32 nVerbID )
+ {
++    // An object of another program stays a picture: no program is asked, nothing is unpacked, and nothing is turned into
++    // a document of our own. Saying so with an exception would only bring up another way to open it, or a message.
++    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
++        return;
+     // begin wrapping related part ====================
+     uno::Reference< embed::XEmbeddedObject > xWrappedObject = m_xWrappedObject;
+     if ( xWrappedObject.is() )
+--- a/embeddedobj/source/msole/olepersist.cxx
++++ b/embeddedobj/source/msole/olepersist.cxx
+@@ -44,6 +44,7 @@
+ #include <comphelper/storagehelper.hxx>
+ #include <comphelper/mimeconfighelper.hxx>
+ #include <comphelper/classids.hxx>
++#include <officecfg/Office/Common.hxx>
+ #include <osl/diagnose.h>
+ #include <osl/thread.hxx>
+ #include <rtl/ref.hxx>
+@@ -956,6 +957,11 @@
+ void OleEmbeddedObject::CreateOleComponent_Impl(
+     rtl::Reference<OleComponent> const & pOleComponent )
+ {
++    // On Windows this is the way to the program an object belongs to, already when the file is opened. An object that is
++    // only opened goes on without it, with its picture, as on every other system.
++    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
++        throw embed::UnreachableStateException();
++
+     if ( !m_pOleComponent )
+     {
+         m_pOleComponent = pOleComponent ? pOleComponent : new OleComponent( m_xContext, this );
+--- a/sc/source/ui/view/tabvwshb.cxx
++++ b/sc/source/ui/view/tabvwshb.cxx
+@@ -155,6 +155,12 @@
+ 
+ void ScTabViewShell::ActivateObject(SdrOle2Obj* pObj, sal_Int32 nVerb)
+ {
++    // As in Writer: a chart is worked on in its place. Any other object stays a picture. Inside it the keys and commands
++    // of the sheet would go astray.
++    if (comphelper::LibreOfficeKit::isActive()
++        && !(pObj->GetObjRef().is() && SotExchange::IsChart(SvGlobalName(pObj->GetObjRef()->getClassID()))))
++        return;
++
+     // Do not leave the hint message box on top of the object
+     RemoveHintWindow();
+ 

@@ -1,0 +1,18 @@
+A table under a heading that stays with it, whose first rows fit on the page but for the line below them, was neither split
+nor moved to the next page: its other rows were on no page.
+
+--- a/sw/source/core/layout/tabfrm.cxx
++++ b/sw/source/core/layout/tabfrm.cxx
+@@ -3080,9 +3080,11 @@
+                 if ( !bTryToSplit )
+                     ++nMinNumOfLines;
+ 
++                // The line below the last row needs its place too. Split() counts it: without it here, a table whose first
++                // rows fit but for that line would be neither split nor moved, and its other rows would be on no page.
+                 const SwTwips nBreakLine = aRectFnSet.YInc(
+                         aRectFnSet.GetTop(getFrameArea()),
+-                        aRectFnSet.GetTopMargin(*this) +
++                        aRectFnSet.GetTopMargin(*this) + aRectFnSet.GetBottomMargin(*this) +
+                          lcl_GetHeightOfRows( GetLower(), nMinNumOfLines ) );
+ 
+                 bool bHadFollowFlowLineBeforeSplit = false;

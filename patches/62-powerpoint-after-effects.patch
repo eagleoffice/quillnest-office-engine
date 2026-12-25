@@ -1,0 +1,91 @@
+What follows an effect in a PowerPoint file, such as "dim when the next one comes" or "hide after the animation", is told
+to the slide show, and is written back where PowerPoint looks for it: it became a part of the effect itself.
+
+--- a/oox/source/ppt/commontimenodecontext.cxx
++++ b/oox/source/ppt/commontimenodecontext.cxx
+@@ -439,12 +439,16 @@
+         nInt = xAttribs->getOptionalValueToken( XML_masterRel, 0 );
+         if( nInt )
+         {
+-            // TODO
+             switch(nInt)
+             {
+             case XML_sameClick:
++                aUserData[ u"master-relation"_ustr ] <<= u"sameClick"_ustr;
++                break;
+             case XML_lastClick:
++                aUserData[ u"master-relation"_ustr ] <<= u"lastClick"_ustr;
++                break;
+             case XML_nextClick:
++                aUserData[ u"master-relation"_ustr ] <<= u"nextClick"_ustr;
+                 break;
+             }
+         }
+--- a/sd/source/filter/eppt/pptx-animations.cxx
++++ b/sd/source/filter/eppt/pptx-animations.cxx
+@@ -926,13 +926,19 @@
+     if (fRepeatCount != 0)
+         sRepeatCount = OString::number(static_cast<sal_Int32>(fRepeatCount * 1000.0));
+ 
++    const OUString& rMasterRelation = mpContext->getMasterRelation();
++    const bool bFollows = !rMasterRelation.isEmpty();
++
+     mpFS->startElementNS(XML_p, XML_cTn, XML_id, OString::number(GetNextAnimationNodeId(rXNode)),
+                          XML_dur, sDuration, XML_restart, pRestart, XML_presetID,
+                          sax_fastparser::UseIf(OString::number(nPresetId), bPresetId),
+                          XML_presetClass, pPresetClass, XML_fill, pFill, XML_nodeType, pNodeType,
+                          XML_autoRev, sax_fastparser::UseIf("1", bAutoReverse), XML_presetSubtype,
+                          sax_fastparser::UseIf(OString::number(nPresetSubType), bPresetSubType),
+-                         XML_repeatCount, sRepeatCount);
++                         XML_repeatCount, sRepeatCount, XML_display,
++                         sax_fastparser::UseIf("0", bFollows), XML_masterRel,
++                         sax_fastparser::UseIf(rMasterRelation.toUtf8(), bFollows), XML_afterEffect,
++                         sax_fastparser::UseIf("1", bFollows));
+ 
+     WriteAnimationCondList(mpContext->getBeginCondList(), XML_stCondLst);
+     WriteAnimationCondList(mpContext->getEndCondList(), XML_endCondLst);
+--- a/sd/source/filter/eppt/pptx-animations-nodectx.cxx
++++ b/sd/source/filter/eppt/pptx-animations-nodectx.cxx
+@@ -106,9 +106,11 @@
+     initValid(initChildNodes(), bIsIterateChild);
+ 
+     // Put event triggered Audio time nodes to SubTnLst.
+-    // Add other types of nodes once we find more test cases.
++    // Nodes that follow the effect they belong to go there as well.
+     mbOnSubTnLst = initCondList(getNodeForCondition()->getBegin(), maBeginCondList, bMainSeqChild)
+                    && mxNode->getType() == AnimationNodeType::AUDIO;
++    if (!msMasterRelation.isEmpty())
++        mbOnSubTnLst = true;
+ 
+     initCondList(getNodeForCondition()->getEnd(), maEndCondList, bMainSeqChild);
+ }
+@@ -149,6 +151,10 @@
+         {
+             rProp.Value >>= msEffectPresetSubType;
+         }
++        else if (rProp.Name == "master-relation")
++        {
++            rProp.Value >>= msMasterRelation;
++        }
+     }
+ }
+ 
+--- a/sd/source/filter/eppt/pptx-animations-nodectx.hxx
++++ b/sd/source/filter/eppt/pptx-animations-nodectx.hxx
+@@ -42,6 +42,8 @@
+     sal_Int16 mnEffectPresetClass;
+     OUString msEffectPresetId;
+     OUString msEffectPresetSubType;
++    // When this node follows the effect it belongs to: sameClick, lastClick or nextClick.
++    OUString msMasterRelation;
+ 
+     bool isValidTarget(const css::uno::Any& rTarget);
+ 
+@@ -64,6 +66,7 @@
+     sal_Int16 getEffectPresetClass() const { return mnEffectPresetClass; }
+     const OUString& getEffectPresetId() const { return msEffectPresetId; }
+     const OUString& getEffectPresetSubType() const { return msEffectPresetSubType; }
++    const OUString& getMasterRelation() const { return msMasterRelation; }
+     bool isValid() const { return mbValid; }
+     bool isOnSubTnLst() const { return mbOnSubTnLst; }
+     const std::vector<NodeContextPtr>& getChildNodes() const { return maChildNodes; };

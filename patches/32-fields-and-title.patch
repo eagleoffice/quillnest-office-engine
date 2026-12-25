@@ -1,0 +1,94 @@
+Fields to fill in and the title of a document can be changed.
+
+The Docs door looked for the field at the caret among the values of the cursor, where it is not, so the panel for these fields never
+found one. It now asks Writer itself, also when the field was just put in and its words are selected from just before it. "field" and
+"note", which nobody asked for and which were not there either, are gone.
+
+The title of a document can be set through the door too. It is a value of the office's own kind, not a function.
+
+--- a/sw/source/uibase/quillnest/reach.cxx
++++ b/sw/source/uibase/quillnest/reach.cxx
+@@ -14,8 +14,14 @@
+ #include <IDocumentContentOperations.hxx>
+ #include <doc.hxx>
+ #include <docsh.hxx>
++#include <formatcontentcontrol.hxx>
++#include <hintids.hxx>
+ #include <ndtxt.hxx>
+ #include <pam.hxx>
++#include <textcontentcontrol.hxx>
++#include <txatbase.hxx>
++#include <unocontentcontrol.hxx>
++#include <unoport.hxx>
+ #include <unotextrange.hxx>
+ #include <unotxdoc.hxx>
+ #include <view.hxx>
+@@ -73,6 +79,24 @@
+     return Thing(xCursor->getPropertyValue(rName), uno::UNO_QUERY);
+ }
+ 
++/// The field to fill in that the caret stands in. A cursor has no value for it.
++Thing control(const Desk& rDesk)
++{
++    SwWrtShell& rShell = rDesk.rView.GetWrtShell();
++    SwTextContentControl* pFound = rShell.CursorInsideContentControl();
++    if (!pFound && rShell.HasSelection())
++    {
++        // Right after it was put in, all of its words are selected, from just before it.
++        const SwPosition& rStart = *rShell.GetCursor()->Start();
++        if (const SwTextNode* pNode = rStart.GetNode().GetTextNode())
++            pFound = static_txtattr_cast<SwTextContentControl*>(
++                pNode->GetTextAttrAt(rStart.GetContentIndex(), RES_TXTATR_CONTENTCONTROL, sw::GetTextAttrMode::Default));
++    }
++    if (!pFound)
++        return Thing();
++    return cppu::getXWeak(SwXContentControl::CreateXContentControl(*pFound->GetContentControl().GetContentControl(), nullptr).get());
++}
++
+ Thing named(const uno::Reference<container::XNameAccess>& xAll, const OUString& rName)
+ {
+     return xAll->hasByName(rName) ? Thing(xAll->getByName(rName), uno::UNO_QUERY) : Thing();
+@@ -143,7 +167,15 @@
+             aWith.push_back(free(rValue));
+     uno::Sequence<sal_Int16> aOutPlaces;
+     uno::Sequence<uno::Any> aOut;
+-    return open(xThing)->invoke(rStep.needed("call"), comphelper::containerToSequence(aWith), aOutPlaces, aOut);
++    const uno::Reference<script::XInvocation> xOpen = open(xThing);
++    const OUString aCall = rStep.needed("call");
++    // What the office defines as a value of its own, such as the title of a document, is no function there.
++    if (OUString aValue; aWith.size() == 1 && !xOpen->hasMethod(aCall) && aCall.startsWith("set", &aValue) && xOpen->hasProperty(aValue))
++    {
++        xOpen->setValue(aValue, aWith.front());
++        return {};
++    }
++    return xOpen->invoke(aCall, comphelper::containerToSequence(aWith), aOutPlaces, aOut);
+ }
+ 
+ uno::Reference<beans::XPropertySet> values(const Desk& rDesk, const Question& rAsk)
+@@ -418,7 +450,7 @@
+ /**
+  * "on": words (the selection, or the paragraph at the caret), text (with the place from "find"), page (with "item" a page style, else the
+  * one at the caret), style (with "family" and "item"), table, cells (selected, or "cell"), rows (all, or "nr"), columns, shape, section,
+- * field, control, index (at the caret or "nr"), document, settings, view, properties, footnotes, endnotes, lines, headings,
++ * control, index (at the caret or "nr"), document, settings, view, properties, footnotes, endnotes, lines, headings,
+  * inner (the document within a chart or formula). "then" goes on from there: a list of "take" or "call" with "with".
+  */
+ uno::Reference<uno::XInterface> Desk::target(const Question& rAsk) const
+@@ -478,16 +510,8 @@
+         xThing = found(rAsk.has("item") ? named(xModel->getTextSections(), rAsk.text("item")) : around(*this, u"TextSection"_ustr), "section");
+     else if (aOn == "bookmark")
+         xThing = found(named(xModel->getBookmarks(), rAsk.needed("item")), "bookmark");
+-    else if (aOn == "field")
+-        xThing = found(around(*this, u"TextField"_ustr), "field");
+-    else if (aOn == "note")
+-    {
+-        xThing = around(*this, u"Footnote"_ustr);
+-        if (!xThing)
+-            xThing = found(around(*this, u"Endnote"_ustr), "note");
+-    }
+     else if (aOn == "control")
+-        xThing = found(around(*this, u"ContentControl"_ustr), "control");
++        xThing = found(control(*this), "control");
+     else if (aOn == "index")
+         xThing = found(index(*this, rAsk), "index");
+     else if (aOn == "document")

@@ -1,0 +1,10 @@
+--with-distro=LibreOfficeAndroidAarch64
+--with-android-ndk=<Android SDK>/ndk/28.2.13676358
+--with-android-sdk=<Android SDK>
+--with-android-api-level=26
+--disable-debug
+--enable-release-build
+--without-doxygen
+--enable-ccache
+--with-parallelism=4
+--without-junit

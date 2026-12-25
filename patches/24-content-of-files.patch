@@ -1,0 +1,126 @@
+Charts, formulas and documents inside a file are its content
+
+The setting DisableActiveContent, which we keep on, also refuses the charts and formulas of every document: they are not
+drawn, and saving as DOCX crashes on them. Here it refuses only what a file points to outside itself, objects of other
+programs are kept as their picture, and links, DDE and updates stay off.
+
+--- a/embeddedobj/source/commonembedding/embedobj.cxx
++++ b/embeddedobj/source/commonembedding/embedobj.cxx
+@@ -670,7 +670,8 @@
+ 
+ void SAL_CALL OCommonEmbeddedObject::changeState( sal_Int32 nNewState )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get()
++    // Charts, formulas and documents inside the file are its content. What it only points to is not fetched.
++    if ( m_bIsLinkURL && officecfg::Office::Common::Security::Scripting::DisableActiveContent::get()
+         && nNewState != embed::EmbedStates::LOADED )
+         throw embed::UnreachableStateException();
+     ::osl::ResettableMutexGuard aGuard( m_aMutex );
+--- a/embeddedobj/source/commonembedding/xfactory.cxx
++++ b/embeddedobj/source/commonembedding/xfactory.cxx
+@@ -43,8 +43,6 @@
+                                                                     const uno::Sequence< beans::PropertyValue >& aMediaDescr,
+                                                                     const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active embedded content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             static_cast< ::cppu::OWeakObject* >(this),
+@@ -122,8 +120,6 @@
+         const uno::Sequence< beans::PropertyValue >& aMediaDescr,
+         const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active embedded content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             static_cast< ::cppu::OWeakObject* >(this),
+@@ -175,8 +171,6 @@
+                                             const OUString& sEntName,
+                                             const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active embedded content is disabled!"_ustr);
+     uno::Reference< uno::XInterface > xResult;
+ 
+     if ( !xStorage.is() )
+@@ -220,8 +214,6 @@
+             const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+     // the initialization is completely controlled by user
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active embedded content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             uno::Reference< uno::XInterface >( static_cast< ::cppu::OWeakObject* >(this) ),
+@@ -395,8 +387,6 @@
+             const uno::Sequence< beans::PropertyValue >& /*lArguments*/,
+             const uno::Sequence< beans::PropertyValue >& /*lObjArgs*/ )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active embedded content is disabled!"_ustr);
+     uno::Sequence< beans::NamedValue > aObject = m_aConfigHelper.GetObjectPropsByClassID( aClassID );
+     if ( !aObject.hasElements() )
+         throw io::IOException(); // unexpected mimetype of the storage
+--- a/embeddedobj/source/general/xcreator.cxx
++++ b/embeddedobj/source/general/xcreator.cxx
+@@ -46,8 +46,6 @@
+                                             const OUString& sEntName,
+                                             const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active OLE content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             static_cast< ::cppu::OWeakObject* >(this),
+@@ -167,10 +165,7 @@
+             aEmbedFactory = m_aConfigHelper.GetFactoryNameByMediaType(MIMETYPE_VND_SUN_XML_BASE);
+     }
+ 
+-    if ( !aEmbedFactory.isEmpty()
+-         // when active OLE content is disabled, ignore aEmbedFactory and force
+-         // the embedded object to be an ODummyEmbeddedObject
+-         && !officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
++    if ( !aEmbedFactory.isEmpty() )
+     {
+         uno::Reference< uno::XInterface > xFact = m_xContext->getServiceManager()->createInstanceWithContext(aEmbedFactory, m_xContext);
+ 
+@@ -244,8 +239,6 @@
+         const uno::Sequence< beans::PropertyValue >& aMediaDescr,
+         const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active OLE content is disabled!"_ustr);
+     // TODO: use lObjArgs
+ 
+     if ( !xStorage.is() )
+@@ -307,8 +300,6 @@
+         const uno::Sequence< beans::PropertyValue >& aArgs,
+         const uno::Sequence< beans::PropertyValue >& aObjectArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active OLE content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             static_cast< ::cppu::OWeakObject* >(this),
+--- a/embeddedobj/source/msole/xolefactory.cxx
++++ b/embeddedobj/source/msole/xolefactory.cxx
+@@ -44,8 +44,6 @@
+                                                                     const uno::Sequence< beans::PropertyValue >& aMedDescr,
+                                                                     const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active OLE content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             static_cast< ::cppu::OWeakObject* >(this),
+@@ -106,8 +104,6 @@
+         const uno::Sequence< beans::PropertyValue >& aMediaDescr,
+         const uno::Sequence< beans::PropertyValue >& lObjArgs )
+ {
+-    if ( officecfg::Office::Common::Security::Scripting::DisableActiveContent::get() )
+-        throw lang::NoSupportException(u"Active OLE content is disabled!"_ustr);
+     if ( !xStorage.is() )
+         throw lang::IllegalArgumentException( u"No parent storage is provided!"_ustr,
+                                             static_cast< ::cppu::OWeakObject* >(this),

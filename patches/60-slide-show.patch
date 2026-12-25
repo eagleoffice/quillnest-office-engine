@@ -1,0 +1,234 @@
+The description of a slide show leaves nothing out that it needs: when each part of a text starts, the sounds and
+the commands to films, how a film is played, notes with their line breaks and without the words of an empty field,
+and hidden slides in full.
+
+--- a/sd/source/ui/unoidl/unomodel.cxx
++++ b/sd/source/ui/unoidl/unomodel.cxx
+@@ -49,9 +49,12 @@
+ #include <com/sun/star/animations/XAnimateMotion.hpp>
+ #include <com/sun/star/animations/XAnimateColor.hpp>
+ #include <com/sun/star/animations/XAnimateTransform.hpp>
++#include <com/sun/star/animations/XAudio.hpp>
++#include <com/sun/star/animations/XCommand.hpp>
+ #include <com/sun/star/animations/XIterateContainer.hpp>
+ #include <com/sun/star/animations/XTimeContainer.hpp>
+ #include <com/sun/star/animations/XTransitionFilter.hpp>
++#include <com/sun/star/presentation/EffectCommands.hpp>
+ #include <com/sun/star/presentation/EffectNodeType.hpp>
+ #include <com/sun/star/presentation/EffectPresetClass.hpp>
+ #include <com/sun/star/presentation/ParagraphTarget.hpp>
+@@ -61,7 +64,10 @@
+ 
+ #include <com/sun/star/embed/Aspects.hpp>
+ 
++#include <config_features.h>
++
+ #include <animations/animationnodehelper.hxx>
++#include <avmedia/mediaitem.hxx>
+ 
+ #include <officecfg/Office/Common.hxx>
+ #include <officecfg/Office/Impress.hxx>
+@@ -118,6 +124,7 @@
+ #include <unotools/datetime.hxx>
+ #include <sax/tools/converter.hxx>
+ #include <xmloff/autolayout.hxx>
++#include <xmloff/SoundReference.hxx>
+ #include <xmloff/xmltoken.hxx>
+ #include <rtl/math.hxx>
+ #include <tools/helpers.hxx>
+@@ -598,6 +605,10 @@
+ 
+     void exportAnimate(const Reference<XAnimate>& xAnimate);
+ 
++    // Quillnest: sounds and commands to media, which the official engine leaves out.
++    void exportAudio(const Reference<XAudio>& xAudio);
++    void exportCommand(const Reference<XCommand>& xCommand);
++
+     void convertValue(XMLTokenEnum eAttributeName, OStringBuffer& sTmp, const Any& rValue) const;
+     void convertTiming(OStringBuffer& sTmp, const Any& rValue);
+ 
+@@ -1056,12 +1067,14 @@
+             break;
+             case AnimationNodeType::AUDIO:
+             {
+-                SAL_WARN("sd", "AnimationsExporter::exportNode(): Audio Node not supported.");
++                Reference<XAudio> xAudio(xNode, UNO_QUERY_THROW);
++                exportAudio(xAudio);
+             }
+             break;
+             case AnimationNodeType::COMMAND:
+             {
+-                SAL_WARN("sd", "AnimationsExporter::exportNode(): Command Node not supported.");
++                Reference<XCommand> xCommand(xNode, UNO_QUERY_THROW);
++                exportCommand(xCommand);
+             }
+             break;
+             default:
+@@ -1369,8 +1382,9 @@
+             double fTemp = xIter->getIterateInterval();
+             if (fTemp != 0)
+             {
+-                OUStringBuffer buf;
+-                ::sax::Converter::convertDuration(buf, fTemp / (24 * 60 * 60));
++                // Quillnest: the value itself, in the form of the other times. It was always empty.
++                sTmp.append(fTemp);
++                sTmp.append('s');
+                 mrWriter.put("iterateInterval", sTmp.makeStringAndClear());
+             }
+         }
+@@ -1392,6 +1406,75 @@
+     }
+ }
+ 
++void AnimationsExporter::exportAudio(const Reference<XAudio>& xAudio)
++{
++    // The source is the address of a sound, or the shape of a sound or film on the slide.
++    const Any aSource(xAudio->getSource());
++    const OUString sURL(xmloff::getSoundURL(aSource));
++    if (!sURL.isEmpty())
++    {
++        mrWriter.put("source", sURL);
++    }
++    else
++    {
++        Reference<drawing::XShape> xShape(aSource, UNO_QUERY);
++        if (xShape.is())
++        {
++            OStringBuffer sTmp;
++            anim::convertTarget(sTmp, Any(xShape));
++            mrWriter.put("targetElement", sTmp.makeStringAndClear());
++        }
++    }
++    mrWriter.put("volume", xAudio->getVolume());
++    if (xAudio->getHideDuringShow())
++        mrWriter.put("hideDuringShow", true);
++    if (xAudio->getNarration())
++        mrWriter.put("narration", true);
++}
++
++void AnimationsExporter::exportCommand(const Reference<XCommand>& xCommand)
++{
++    const Any aTarget(xCommand->getTarget());
++    if (aTarget.hasValue())
++    {
++        OStringBuffer sTmp;
++        anim::convertTarget(sTmp, aTarget);
++        mrWriter.put("targetElement", sTmp.makeStringAndClear());
++    }
++
++    std::string_view sCommand;
++    switch (xCommand->getCommand())
++    {
++        case EffectCommands::VERB: sCommand = "verb"; break;
++        case EffectCommands::PLAY: sCommand = "play"; break;
++        case EffectCommands::TOGGLEPAUSE: sCommand = "toggle-pause"; break;
++        case EffectCommands::STOP: sCommand = "stop"; break;
++        case EffectCommands::STOPAUDIO: sCommand = "stop-audio"; break;
++        default: sCommand = "custom"; break;
++    }
++    mrWriter.put("command", sCommand);
++
++    Sequence<NamedValue> aParameters;
++    if (xCommand->getParameter() >>= aParameters)
++    {
++        for (const NamedValue& rParameter : aParameters)
++        {
++            double fValue = 0.0;
++            sal_Int32 nValue = 0;
++            // The time is read from the file as a text or as a number.
++            OUString sValue;
++            if (rParameter.Name == "MediaTime")
++            {
++                if (!(rParameter.Value >>= fValue) && (rParameter.Value >>= sValue))
++                    fValue = sValue.toDouble();
++                mrWriter.put("mediaTime", fValue);
++            }
++            else if (rParameter.Name == "Verb" && (rParameter.Value >>= nValue))
++                mrWriter.put("verb", nValue);
++        }
++    }
++}
++
+ void AnimationsExporter::exportAnimate(const Reference<XAnimate>& xAnimate)
+ {
+     try
+@@ -4745,18 +4828,11 @@
+             bool bIsVisible = true; // default visible
+             pSlide->getPropertyValue("Visible") >>= bIsVisible;
+ 
+-            if (!bIsVisible)
+-            {
+-                auto aSlideNode = aJsonWriter.startStruct();
+-                std::string sSlideHash = GetInterfaceHash(cppu::getXWeak(pSlide));
+-                aJsonWriter.put("hash", sSlideHash);
+-                aJsonWriter.put("index", i);
+-                aJsonWriter.put("hidden", true);
+-                aJsonWriter.put("uniqueID", pPage->GetUniqueID());
+-            }
+-            else
++            // Quillnest: a hidden slide is described in full, because the speaker can still go to it.
+             {
+                 auto aSlideNode = aJsonWriter.startStruct();
++                if (!bIsVisible)
++                    aJsonWriter.put("hidden", true);
+                 std::string sSlideHash = GetInterfaceHash(cppu::getXWeak(pSlide));
+                 aJsonWriter.put("hash", sSlideHash);
+                 aJsonWriter.put("index", i);
+@@ -4804,7 +4880,8 @@
+                         }
+                     }
+ 
+-                    if (pNotes)
++                    // Quillnest: not the "Click to add Notes" of an empty field.
++                    if (pNotes && !pNotes->IsEmptyPresObj())
+                     {
+                         OUStringBuffer strNotes;
+                         OutlinerParaObject* pPara = pNotes->GetOutlinerParaObject();
+@@ -4813,6 +4890,8 @@
+                             const EditTextObject& rText = pPara->GetTextObject();
+                             for (sal_Int32 nNote = 0; nNote < rText.GetParagraphCount(); nNote++)
+                             {
++                                if (nNote > 0)
++                                    strNotes.append(u'\n');
+                                 strNotes.append(rText.GetText(nNote));
+                             }
+                             aJsonWriter.put("notes", strNotes.makeStringAndClear());
+@@ -4866,6 +4945,22 @@
+                             auto aRectangle = o3tl::convert(rRectangle, o3tl::Length::mm100, o3tl::Length::twip);
+                             aJsonWriter.put("id", reinterpret_cast<sal_uInt64>(pMediaObject));
+                             aJsonWriter.put("url", pMediaObject->getTempURL());
++                            // Quillnest: what the animations call it, and how it is to be played.
++                            {
++                                OStringBuffer sHash;
++                                anim::convertTarget(
++                                    sHash, uno::Any(uno::Reference<drawing::XShape>(
++                                               pMediaObject->getUnoShape())));
++                                aJsonWriter.put("hash", sHash.makeStringAndClear());
++#if HAVE_FEATURE_AVMEDIA
++                                ::avmedia::MediaItem const& rItem = pMediaObject->getMediaProperties();
++                                aJsonWriter.put("source", rItem.getURL());
++                                aJsonWriter.put("mimeType", rItem.getMimeType());
++                                aJsonWriter.put("loop", rItem.isLoop());
++                                aJsonWriter.put("mute", rItem.isMute());
++                                aJsonWriter.put("volume", static_cast<sal_Int32>(rItem.getVolumeDB()));
++#endif
++                            }
+                             aJsonWriter.put("x", aRectangle.Left());
+                             aJsonWriter.put("y", aRectangle.Top());
+                             aJsonWriter.put("width", aRectangle.GetWidth());
+@@ -4959,6 +5054,15 @@
+                     }
+                 }
+ 
++                // Quillnest: the sound of the change of slides.
++                if (pPage->IsStopSound())
++                    aJsonWriter.put("transitionStopsSound", true);
++                else if (pPage->IsSoundOn() && !pPage->GetSoundFile().isEmpty())
++                {
++                    aJsonWriter.put("transitionSound", pPage->GetSoundFile());
++                    aJsonWriter.put("transitionSoundLoops", pPage->IsLoopSound());
++                }
++
+                 sal_Int32 nChange(0);
+                 if( pSlide->getPropertySetInfo()->hasPropertyByName( "Change" ) &&
+                         (pSlide->getPropertyValue( "Change" ) >>= nChange ) && nChange == 1 )

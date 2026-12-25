@@ -1,0 +1,494 @@
+Numbers, dates and times in files of Excel look the way Excel shows them: the General format has at most 11
+characters, a decimal point of the format stays, y and yyy are years, a and p stay as they are written, days 0 to 59
+are those of Excel, seconds are rounded. Only files of Excel switch this on.
+
+--- a/include/svl/nfengine.hxx
++++ b/include/svl/nfengine.hxx
+@@ -145,6 +145,12 @@
+ 
+     sal_uInt16 ExpandTwoDigitYear(sal_uInt16 nYear) const;
+ 
++    /** Whether numbers are shown the way Microsoft Excel shows them. Set for
++        documents that come from Excel, where the same format code gives a
++        slightly different text. */
++    bool IsExcelNumbers() const { return bExcelNumbers; }
++    void SetExcelNumbers(bool bSet) { bExcelNumbers = bSet; }
++
+ private:
+     friend class SvNFEngine;
+     friend class SvNFFormatData;
+@@ -169,6 +175,7 @@
+     OUString aDateSep;
+ 
+     NfEvalDateFormat eEvalDateFormat; // DateFormat evaluation
++    bool bExcelNumbers = false; // show numbers the way Excel does
+ };
+ 
+ class SVL_DLLPUBLIC SvNFFormatData
+--- a/include/svl/numformat.hxx
++++ b/include/svl/numformat.hxx
+@@ -65,6 +65,9 @@
+     void ChangeNullDate(sal_uInt16 nDay, sal_uInt16 nMonth, sal_Int16 nYear);
+     /// Change standard precision
+     void ChangeStandardPrec(short nPrec);
++
++    /// Show numbers the way Microsoft Excel does, see SvNFLanguageData.
++    void SetExcelNumbers(bool bSet);
+     /// Set zero value suppression
+     void SetNoZero(bool bNZ);
+ 
+--- a/svl/source/numbers/zforlist.cxx
++++ b/svl/source/numbers/zforlist.cxx
+@@ -318,6 +318,7 @@
+     , aThousandSep(rOther.aThousandSep)
+     , aDateSep(rOther.aDateSep)
+     , eEvalDateFormat(rOther.eEvalDateFormat)
++    , bExcelNumbers(rOther.bExcelNumbers)
+ {
+     xCharClass.changeLocale(xContext, aLanguageTag);
+     xLocaleData.init(aLanguageTag);
+@@ -561,6 +562,12 @@
+     m_aCurrentLanguage.ChangeStandardPrec(nPrec);
+ }
+ 
++void SvNumberFormatter::SetExcelNumbers(bool bSet)
++{
++    ::osl::MutexGuard aGuard( GetInstanceMutex() );
++    m_aCurrentLanguage.SetExcelNumbers(bSet);
++}
++
+ void SvNumberFormatter::SetNoZero(bool bNZ)
+ {
+     ::osl::MutexGuard aGuard( GetInstanceMutex() );
+--- a/svl/source/numbers/zforscan.hxx
++++ b/svl/source/numbers/zforscan.hxx
+@@ -271,6 +271,9 @@
+     // if 0 at strArray[i] is of S,00 or SS,00 or SS"any"00 in ScanType() or FinalScan()
+     bool Is100SecZero( sal_uInt16 i, bool bHadDecSep ) const;
+ 
++    /// Length of a year written with one or three letters, 0 for anything else.
++    sal_Int32 ImpOddYearLength( std::u16string_view rStr, size_t nPos ) const;
++
+     short Next_Symbol(const OUString& rStr,
+                       sal_Int32& nPos,
+                       OUString& sSymbol) const; // Next Symbol
+--- a/svl/source/numbers/zforscan.cxx
++++ b/svl/source/numbers/zforscan.cxx
+@@ -760,6 +760,21 @@
+ 
+ }
+ 
++sal_Int32 ImpSvNumberformatScan::ImpOddYearLength( std::u16string_view rStr, size_t nPos ) const
++{
++    if (sKeyword[NF_KEY_YY] != "YY")
++        return 0;
++    size_t nEnd = nPos;
++    while (nEnd < rStr.size() && (rStr[nEnd] == 'y' || rStr[nEnd] == 'Y'))
++        ++nEnd;
++    if (nEnd - nPos == 3)
++        return 3;
++    // One alone, and not the start of a word such as the color YELLOW.
++    if (nEnd - nPos == 1 && (nEnd == rStr.size() || !rtl::isAsciiAlpha( rStr[nEnd])))
++        return 1;
++    return 0;
++}
++
+ short ImpSvNumberformatScan::Next_Symbol( const OUString& rStr,
+                                           sal_Int32& nPos,
+                                           OUString& sSymbol ) const
+@@ -855,6 +870,14 @@
+                     sSymbolBuffer.append(OUStringChar(cToken));
+                     eState = SsStop;
+                 }
++                else if ( const sal_Int32 nYears = ImpOddYearLength( rStr, nPos-1 ) )
++                {
++                    // Excel reads a lone y as yy, and yyy as yyyy.
++                    eType = nYears == 1 ? NF_KEY_YY : NF_KEY_YYYY;
++                    sSymbolBuffer = sKeyword[eType];
++                    nPos += nYears - 1;
++                    eState = SsStop;
++                }
+                 else if ( pChrCls->isLetter( rStr, nPos-1 ) )
+                 {
+                     bool bFoundEnglish = false;
+@@ -2673,7 +2696,9 @@
+             case NF_KEY_AMPM:                       // AM/PM
+             case NF_KEY_AP:                         // A/P
+                 bExp = true;                        // Abuse for A/P
+-                sStrArray[i] = sKeyword[nTypeArray[i]]; // tTtT -> TTTT
++                // Excel shows a and p as the format has them, large or small.
++                if (nTypeArray[i] != NF_KEY_AP || !mrCurrentLanguageData.IsExcelNumbers())
++                    sStrArray[i] = sKeyword[nTypeArray[i]]; // tTtT -> TTTT
+                 nPos = nPos + sStrArray[i].getLength();
+                 i++;
+                 break;
+@@ -2802,7 +2827,9 @@
+             case NF_KEY_AP:                         // A/P
+                 bTimePart = true;
+                 bExp = true;                        // Abuse for A/P
+-                sStrArray[i] = sKeyword[nTypeArray[i]]; // tTtT -> TTTT
++                // Excel shows a and p as the format has them, large or small.
++                if (nTypeArray[i] != NF_KEY_AP || !mrCurrentLanguageData.IsExcelNumbers())
++                    sStrArray[i] = sKeyword[nTypeArray[i]]; // tTtT -> TTTT
+                 nPos = nPos + sStrArray[i].getLength();
+                 i++;
+                 break;
+--- a/svl/source/numbers/zformat.cxx
++++ b/svl/source/numbers/zformat.cxx
+@@ -2038,6 +2038,32 @@
+     return aTmp.makeStringAndClear();
+ }
+ 
++namespace {
++
++/** The text Excel shows for a number in the General format: at most 11
++    characters without the sign, and an exponent where that would lose the size
++    of the number. */
++OUString lcl_GetExcelGeneral(double fNumber, sal_Unicode cDecSep)
++{
++    constexpr sal_Int32 nMaxLen = 11;
++    if (fNumber == 0.0)
++        return u"0"_ustr;
++    const double fAbs = fabs(fNumber);
++    const int nExp = static_cast<int>(floor(log10(fAbs)));
++    OUString aText;
++    if (nExp >= -4 && nExp <= -1)
++        aText = ::rtl::math::doubleToUString(fAbs, rtl_math_StringFormat_F, 9, cDecSep, true);
++    else if (nExp >= 0 && nExp <= 10)
++        aText = ::rtl::math::doubleToUString(fAbs, rtl_math_StringFormat_F, std::max(9 - nExp, 0), cDecSep, true);
++    else if (nExp >= -9 && nExp < 0)
++        aText = ::rtl::math::doubleToUString(fAbs, rtl_math_StringFormat_F, 12, cDecSep, true);
++    if (aText.isEmpty() || aText.getLength() > nMaxLen)
++        aText = ::rtl::math::doubleToUString(fAbs, rtl_math_StringFormat_E2, 5, cDecSep, true);
++    return fNumber < 0.0 ? "-" + aText : aText;
++}
++
++}
++
+ void SvNumberformat::ImpGetOutputStandard(double& fNumber, OUStringBuffer& rOutString,
+                                           const NativeNumberWrapper& rNatNum,
+                                           const SvNFLanguageData& rCurrentLang) const
+@@ -2053,6 +2079,12 @@
+ {
+     sal_uInt16 nStandardPrec = rCurrentLang.GetStandardPrec();
+ 
++    if ( rCurrentLang.IsExcelNumbers() && nStandardPrec == SvNumberFormatter::UNLIMITED_PRECISION )
++    {
++        ImpGetOutputStdToPrecision(fNumber, rOutString, nStandardPrec, rNatNum, rCurrentLang);
++        return;
++    }
++
+     if ( fabs(fNumber) > EXP_ABS_UPPER_BOUND )
+     {
+         nStandardPrec = ::std::min(nStandardPrec, static_cast<sal_uInt16>(14)); // limits to 14 decimals
+@@ -2122,6 +2154,13 @@
+                                                 const NativeNumberWrapper& rNatNum,
+                                                 const SvNFLanguageData& rCurrentLang) const
+ {
++    if (rCurrentLang.IsExcelNumbers() && nPrecision == SvNumberFormatter::UNLIMITED_PRECISION)
++    {
++        rOutString = ::impTransliterate(lcl_GetExcelGeneral(rNumber, rCurrentLang.GetNumDecimalSep()[0]),
++                                        NumFor[0].GetNatNum(), rNatNum);
++        return;
++    }
++
+     // Make sure the precision doesn't go over the maximum allowable precision.
+     nPrecision = ::std::min(UPPER_PRECISION, nPrecision);
+ 
+@@ -2433,6 +2472,15 @@
+     {
+         return false;
+     }
++    if (rCurrentLang.IsExcelNumbers())
++    {
++        const OUString aText = lcl_GetExcelGeneral(fNumber, rCurrentLang.GetNumDecimalSep()[0]);
++        if (aText.getLength() <= nCharCount)
++        {
++            rOutString = aText;
++            return true;
++        }
++    }
+     double fTestNum = fNumber;
+     bool bSign = std::signbit(fTestNum);
+     if (bSign)
+@@ -2540,7 +2588,8 @@
+         switch (eType)
+         {
+         case SvNumFormatType::NUMBER: // Standard number format
+-            if (rCurrentLang.GetStandardPrec() == SvNumberFormatter::UNLIMITED_PRECISION)
++            if (rCurrentLang.GetStandardPrec() == SvNumberFormatter::UNLIMITED_PRECISION
++                && !rCurrentLang.IsExcelNumbers())
+             {
+                 if (std::signbit(fNumber))
+                 {
+@@ -3120,6 +3169,15 @@
+     return static_cast<sal_uInt16>(nFractionDecimals);
+ }
+ 
++/// Whether a format shows seconds.
++static bool lcl_hasSeconds( const ImpSvNumberformatInfo& rInfo, sal_uInt16 nCnt )
++{
++    for (sal_uInt16 i = 0; i < nCnt; ++i)
++        if (rInfo.nTypeArray[i] == NF_KEY_S || rInfo.nTypeArray[i] == NF_KEY_SS)
++            return true;
++    return false;
++}
++
+ bool SvNumberformat::ImpGetTimeOutput(double fNumber,
+                                       sal_uInt16 nIx,
+                                       bool bStarFlag,
+@@ -3162,7 +3220,14 @@
+     {
+         sal_uInt16 nCHour, nCMinute, nCSecond;
+         double fFractionOfSecond;
+-        tools::Time::GetClock( fNumberOrig, nCHour, nCMinute, nCSecond, fFractionOfSecond, nCntPost);
++        double fClock = fNumberOrig;
++        if (rCurrentLang.IsExcelNumbers() && !bInputLine && nCntPost == 0
++            && lcl_hasSeconds( rInfo, NumFor[nIx].GetCount() ))
++        {
++            // Excel rounds to the second it shows.
++            fClock = ::rtl::math::round( fClock * 86400.0 ) / 86400.0;
++        }
++        tools::Time::GetClock( fClock, nCHour, nCMinute, nCSecond, fFractionOfSecond, nCntPost);
+         nHour = nCHour;
+         nMin = nCMinute;
+         nSec = nCSecond;
+@@ -3291,7 +3356,12 @@
+             break;
+         }
+         case NF_KEY_AP:                 // A/P
+-            if (cAmPm == 'a')
++            if (rCurrentLang.IsExcelNumbers() && rInfo.sStrArray[i].getLength() == 3)
++            {
++                // Excel keeps the letters as the format has them.
++                sBuff.append(rInfo.sStrArray[i][cAmPm == 'a' ? 0 : 2]);
++            }
++            else if (cAmPm == 'a')
+             {
+                 sBuff.append('a');
+             }
+@@ -3740,6 +3810,31 @@
+ 
+ /* XXX: if needed this could be stripped from rEpochStart and diff adding and
+  * moved to tools' DateTime to be reused elsewhere. */
++/** Excel counts its days from 1 January 1900 as day 1 and believes in a 29
++    February 1900, so its first 59 days are one later than ours. Its day 0,
++    which an empty cell with a date format shows, is the 0 January 1900.
++    @return the days to add for the calendar: 2 for day 0, 1 for days 1 to 59,
++            0 for all others. */
++static int lcl_getExcelEarlyDays( const SvNFLanguageData& rCurrentLang, double fNumber )
++{
++    if (!rCurrentLang.IsExcelNumbers() || fNumber < 0.0 || fNumber >= 60.0
++        || rCurrentLang.GetNullDate() != Date( 30, 12, 1899))
++        return 0;
++    return fNumber < 1.0 ? 2 : 1;
++}
++
++/// The name of the weekday, which is right without the days added above.
++static OUString lcl_getWeekday( CalendarWrapper& rCal, sal_Int32 nCode, sal_Int16 nNatNum, int nEarly )
++{
++    if (!nEarly)
++        return rCal.getDisplayString( nCode, nNatNum );
++    const double fDateTime = rCal.getLocalDateTime();
++    rCal.setLocalDateTime( fDateTime - nEarly );
++    const OUString aName = rCal.getDisplayString( nCode, nNatNum );
++    rCal.setLocalDateTime( fDateTime );
++    return aName;
++}
++
+ static bool lcl_getValidDate( const DateTime& rNullDate, const DateTime& rEpochStart, double& fNumber )
+ {
+     static const DateTime aCE( Date(1,1,1));
+@@ -3767,6 +3862,8 @@
+     bool bRes = false;
+ 
+     CalendarWrapper& rCal = *rCurrentLang.GetCalendar();
++    const int nEarly = lcl_getExcelEarlyDays( rCurrentLang, fNumber );
++    fNumber += nEarly;
+     if (!lcl_getValidDate( DateTime( rCurrentLang.GetNullDate() ), rCal.getEpochStart(), fNumber))
+     {
+         sBuff = ImpSvNumberformatScan::sErrStr;
+@@ -3878,7 +3975,7 @@
+             sBuff.append(rCal.getDisplayString( CalendarDisplayCode::LONG_QUARTER, nNatNum ));
+             break;
+         case NF_KEY_D:                  // D
+-            aStr = rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY, nNatNum );
++            aStr = nEarly == 2 ? u"0"_ustr : rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY, nNatNum );
+             // NatNum12: support variants of preposition, suffixation or article
+             if ( bUseSpellout )
+             {
+@@ -3887,14 +3984,14 @@
+             sBuff.append(aStr);
+             break;
+         case NF_KEY_DD:                 // DD
+-            sBuff.append(rCal.getDisplayString( CalendarDisplayCode::LONG_DAY, nNatNum ));
++            sBuff.append(nEarly == 2 ? u"00"_ustr : rCal.getDisplayString( CalendarDisplayCode::LONG_DAY, nNatNum ));
+             break;
+         case NF_KEY_DDD:                // DDD
+             if ( bOtherCalendar )
+             {
+                 SwitchToGregorianCalendar( rCurrentLang, aOrgCalendar, fOrgDateTime, *rCurrentLang.GetCalendar() );
+             }
+-            aStr = rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY_NAME, nNatNum );
++            aStr = lcl_getWeekday( rCal, CalendarDisplayCode::SHORT_DAY_NAME, nNatNum, nEarly );
+             // NatNum12: support at least capitalize, upper, lower, title
+             if ( bUseSpellout )
+             {
+@@ -3911,7 +4008,7 @@
+             {
+                 SwitchToGregorianCalendar( rCurrentLang, aOrgCalendar, fOrgDateTime, *rCurrentLang.GetCalendar() );
+             }
+-            aStr = rCal.getDisplayString( CalendarDisplayCode::LONG_DAY_NAME, nNatNum );
++            aStr = lcl_getWeekday( rCal, CalendarDisplayCode::LONG_DAY_NAME, nNatNum, nEarly );
+             // NatNum12: support variants of preposition, suffixation or article
+             if ( bUseSpellout )
+             {
+@@ -3982,7 +4079,7 @@
+             break;
+         case NF_KEY_NN:                 // NN
+         case NF_KEY_AAA:                // AAA
+-            aStr = rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY_NAME, nNatNum );
++            aStr = lcl_getWeekday( rCal, CalendarDisplayCode::SHORT_DAY_NAME, nNatNum, nEarly );
+             // NatNum12: support at least capitalize, upper, lower, title
+             if ( bUseSpellout )
+             {
+@@ -4040,6 +4137,8 @@
+     bool bRes = false;
+ 
+     CalendarWrapper& rCal = *rCurrentLang.GetCalendar();
++    const int nEarly = lcl_getExcelEarlyDays( rCurrentLang, fNumber );
++    fNumber += nEarly;
+     if (!lcl_getValidDate( DateTime( rCurrentLang.GetNullDate() ), rCal.getEpochStart(), fNumber))
+     {
+         sBuff = ImpSvNumberformatScan::sErrStr;
+@@ -4062,6 +4161,13 @@
+         // For clock format (not []) do not round up to seconds and thus days.
+         nFirstRounding = (rInfo.bThousand ? nCntPost : kTimeSignificantRound);
+     }
++    if (rCurrentLang.IsExcelNumbers() && !bInputLine && nCntPost == 0
++        && lcl_hasSeconds( rInfo, NumFor[nIx].GetCount() ))
++    {
++        // Excel rounds to the second it shows.
++        fNumber = floor( fNumber )
++                  + ::rtl::math::round( (fNumber - floor( fNumber )) * 86400.0 ) / 86400.0;
++    }
+     double fTime = (fNumber - floor( fNumber )) * 86400.0;
+     fTime = ::rtl::math::round( fTime, int(nFirstRounding) );
+     if (fTime >= 86400.0)
+@@ -4211,7 +4317,12 @@
+             }
+             break;
+         case NF_KEY_AP:                 // A/P
+-            if (cAmPm == 'a')
++            if (rCurrentLang.IsExcelNumbers() && rInfo.sStrArray[i].getLength() == 3)
++            {
++                // Excel keeps the letters as the format has them.
++                sBuff.append(rInfo.sStrArray[i][cAmPm == 'a' ? 0 : 2]);
++            }
++            else if (cAmPm == 'a')
+             {
+                 sBuff.append('a');
+             }
+@@ -4268,17 +4379,17 @@
+             sBuff.append(rCal.getDisplayString( CalendarDisplayCode::LONG_QUARTER, nNatNum ));
+             break;
+         case NF_KEY_D:                  // D
+-            sBuff.append(rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY, nNatNum ));
++            sBuff.append(nEarly == 2 ? u"0"_ustr : rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY, nNatNum ));
+             break;
+         case NF_KEY_DD:                 // DD
+-            sBuff.append(rCal.getDisplayString( CalendarDisplayCode::LONG_DAY, nNatNum ));
++            sBuff.append(nEarly == 2 ? u"00"_ustr : rCal.getDisplayString( CalendarDisplayCode::LONG_DAY, nNatNum ));
+             break;
+         case NF_KEY_DDD:                // DDD
+             if ( bOtherCalendar )
+             {
+                 SwitchToGregorianCalendar( rCurrentLang, aOrgCalendar, fOrgDateTime, *rCurrentLang.GetCalendar() );
+             }
+-            sBuff.append(rCal.getDisplayString( CalendarDisplayCode::SHORT_DAY_NAME, nNatNum ));
++            sBuff.append(lcl_getWeekday( rCal, CalendarDisplayCode::SHORT_DAY_NAME, nNatNum, nEarly ));
+             if ( bOtherCalendar )
+             {
+                 SwitchToOtherCalendar( rCurrentLang, aOrgCalendar, fOrgDateTime, *rCurrentLang.GetCalendar() );
+@@ -4289,7 +4400,7 @@
+             {
+                 SwitchToGregorianCalendar( rCurrentLang, aOrgCalendar, fOrgDateTime, *rCurrentLang.GetCalendar() );
+             }
+-            sBuff.append(rCal.getDisplayString( CalendarDisplayCode::LONG_DAY_NAME, nNatNum ));
++            sBuff.append(lcl_getWeekday( rCal, CalendarDisplayCode::LONG_DAY_NAME, nNatNum, nEarly ));
+             if ( bOtherCalendar )
+             {
+                 SwitchToOtherCalendar( rCurrentLang, aOrgCalendar, fOrgDateTime, *rCurrentLang.GetCalendar() );
+@@ -4422,7 +4533,11 @@
+     bool bSign;
+     if (fNumber < 0.0)
+     {
+-        bSign = (nIx == 0); // Not in the ones at the back;
++        // Not in the ones at the back, but the sign must not get lost where a
++        // lone condition leaves all other numbers to the General format.
++        bSign = (nIx == 0)
++                || (nIx == 1 && eOp2 == NUMBERFORMAT_OP_NO && NumFor[1].GetCount() == 1
++                    && NumFor[1].Info().nThousand == FLAG_STANDARD_IN_FORMAT);
+         fNumber = -fNumber;
+     }
+     else
+@@ -4650,7 +4765,9 @@
+     } // of decimal places
+ 
+     bRes |= ImpNumberFillWithThousands(rNatNum, rCurrentLang, sStr, rNumber, k, j, nIx, // Fill with . if needed
+-                                       rInfo.nCntPre, bStarFlag, bFilled );
++                                       rInfo.nCntPre, bStarFlag,
++                                       // Excel always shows the point: 0.## gives 5.
++                                       bFilled || rCurrentLang.IsExcelNumbers() );
+ 
+     return bRes;
+ }
+--- a/sc/source/filter/oox/workbookhelper.cxx
++++ b/sc/source/filter/oox/workbookhelper.cxx
+@@ -559,6 +559,9 @@
+     if (!mpDoc)
+         throw RuntimeException(u"Workbookhelper::getScDocument(): Failed to access ScDocument from model"_ustr);
+ 
++    // Show numbers as Excel does, before the first format is read.
++    mpDoc->GetFormatTable()->SetExcelNumbers( true );
++
+     Reference< XDocumentProperties > xDocProps = mxDoc->getDocumentProperties();
+     const OUString aGenerator( xDocProps->getGenerator());
+ 
+--- a/sc/source/filter/excel/impop.cxx
++++ b/sc/source/filter/excel/impop.cxx
+@@ -122,6 +122,7 @@
+     aOpt.SetDate( 30, 12, 1899 );
+     rD.SetDocOptions( aOpt );
+     rD.GetFormatTable()->ChangeNullDate( 30, 12, 1899 );
++    rD.GetFormatTable()->SetExcelNumbers( true );
+ 
+     ScDocOptions aDocOpt( rD.GetDocOptions() );
+     aDocOpt.SetIgnoreCase( true );              // always in Excel
+--- a/sc/source/core/tool/interpr1.cxx
++++ b/sc/source/core/tool/interpr1.cxx
+@@ -12408,6 +12408,14 @@
+                         aStr = GetString();
+                         bString = true;
+                     }
++                    else if (nCurFmtType == SvNumFormatType::LOGICAL
++                             && mrDoc.GetFormatTable()->GetROLanguageData().IsExcelNumbers())
++                    {
++                        // Excel handles TRUE and FALSE as text here.
++                        const SvNFLanguageData& rLang = mrDoc.GetFormatTable()->GetROLanguageData();
++                        aStr = mrStrPool.intern( fVal != 0.0 ? rLang.GetTrueString() : rLang.GetFalseString());
++                        bString = true;
++                    }
+                 }
+             }
+     }
+@@ -12449,6 +12457,9 @@
+             if (!mrContext.NFGetPreviewStringGuess( sFormatString, fVal,
+                         aResult, &pColor, eCellLang))
+                 PushIllegalArgument();
++            else if (mrDoc.GetFormatTable()->GetROLanguageData().IsExcelNumbers())
++                // The wide blank for ? is for the eye only, Excel's text has a space.
++                PushString( aResult.replace( u'\x2007', ' '));
+             else
+                 PushString( aResult);
+         }

@@ -1,0 +1,205 @@
+The words round the caret can be asked for, with getCommandValues(".uno:QuillnestParagraph"). On-screen keyboards and
+screen readers need them after every key, and the accessibility messages leave out the last of several deletions.
+
+--- /dev/null
++++ b/include/svx/quillparagraph.hxx
+@@ -0,0 +1,30 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++#pragma once
++
++#include <svx/svxdllapi.h>
++
++namespace tools
++{
++class JsonWriter;
++}
++class SdrObjEditView;
++
++namespace svx
++{
++/// Quillnest: the paragraph with the caret in the shape whose text is being changed, for
++/// getCommandValues(".uno:QuillnestParagraph"). False, and nothing is written, when there is none.
++SVXCORE_DLLPUBLIC bool WriteEditedParagraph(tools::JsonWriter& rWriter,
++                                            const SdrObjEditView* pView);
++
++/// Writes one paragraph. The caret is at one end of the selection, nMark is the other.
++SVXCORE_DLLPUBLIC void WriteParagraph(tools::JsonWriter& rWriter, const OUString& rText,
++                                      sal_Int32 nCaret, sal_Int32 nMark, bool bMore);
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/svx/source/svdraw/svdedxv.cxx
++++ b/svx/source/svdraw/svdedxv.cxx
+@@ -29,6 +29,7 @@
+ #include <svl/itemiter.hxx>
+ #include <svl/style.hxx>
+ #include <svl/whiter.hxx>
++#include <svx/quillparagraph.hxx>
+ #include <svx/sdtfchim.hxx>
+ #include <svx/selectioncontroller.hxx>
+ #include <svx/svdedxv.hxx>
+@@ -68,6 +69,7 @@
+ #include <textchain.hxx>
+ #include <textchaincursor.hxx>
+ #include <tools/debug.hxx>
++#include <tools/json_writer.hxx>
+ #include <vcl/svapp.hxx>
+ #include <svx/sdr/contact/viewcontact.hxx>
+ 
+@@ -3107,4 +3109,41 @@
+     }
+ }
+ 
++namespace svx
++{
++void WriteParagraph(tools::JsonWriter& rWriter, const OUString& rText, sal_Int32 nCaret,
++                    sal_Int32 nMark, bool bMore)
++{
++    rWriter.put("content", rText);
++    rWriter.put("position", nCaret);
++    // As the accessibility callbacks tell it: -1 for no selection.
++    rWriter.put("start", nCaret == nMark && !bMore ? sal_Int32(-1) : std::min(nCaret, nMark));
++    rWriter.put("end", nCaret == nMark && !bMore ? sal_Int32(-1) : std::max(nCaret, nMark));
++    // The selection goes on in other paragraphs.
++    if (bMore)
++        rWriter.put("more", true);
++}
++
++bool WriteEditedParagraph(tools::JsonWriter& rWriter, const SdrObjEditView* pView)
++{
++    const OutlinerView* pEdited = pView ? pView->GetTextEditOutlinerView() : nullptr;
++    if (!pEdited)
++        return false;
++    const Outliner& rOutliner = pEdited->GetOutliner();
++    // The caret is at the end of a selection as it was made, which can be before its start.
++    const ESelection aSelection = pEdited->GetSelection();
++    const Paragraph* pParagraph = rOutliner.GetParagraph(aSelection.end.nPara);
++    if (!pParagraph)
++        return false;
++    const OUString aText = rOutliner.GetText(pParagraph);
++    const sal_Int32 nCaret = std::min(aSelection.end.nIndex, aText.getLength());
++    const bool bMore = aSelection.start.nPara != aSelection.end.nPara;
++    sal_Int32 nMark = std::min(aSelection.start.nIndex, aText.getLength());
++    if (bMore)
++        nMark = aSelection.start.nPara < aSelection.end.nPara ? 0 : aText.getLength();
++    WriteParagraph(rWriter, aText, nCaret, nMark, bMore);
++    return true;
++}
++}
++
+ /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/sw/source/uibase/uno/loktxdoc.cxx
++++ b/sw/source/uibase/uno/loktxdoc.cxx
+@@ -32,6 +32,8 @@
+ #include <tools/urlobj.hxx>
+ #include <xmloff/odffields.hxx>
+ #include <sfx2/lokhelper.hxx>
++#include <svx/quillparagraph.hxx>
++#include <svx/svdview.hxx>
+ 
+ #include <IDocumentMarkAccess.hxx>
+ #include <IDocumentRedlineAccess.hxx>
+@@ -1127,6 +1129,33 @@
+         rJsonWriter.put("name", pSection->GetName().toString());
+     }
+ }
++
++/// Implements getCommandValues(".uno:QuillnestParagraph"): the words round the caret as they are
++/// now. The accessibility callbacks tell them late, and leave out the last of several deletions.
++void GetParagraph(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell)
++{
++    SwWrtShell* pSh = pDocShell->GetWrtShell();
++    if (!pSh || svx::WriteEditedParagraph(rJsonWriter, pSh->GetDrawView()))
++        return;
++    const SwPaM* pCursor = pSh->GetCursor();
++    const SwTextNode* pNode = pCursor->GetPointNode().GetTextNode();
++    // With a picture or a shape chosen, the caret is nowhere.
++    if (!pNode || pSh->IsSelFrameMode() || pSh->GetSelectedObjCount())
++        return;
++    const OUString& rText = pNode->GetText();
++    const sal_Int32 nCaret = std::min(pCursor->GetPoint()->GetContentIndex(), rText.getLength());
++    sal_Int32 nMark = nCaret;
++    bool bMore = false;
++    if (pCursor->HasMark())
++    {
++        bMore = pCursor->GetMarkNode() != pCursor->GetPointNode();
++        if (bMore)
++            nMark = *pCursor->GetMark() < *pCursor->GetPoint() ? 0 : rText.getLength();
++        else
++            nMark = std::min(pCursor->GetMark()->GetContentIndex(), rText.getLength());
++    }
++    svx::WriteParagraph(rJsonWriter, rText, nCaret, nMark, bMore);
++}
+ }
+ 
+ bool SwXTextDocument::supportsCommand(std::u16string_view rCommand)
+@@ -1134,7 +1163,8 @@
+     static const std::initializer_list<std::u16string_view> vForward
+         = { u"TextFormFields", u"TextFormField", u"SetDocumentProperties",
+             u"Bookmarks",      u"Fields",        u"Sections",
+-            u"Bookmark",       u"Field",         u"Layout" };
++            u"Bookmark",       u"Field",         u"Layout",
++            u"QuillnestParagraph" };
+ 
+     return std::find(vForward.begin(), vForward.end(), rCommand) != vForward.end();
+ }
+@@ -1226,6 +1256,10 @@
+     {
+         GetLayout(rJsonWriter, m_pDocShell);
+     }
++    else if (rCommand == ".uno:QuillnestParagraph"sv)
++    {
++        GetParagraph(rJsonWriter, m_pDocShell);
++    }
+ }
+ 
+ /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/sd/inc/unomodel.hxx
++++ b/sd/inc/unomodel.hxx
+@@ -302,6 +302,9 @@
+     /// @see vcl::ITiledRenderable::getViewRenderState().
+     SD_DLLPUBLIC OString getViewRenderState(SfxViewShell* pViewShell = nullptr) override;
+ 
++    /// @see vcl::ITiledRenderable::supportsCommand().
++    SD_DLLPUBLIC virtual bool supportsCommand(std::u16string_view rCommand) override;
++
+     SD_DLLPUBLIC virtual void getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand) override;
+ 
+     /// @see vcl::ITiledRenderable::getPresentationInfo().
+--- a/sd/source/ui/unoidl/unomodel.cxx
++++ b/sd/source/ui/unoidl/unomodel.cxx
+@@ -181,6 +181,7 @@
+ #include <comphelper/diagnose_ex.hxx>
+ #include <tools/UnitConversion.hxx>
+ #include <svx/ColorSets.hxx>
++#include <svx/quillparagraph.hxx>
+ #include <docmodel/theme/Theme.hxx>
+ 
+ #include <frozen/bits/defines.h>
+@@ -2049,8 +2050,20 @@
+     SfxBaseModel::Notify( rBC, rHint );
+ }
+ 
++bool SdXImpressDocument::supportsCommand(std::u16string_view rCommand)
++{
++    return rCommand == u"QuillnestParagraph";
++}
++
+ void SdXImpressDocument::getCommandValues(::tools::JsonWriter& rJsonWriter, std::string_view rCommand)
+ {
++    if (rCommand == ".uno:QuillnestParagraph")
++    {
++        if (DrawViewShell* pViewSh = GetViewShell())
++            svx::WriteEditedParagraph(rJsonWriter, pViewSh->GetView());
++        return;
++    }
++
+     static constexpr OStringLiteral aExtractDocStructure(".uno:ExtractDocumentStructure");
+ 
+     std::map<OUString, OUString> aMap

@@ -1,0 +1,112 @@
+A push or cover from a PowerPoint file comes from the side it was given, not from the opposite one: a file that was
+opened and saved had them turned round. A slide that goes on by itself keeps the parts of a second, and does so without
+a transition as well.
+
+--- a/oox/source/ppt/slidefragmenthandler.cxx
++++ b/oox/source/ppt/slidefragmenthandler.cxx
+@@ -260,7 +260,12 @@
+     {
+         Reference< XDrawPage > xSlide( mpSlidePersistPtr->getPage() );
+         PropertySet aSlideProp( xSlide );
++        // Quillnest: the time until the next slide has parts of a second, for which the page has a property of another name.
++        const Any aDuration = maSlideProperties.getProperty( PROP_Duration );
++        maSlideProperties.erase( PROP_Duration );
+         aSlideProp.setProperties( maSlideProperties );
++        if ( Reference< beans::XPropertySet > xProps( xSlide, UNO_QUERY ); xProps && aDuration.hasValue() )
++            xProps->setPropertyValue( u"HighResDuration"_ustr, aDuration );
+         if ( !maSlideName.isEmpty() )
+         {
+             Reference< XNamed > xNamed( xSlide, UNO_QUERY );
+--- a/oox/source/ppt/slidetransition.cxx
++++ b/oox/source/ppt/slidetransition.cxx
+@@ -83,7 +83,8 @@
+                 aProps.setProperty( PROP_TransitionDuration, mfTransitionDurationInSeconds);
+             aProps.setProperty( PROP_TransitionFadeColor, mnTransitionFadeColor);
+             if( mnAdvanceTime != -1 ) {
+-                aProps.setProperty( PROP_Duration, mnAdvanceTime/1000);
++                // Quillnest: with the parts of a second, see SlideFragmentHandler::finalizeImport.
++                aProps.setProperty( PROP_Duration, mnAdvanceTime/1000.0);
+                 aProps.setProperty( PROP_Change, static_cast<sal_Int32>(1));
+             }
+         }
+@@ -164,11 +165,12 @@
+         case XML_d:
+             nOdpDirection = TransitionSubType::FROMTOP;
+             break;
++        // Quillnest: the file says where to the slide moves, as for "d" and "u" and as the export has it.
+         case XML_l:
+-            nOdpDirection = TransitionSubType::FROMLEFT;
++            nOdpDirection = TransitionSubType::FROMRIGHT;
+             break;
+         case XML_r:
+-            nOdpDirection = TransitionSubType::FROMRIGHT;
++            nOdpDirection = TransitionSubType::FROMLEFT;
+             break;
+         case XML_u:
+             nOdpDirection = TransitionSubType::FROMBOTTOM;
+--- a/sd/source/filter/eppt/pptx-epptooxml.cxx
++++ b/sd/source/filter/eppt/pptx-epptooxml.cxx
+@@ -17,6 +17,7 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <cmath>
+ #include <stdio.h>
+ #include <oox/drawingml/clrscheme.hxx>
+ #include <oox/token/namespaces.hxx>
+@@ -1348,16 +1349,22 @@
+         }
+     }
+ 
+-    // check if we resolved what transition to export or time is set
+-    if (!nPPTTransitionType && !bOOXmlSpecificTransition && !isTransitionDurationSet)
+-        return;
+-
+     if (ImplGetPropertyValue(mXPagePropSet, u"Change"_ustr))
+         mAny >>= changeType;
+ 
+     // 1 means automatic, 2 half automatic - not sure what it means - at least I don't see it in UI
+-    if (changeType == 1 && ImplGetPropertyValue(mXPagePropSet, u"Duration"_ustr))
+-        mAny >>= advanceTiming;
++    // Quillnest: in milliseconds, with the parts of a second.
++    if (changeType == 1 && ImplGetPropertyValue(mXPagePropSet, u"HighResDuration"_ustr))
++    {
++        double fSeconds = 0.0;
++        if (mAny >>= fSeconds)
++            advanceTiming = static_cast<sal_Int32>(std::lround(fSeconds * 1000.0));
++    }
++
++    // check if we resolved what transition to export or time is set
++    // Quillnest: a slide that goes on by itself does so without a transition as well.
++    if (!nPPTTransitionType && !bOOXmlSpecificTransition && !isTransitionDurationSet && advanceTiming == -1)
++        return;
+ 
+     if (!bOOXmlSpecificTransition)
+     {
+@@ -1469,7 +1476,7 @@
+         {
+             pFS->startElementNS(XML_p, XML_transition,
+                 XML_spd, speed,
+-                XML_advTm, OString::number(advanceTiming * 1000),
++                XML_advTm, OString::number(advanceTiming),
+                 FSNS(XML_p14, XML_dur), OString::number(nTransitionDuration));
+         }
+         else if(isTransitionDurationSet)
+@@ -1482,7 +1489,7 @@
+         {
+             pFS->startElementNS(XML_p, XML_transition,
+                 XML_spd, speed,
+-                XML_advTm, OString::number(advanceTiming * 1000));
++                XML_advTm, OString::number(advanceTiming));
+         }
+         else
+         {
+@@ -1521,7 +1528,7 @@
+ 
+     pFS->startElementNS(XML_p, XML_transition,
+         XML_spd, speed,
+-        XML_advTm, sax_fastparser::UseIf(OString::number(advanceTiming * 1000), isAdvanceTimingSet));
++        XML_advTm, sax_fastparser::UseIf(OString::number(advanceTiming), isAdvanceTimingSet));
+ 
+     if (nTransition)
+     {

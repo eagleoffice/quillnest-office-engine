@@ -1,0 +1,106 @@
+A workbook that asks to be calculated anew when it is opened is. A font without a name is the one the file uses
+for everything else. SUBTOTAL leaves out other subtotals that are given as a single cell.
+
+--- a/sc/source/filter/inc/workbooksettings.hxx
++++ b/sc/source/filter/inc/workbooksettings.hxx
+@@ -74,6 +74,7 @@
+     bool                mbFullPrecision;        /// True = use full precision on calculation.
+     bool                mbIterate;              /// True = allow circular references.
+     bool                mbConcurrent;           /// True = concurrent calculation enabled.
++    bool                mbFullCalcOnLoad;       /// True = the stored results are to be calculated again on load.
+ 
+     explicit            CalcSettingsModel();
+ };
+@@ -103,6 +104,9 @@
+     /** Converts the imported workbook settings. */
+     void                finalizeImport();
+ 
++    /** Returns true if the file asks for all its formulas to be calculated on load. */
++    bool                isFullCalcOnLoad() const { return maCalcSettings.mbFullCalcOnLoad; }
++
+     /** Returns the show objects mode (considered a view setting in Calc). */
+     sal_Int16           getApiShowObjectMode() const;
+     /** Returns the nulldate of this workbook. */
+--- a/sc/source/filter/oox/workbooksettings.cxx
++++ b/sc/source/filter/oox/workbooksettings.cxx
+@@ -53,6 +53,7 @@
+ const sal_uInt32 BIFF12_WORKBOOKPR_DATE1904     = 0x00000001;
+ const sal_uInt32 BIFF12_WORKBOOKPR_STRIPEXT     = 0x00000080;
+ 
++const sal_uInt16 BIFF12_CALCPR_FULLCALCONLOAD   = 0x0001;
+ const sal_uInt16 BIFF12_CALCPR_A1               = 0x0002;
+ const sal_uInt16 BIFF12_CALCPR_ITERATE          = 0x0004;
+ const sal_uInt16 BIFF12_CALCPR_FULLPRECISION    = 0x0008;
+@@ -102,7 +103,8 @@
+     mbCalcCompleted( true ),
+     mbFullPrecision( true ),
+     mbIterate( false ),
+-    mbConcurrent( true )
++    mbConcurrent( true ),
++    mbFullCalcOnLoad( false )
+ {
+ }
+ 
+@@ -159,6 +161,7 @@
+     maCalcSettings.mbFullPrecision = rAttribs.getBool( XML_fullPrecision, true );
+     maCalcSettings.mbIterate       = rAttribs.getBool( XML_iterate, false );
+     maCalcSettings.mbConcurrent    = rAttribs.getBool( XML_concurrentCalc, true );
++    maCalcSettings.mbFullCalcOnLoad = rAttribs.getBool( XML_fullCalcOnLoad, false );
+ }
+ 
+ void WorkbookSettings::importFileSharing( SequenceInputStream& rStrm )
+@@ -200,6 +203,7 @@
+     maCalcSettings.mbFullPrecision = getFlag( nFlags, BIFF12_CALCPR_FULLPRECISION );
+     maCalcSettings.mbIterate       = getFlag( nFlags, BIFF12_CALCPR_ITERATE );
+     maCalcSettings.mbConcurrent    = getFlag( nFlags, BIFF12_CALCPR_CONCURRENT );
++    maCalcSettings.mbFullCalcOnLoad = getFlag( nFlags, BIFF12_CALCPR_FULLCALCONLOAD );
+ }
+ 
+ void WorkbookSettings::finalizeImport()
+--- a/sc/source/filter/oox/workbookfragment.cxx
++++ b/sc/source/filter/oox/workbookfragment.cxx
+@@ -681,6 +681,12 @@
+         // in a non-known-good-generator document.
+         bHardRecalc = true;
+     }
++    else if (getWorkbookSettings().isFullCalcOnLoad())
++    {
++        // The writer of the file did not calculate it, or not all of it, and
++        // asks for that here. Excel does so too.
++        bHardRecalc = true;
++    }
+ 
+     if (bHardRecalc)
+         rDocSh.DoHardRecalc();
+--- a/sc/source/filter/oox/stylesbuffer.cxx
++++ b/sc/source/filter/oox/stylesbuffer.cxx
+@@ -587,6 +587,14 @@
+     maUsedFlags( !bDxf ),
+     mbDxf( bDxf )
+ {
++    // Some programs write fonts without a name or a size, such as only bold.
++    // Then the ones of the file's own default font are nearer than a fixed one.
++    if( !bDxf )
++    {
++        const FontModel& rFileModel = getStyles().getDefaultFontModel();
++        maModel.maName = rFileModel.maName;
++        maModel.mfHeight = rFileModel.mfHeight;
++    }
+ }
+ 
+ Font::Font( const WorkbookHelper& rHelper, FontModel aModel ) :
+--- a/sc/source/core/tool/interpr6.cxx
++++ b/sc/source/core/tool/interpr6.cxx
+@@ -668,6 +668,12 @@
+                     break;
+                 }
+                 ScRefCellValue aCell(mrDoc, aAdr);
++                if ( ( mnSubTotalFlags & SubtotalFlags::IgnoreNestedStAg ) &&
++                     aCell.getType() == CELLTYPE_FORMULA && aCell.getFormula()->IsSubTotal() )
++                {
++                    // A subtotal is left out here as it is in a range.
++                    break;
++                }
+                 if (!aCell.isEmpty())
+                 {
+                     if( eFunc == ifCOUNT2 )

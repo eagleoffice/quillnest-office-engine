@@ -1,0 +1,270 @@
+Changes of a page style are steps that can be taken back.
+
+Setting a value of a page style from outside threw every earlier step away, because taking back a header once made trouble. The
+dialogs of the desktop program change page styles with steps, and the app's page set-up, headers and columns go this way.
+Taking back a header or footer now takes the words of every kind of it away, also those of a first page, so that the steps before
+it still find their places.
+
+What was put aside when pages began to share a header or footer comes back with the step that did it, and is no longer written into
+a file as if it were in use: with a left page of its own on the other side, Word would have shown the old words.
+
+--- a/sw/source/core/unocore/unostyle.cxx
++++ b/sw/source/core/unocore/unostyle.cxx
+@@ -23,6 +23,7 @@
+ #include <o3tl/any.hxx>
+ #include <o3tl/safeint.hxx>
+ #include <o3tl/string_view.hxx>
++#include <comphelper/lok.hxx>
+ #include <comphelper/propertysequence.hxx>
+ #include <hintids.hxx>
+ #include <utility>
+@@ -126,6 +127,7 @@
+ 
+ #include <cassert>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <string_view>
+ #include <limits>
+@@ -3169,12 +3171,36 @@
+ 
+     if(aBaseImpl.HasItemSet())
+     {
+-        ::sw::UndoGuard const undoGuard(GetDoc()->GetIDocumentUndoRedo());
++        // The app changes page styles through here, as the dialogs do through SwDocStyleSheet, and people expect to take it back as they can there.
++        std::optional<::sw::UndoGuard> oUndoGuard;
++        if (!comphelper::LibreOfficeKit::isActive())
++        {
++            oUndoGuard.emplace(GetDoc()->GetIDocumentUndoRedo());
+ 
+-        if (undoGuard.UndoWasEnabled())
++            if (oUndoGuard->UndoWasEnabled())
++            {
++                // Fix i64460: as long as Undo of page styles with header/footer causes trouble...
++                GetDoc()->GetIDocumentUndoRedo().DelAllUndoObj();
++            }
++        }
++        else
+         {
+-            // Fix i64460: as long as Undo of page styles with header/footer causes trouble...
+-            GetDoc()->GetIDocumentUndoRedo().DelAllUndoObj();
++            // The step keeps the words of headers and footers with a copy of the page style. The set still names those of the style itself.
++            // With these in the copy the step would take the words away from both.
++            SfxItemSet& rSet = aBaseImpl.GetItemSet();
++            rSet.ClearItem(RES_HEADER);
++            rSet.ClearItem(RES_FOOTER);
++            auto lWithoutWords = [&rSet](TypedWhichId<SvxSetItem> nWhich)
++            {
++                if (const SvxSetItem* pItem = rSet.GetItemIfSet(nWhich, false))
++                {
++                    std::unique_ptr<SvxSetItem> pOwn(pItem->Clone());
++                    pOwn->GetItemSet().ClearItem(RES_CNTNT);
++                    rSet.Put(std::move(pOwn));
++                }
++            };
++            lWithoutWords(SID_ATTR_PAGE_HEADERSET);
++            lWithoutWords(SID_ATTR_PAGE_FOOTERSET);
+         }
+ 
+         aBaseImpl.getNewBase()->SetItemSet(aBaseImpl.GetItemSet());
+--- a/sw/source/core/doc/docdesc.cxx
++++ b/sw/source/core/doc/docdesc.cxx
+@@ -18,6 +18,9 @@
+  */
+ 
+ #include <algorithm>
++#include <set>
++#include <utility>
++#include <vector>
+ 
+ #include <cmdid.h>
+ #include <init.hxx>
+@@ -399,6 +402,7 @@
+ 
+     SwPageDesc& rDesc = *m_PageDescs[i];
+     SwRootFrame* pTmpRoot = getIDocumentLayoutAccess().GetCurrentLayout();
++    bool bGivenBack = false;
+ 
+     if (GetIDocumentUndoRedo().DoesUndo())
+     {
+@@ -441,23 +445,29 @@
+             // The last format change is currently being undone. Remove header/footer and corresponding nodes.
+             SwFormatHeader aDescMasterHeaderFormat = rDesc.GetMaster().GetFormatAttr(RES_HEADER);
+             SwFormatHeader aDescLeftHeaderFormat = rDesc.GetLeft().GetFormatAttr(RES_HEADER);
++            SwFormatHeader aDescFirstHeaderFormat = rDesc.GetFirstMaster().GetFormatAttr(RES_HEADER);
+             SwFormatHeader aDescFirstLeftHeaderFormat = rDesc.GetFirstLeft().GetFormatAttr(RES_HEADER);
+             SwFormatFooter aDescMasterFooterFormat = rDesc.GetMaster().GetFormatAttr(RES_FOOTER);
+             SwFormatFooter aDescLeftFooterFormat = rDesc.GetLeft().GetFormatAttr(RES_FOOTER);
++            SwFormatFooter aDescFirstFooterFormat = rDesc.GetFirstMaster().GetFormatAttr(RES_FOOTER);
+             SwFormatFooter aDescFirstLeftFooterFormat = rDesc.GetFirstLeft().GetFormatAttr(RES_FOOTER);
+ 
+             SwFormatHeader aChgedMasterHeaderFormat = rChged.GetMaster().GetFormatAttr(RES_HEADER);
+             SwFormatHeader aChgedLeftHeaderFormat = rChged.GetLeft().GetFormatAttr(RES_HEADER);
++            SwFormatHeader aChgedFirstHeaderFormat = rChged.GetFirstMaster().GetFormatAttr(RES_HEADER);
+             SwFormatHeader aChgedFirstLeftHeaderFormat = rChged.GetFirstLeft().GetFormatAttr(RES_HEADER);
+             SwFormatFooter aChgedMasterFooterFormat = rChged.GetMaster().GetFormatAttr(RES_FOOTER);
+             SwFormatFooter aChgedLeftFooterFormat = rChged.GetLeft().GetFormatAttr(RES_FOOTER);
++            SwFormatFooter aChgedFirstFooterFormat = rChged.GetFirstMaster().GetFormatAttr(RES_FOOTER);
+             SwFormatFooter aChgedFirstLeftFooterFormat = rChged.GetFirstLeft().GetFormatAttr(RES_FOOTER);
+ 
+             rDesc.GetMaster().ResetFormatAttr(RES_HEADER);
+             rDesc.GetLeft().ResetFormatAttr(RES_HEADER);
++            rDesc.GetFirstMaster().ResetFormatAttr(RES_HEADER);
+             rDesc.GetFirstLeft().ResetFormatAttr(RES_HEADER);
+             rDesc.GetMaster().ResetFormatAttr(RES_FOOTER);
+             rDesc.GetLeft().ResetFormatAttr(RES_FOOTER);
++            rDesc.GetFirstMaster().ResetFormatAttr(RES_FOOTER);
+             rDesc.GetFirstLeft().ResetFormatAttr(RES_FOOTER);
+ 
+             auto lDelHFFormat = [this](sw::ClientBase<SwFrameFormat>* pToRemove, SwFrameFormat* pFormat)
+@@ -498,19 +508,77 @@
+                 delete pFormat;
+             };
+ 
+-            if (aDescMasterHeaderFormat.GetHeaderFormat() && aDescMasterHeaderFormat != aChgedMasterHeaderFormat)
+-                lDelHFFormat(&aDescMasterHeaderFormat, aDescMasterHeaderFormat.GetHeaderFormat());
+-            else if (aDescLeftHeaderFormat.GetHeaderFormat() && aDescLeftHeaderFormat != aChgedLeftHeaderFormat)
+-                lDelHFFormat(&aDescLeftHeaderFormat, aDescLeftHeaderFormat.GetHeaderFormat());
+-            else if (aDescFirstLeftHeaderFormat.GetHeaderFormat() && aDescFirstLeftHeaderFormat != aChgedFirstLeftHeaderFormat)
+-                lDelHFFormat(&aDescFirstLeftHeaderFormat, aDescFirstLeftHeaderFormat.GetHeaderFormat());
+-
+-            else if (aDescMasterFooterFormat.GetFooterFormat() && aDescMasterFooterFormat != aChgedMasterFooterFormat)
+-                lDelHFFormat(&aDescMasterFooterFormat, aDescMasterFooterFormat.GetFooterFormat());
+-            else if (aDescLeftFooterFormat.GetFooterFormat() && aDescLeftFooterFormat != aChgedLeftFooterFormat)
+-                lDelHFFormat(&aDescLeftFooterFormat, aDescLeftFooterFormat.GetFooterFormat());
+-            else if (aDescFirstLeftFooterFormat.GetFooterFormat() && aDescFirstLeftFooterFormat != aChgedFirstLeftFooterFormat)
+-                lDelHFFormat(&aDescFirstLeftFooterFormat, aDescFirstLeftFooterFormat.GetFooterFormat());
++            // What was put aside is put aside again, as it was. The steps before this one still need it, so it stays too.
++            std::set<const SwFrameFormat*> aStashed;
++            for (bool bHeader : { true, false })
++            {
++                for (auto const& [bLeft, bFirst] : std::initializer_list<std::pair<bool, bool>>{ { true, false }, { false, true }, { true, true } })
++                {
++                    if (const SwFrameFormat* pStashed = rChged.GetStashedFrameFormat(bHeader, bLeft, bFirst))
++                    {
++                        aStashed.insert(bHeader ? pStashed->GetHeader().GetHeaderFormat() : pStashed->GetFooter().GetFooterFormat());
++                        // A kind that has its own again has nothing put aside, or a saved file would hold what was.
++                        const bool bShared = (!bLeft || (bHeader ? rChged.IsHeaderShared() : rChged.IsFooterShared()))
++                                             && (!bFirst || rChged.IsFirstShared());
++                        if (bShared)
++                            rDesc.StashFrameFormat(*pStashed, bHeader, bLeft, bFirst);
++                        else
++                            rDesc.RemoveStashedFormat(bHeader, bLeft, bFirst);
++                    }
++                    else
++                        rDesc.RemoveStashedFormat(bHeader, bLeft, bFirst);
++                }
++            }
++
++            // Each of them, as pages can get a header, a footer and a first page of their own in one step. One that a page still has stays.
++            // One that several pages share is told by the first of them, before any goes: the others are handed to the default format then.
++            auto lDelAll = [&lDelHFFormat, &aStashed](std::initializer_list<std::pair<sw::ClientBase<SwFrameFormat>*, SwFrameFormat*>> aOld,
++                                           std::initializer_list<const SwFrameFormat*> aKept)
++            {
++                std::set<const SwFrameFormat*> aSeen(aKept);
++                aSeen.insert(aStashed.begin(), aStashed.end());
++                aSeen.insert(nullptr);
++                std::vector<std::pair<sw::ClientBase<SwFrameFormat>*, SwFrameFormat*>> aGone;
++                for (auto const& rOld : aOld)
++                    if (aSeen.insert(rOld.second).second)
++                        aGone.push_back(rOld);
++                for (auto const& [pClient, pFormat] : aGone)
++                    lDelHFFormat(pClient, pFormat);
++            };
++            lDelAll({ { &aDescMasterHeaderFormat, aDescMasterHeaderFormat.GetHeaderFormat() },
++                      { &aDescLeftHeaderFormat, aDescLeftHeaderFormat.GetHeaderFormat() },
++                      { &aDescFirstHeaderFormat, aDescFirstHeaderFormat.GetHeaderFormat() },
++                      { &aDescFirstLeftHeaderFormat, aDescFirstLeftHeaderFormat.GetHeaderFormat() } },
++                    { aChgedMasterHeaderFormat.GetHeaderFormat(),
++                      aChgedLeftHeaderFormat.GetHeaderFormat(),
++                      aChgedFirstHeaderFormat.GetHeaderFormat(),
++                      aChgedFirstLeftHeaderFormat.GetHeaderFormat() });
++            lDelAll({ { &aDescMasterFooterFormat, aDescMasterFooterFormat.GetFooterFormat() },
++                      { &aDescLeftFooterFormat, aDescLeftFooterFormat.GetFooterFormat() },
++                      { &aDescFirstFooterFormat, aDescFirstFooterFormat.GetFooterFormat() },
++                      { &aDescFirstLeftFooterFormat, aDescFirstLeftFooterFormat.GetFooterFormat() } },
++                    { aChgedMasterFooterFormat.GetFooterFormat(),
++                      aChgedLeftFooterFormat.GetFooterFormat(),
++                      aChgedFirstFooterFormat.GetFooterFormat(),
++                      aChgedFirstLeftFooterFormat.GetFooterFormat() });
++
++            // What stays is given back as it was. Below, a page kind without a header or footer would get a new and empty one.
++            auto lGiveBack = [](const SwFrameFormat& rFrom, SwFrameFormat& rTo)
++            {
++                if (rFrom.GetHeader().IsActive())
++                    rTo.SetFormatAttr(rFrom.GetHeader());
++                if (rFrom.GetFooter().IsActive())
++                    rTo.SetFormatAttr(rFrom.GetFooter());
++            };
++            lGiveBack(rChged.GetMaster(), rDesc.GetMaster());
++            lGiveBack(rChged.GetLeft(), rDesc.GetLeft());
++            lGiveBack(rChged.GetFirstMaster(), rDesc.GetFirstMaster());
++            lGiveBack(rChged.GetFirstLeft(), rDesc.GetFirstLeft());
++            // Told now, or below a kind that becomes one of its own again would get a copy of the first one's words.
++            rDesc.ChgHeaderShare(rChged.IsHeaderShared());
++            rDesc.ChgFooterShare(rChged.IsFooterShared());
++            rDesc.ChgFirstShare(rChged.IsFirstShared());
++            bGivenBack = true;
+ 
+             // tdf#141613 FIXME: Disable redoing header/footer changes for now.
+             // The proper solution would be to write a SwUndoHeaderFooter class
+@@ -559,9 +627,9 @@
+     // Synch header.
+     const SwFormatHeader& rMasterHead = rChged.GetMaster().GetHeader();
+     rDesc.GetMaster().SetFormatAttr( rMasterHead );
+-    const bool bRestoreStashedLeftHead = rDesc.IsHeaderShared() && !rChged.IsHeaderShared();
+-    const bool bRestoreStashedFirstMasterHead = rDesc.IsFirstShared() && !rChged.IsFirstShared();
+-    const bool bRestoreStashedFirstLeftHead = (rDesc.IsHeaderShared() && !rChged.IsHeaderShared()) || (rDesc.IsFirstShared() && !rChged.IsFirstShared());
++    const bool bRestoreStashedLeftHead = !bGivenBack && rDesc.IsHeaderShared() && !rChged.IsHeaderShared();
++    const bool bRestoreStashedFirstMasterHead = !bGivenBack && rDesc.IsFirstShared() && !rChged.IsFirstShared();
++    const bool bRestoreStashedFirstLeftHead = !bGivenBack && ((rDesc.IsHeaderShared() && !rChged.IsHeaderShared()) || (rDesc.IsFirstShared() && !rChged.IsFirstShared()));
+     const SwFrameFormat* pStashedLeftFormat = bRestoreStashedLeftHead ? rChged.GetStashedFrameFormat(true, true, false) : nullptr;
+     const SwFrameFormat* pStashedFirstMasterFormat = bRestoreStashedFirstMasterHead ? rChged.GetStashedFrameFormat(true, false, true) : nullptr;
+     const SwFrameFormat* pStashedFirstLeftFormat = bRestoreStashedFirstLeftHead ? rChged.GetStashedFrameFormat(true, true, true) : nullptr;
+@@ -583,9 +651,9 @@
+     // Synch Footer.
+     const SwFormatFooter& rMasterFoot = rChged.GetMaster().GetFooter();
+     rDesc.GetMaster().SetFormatAttr( rMasterFoot );
+-    const bool bRestoreStashedLeftFoot = rDesc.IsFooterShared() && !rChged.IsFooterShared();
+-    const bool bRestoreStashedFirstMasterFoot = rDesc.IsFirstShared() && !rChged.IsFirstShared();
+-    const bool bRestoreStashedFirstLeftFoot = (rDesc.IsFooterShared() && !rChged.IsFooterShared()) || (rDesc.IsFirstShared() && !rChged.IsFirstShared());
++    const bool bRestoreStashedLeftFoot = !bGivenBack && rDesc.IsFooterShared() && !rChged.IsFooterShared();
++    const bool bRestoreStashedFirstMasterFoot = !bGivenBack && rDesc.IsFirstShared() && !rChged.IsFirstShared();
++    const bool bRestoreStashedFirstLeftFoot = !bGivenBack && ((rDesc.IsFooterShared() && !rChged.IsFooterShared()) || (rDesc.IsFirstShared() && !rChged.IsFirstShared()));
+     const SwFrameFormat* pStashedLeftFoot = bRestoreStashedLeftFoot ? rChged.GetStashedFrameFormat(false, true, false) : nullptr;
+     const SwFrameFormat* pStashedFirstMasterFoot = bRestoreStashedFirstMasterFoot ? rChged.GetStashedFrameFormat(false, false, true) : nullptr;
+     const SwFrameFormat* pStashedFirstLeftFoot = bRestoreStashedFirstLeftFoot ? rChged.GetStashedFrameFormat(false, true, true) : nullptr;
+--- a/sw/source/filter/ww8/wrtw8sty.cxx
++++ b/sw/source/filter/ww8/wrtw8sty.cxx
+@@ -1943,8 +1943,11 @@
+     }
+     else
+     {
+-        const SwFrameFormat* pHeaderFormat = pPd->GetStashedFrameFormat(true, true, false);
+-        const SwFrameFormat* pFooterFormat = pPd->GetStashedFrameFormat(false, true, false);
++        // What was put aside is written as something Word does not show, so only while neither has left pages of its own:
++        // the tag is for both, and with it Word would show the old words.
++        const bool bAside = pPd->IsHeaderShared() && pPd->IsFooterShared();
++        const SwFrameFormat* pHeaderFormat = bAside ? pPd->GetStashedFrameFormat(true, true, false) : nullptr;
++        const SwFrameFormat* pFooterFormat = bAside ? pPd->GetStashedFrameFormat(false, true, false) : nullptr;
+         if (pHeaderFormat)
+         {
+             pPdLeftHeaderFormat = pHeaderFormat;
+@@ -1993,7 +1996,7 @@
+         {
+             MSWordSections::SetHeaderFlag( nHeadFootFlags, *pPdLeftHeaderFormat, WW8_HEADER_EVEN );
+         }
+-        else if ( pPd->IsHeaderShared() && pPd->GetStashedFrameFormat(true, true, false) && pPdLeftHeaderFormat && pPdLeftHeaderFormat->GetHeader().GetHeaderFormat() )
++        else if ( pPd->IsHeaderShared() && pPd->IsFooterShared() && pPd->GetStashedFrameFormat(true, true, false) && pPdLeftHeaderFormat && pPdLeftHeaderFormat->GetHeader().GetHeaderFormat() )
+         {
+             MSWordSections::SetHeaderFlag( nHeadFootFlags, *pPdLeftHeaderFormat, WW8_HEADER_EVEN );
+             bEvenAndOddHeaders = false;
+@@ -2003,7 +2006,7 @@
+         {
+             MSWordSections::SetFooterFlag( nHeadFootFlags, *pPdLeftFooterFormat, WW8_FOOTER_EVEN );
+         }
+-        else if ( pPd->IsFooterShared() && pPd->GetStashedFrameFormat(false, true, false) && pPdLeftFooterFormat && pPdLeftFooterFormat->GetFooter().GetFooterFormat() )
++        else if ( pPd->IsFooterShared() && pPd->IsHeaderShared() && pPd->GetStashedFrameFormat(false, true, false) && pPdLeftFooterFormat && pPdLeftFooterFormat->GetFooter().GetFooterFormat() )
+         {
+             MSWordSections::SetFooterFlag( nHeadFootFlags, *pPdLeftFooterFormat, WW8_FOOTER_EVEN );
+             bEvenAndOddFooters = false;

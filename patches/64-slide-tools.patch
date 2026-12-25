@@ -1,0 +1,2604 @@
+What an editor of slides needs and that has no command without a window of its own: the slides with their layouts,
+notes, transitions and footers, the objects of a slide with their properties and their words for screen readers,
+animations, the look of another presentation, colours, the ground and the size of the slides, films, and the cut of
+a picture. Every change is one step to undo.
+Copying a layout from another file also takes only the styles of that layout: "Title" took those of "Title Only" too.
+
+--- a/sd/Library_sd.mk
++++ b/sd/Library_sd.mk
+@@ -449,6 +449,7 @@
+ 	sd/source/ui/unoidl/unocpres \
+ 	sd/source/ui/unoidl/unodoc \
+ 	sd/source/ui/unoidl/unolayer \
++	sd/source/ui/unoidl/SlideTools \
+ 	sd/source/ui/unoidl/unomodel \
+ 	sd/source/ui/unoidl/unomodule \
+ 	sd/source/ui/unoidl/unoobj \
+--- a/sd/source/ui/unoidl/unomodel.cxx
++++ b/sd/source/ui/unoidl/unomodel.cxx
+@@ -135,6 +135,8 @@
+ #include <svx/xmleohlp.hxx>
+ #include <xmloff/xmlgrhlp.hxx>
+ #include <DrawDocShell.hxx>
++#include <SlideTools.hxx>
++#include <sfx2/viewfrm.hxx>
+ #include <ViewShellBase.hxx>
+ #include "UnoDocumentSettings.hxx"
+ 
+@@ -2135,7 +2137,7 @@
+ 
+ bool SdXImpressDocument::supportsCommand(std::u16string_view rCommand)
+ {
+-    return rCommand == u"QuillnestParagraph";
++    return rCommand == u"QuillnestParagraph" || rCommand == u"QuillnestSlides";
+ }
+ 
+ void SdXImpressDocument::getCommandValues(::tools::JsonWriter& rJsonWriter, std::string_view rCommand)
+@@ -2147,6 +2149,14 @@
+         return;
+     }
+ 
++    if (sd::isSlideTool(rCommand))
++    {
++        SolarMutexGuard aGuard;
++        if (sd::DrawViewShell* pShell = GetViewShell(); pShell && mpDoc)
++            sd::slideTool(*pShell, *mpDoc, rCommand, rJsonWriter);
++        return;
++    }
++
+     static constexpr OStringLiteral aExtractDocStructure(".uno:ExtractDocumentStructure");
+ 
+     std::map<OUString, OUString> aMap
+@@ -3958,6 +3968,15 @@
+     DrawViewShell* pViewSh = dynamic_cast<DrawViewShell*>(mpDocShell->GetViewShell());
+     if (!pViewSh)
+     {
++        // Behind another document the document has no active view, but it still has one.
++        for (SfxViewFrame* pFrame = SfxViewFrame::GetFirst(mpDocShell); pFrame && !pViewSh; pFrame = SfxViewFrame::GetNext(*pFrame, mpDocShell))
++        {
++            if (sd::ViewShellBase* pBase = sd::ViewShellBase::GetViewShellBase(pFrame))
++                pViewSh = dynamic_cast<DrawViewShell*>(pBase->GetMainViewShell().get());
++        }
++    }
++    if (!pViewSh)
++    {
+         SAL_WARN("sd", "DrawViewShell not available!");
+         return nullptr;
+     }
+--- a/sd/source/core/drawdoc3.cxx
++++ b/sd/source/core/drawdoc3.cxx
+@@ -1695,7 +1695,7 @@
+ 
+                 // #i121863# search in source styles with original style name from source of
+                 // evtl. cloned master (not-cloned, renamed for uniqueness)
+-                if( aName.startsWith( aOriginalNewLayoutName ) )
++                if( aName.startsWith( Concat2View(aOriginalNewLayoutName + SD_LT_SEPARATOR) ) )
+                 {
+                     // #i121863# build name of evtl. cloned master style to search for
+                     if(aOriginalNewLayoutName != aTargetNewLayoutName)
+--- /dev/null
++++ b/sd/source/ui/inc/SlideTools.hxx
+@@ -0,0 +1,25 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++#pragma once
++
++#include <string_view>
++
++class SdDrawDocument;
++namespace tools { class JsonWriter; }
++
++namespace sd
++{
++class DrawViewShell;
++
++/// ".uno:QuillnestSlides?{...}": what an editor of slides asks and changes, as JSON both ways.
++bool isSlideTool(std::string_view rCommand);
++void slideTool(DrawViewShell& rShell, SdDrawDocument& rDoc, std::string_view rCommand, tools::JsonWriter& rOut);
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- /dev/null
++++ b/sd/source/ui/unoidl/SlideTools.cxx
+@@ -0,0 +1,2495 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++// What an editor of slides needs to know and to change that has no command without a window of its own.
++
++#include <SlideTools.hxx>
++
++#include <cmath>
++#include <limits>
++#include <set>
++
++#include <boost/property_tree/json_parser.hpp>
++
++#include <com/sun/star/beans/PropertyAttribute.hpp>
++#include <com/sun/star/beans/XPropertySet.hpp>
++#include <com/sun/star/chart/ChartDataCaption.hpp>
++#include <com/sun/star/chart/XAxisXSupplier.hpp>
++#include <com/sun/star/chart/XAxisYSupplier.hpp>
++#include <com/sun/star/chart/XChartDataArray.hpp>
++#include <com/sun/star/chart/XChartDocument.hpp>
++#include <com/sun/star/chart2/XAnyDescriptionAccess.hpp>
++#include <com/sun/star/chart2/XChartDocument.hpp>
++#include <com/sun/star/chart2/XInternalDataProvider.hpp>
++#include <com/sun/star/chart2/XTitled.hpp>
++#include <com/sun/star/chart2/data/XDataSource.hpp>
++#include <com/sun/star/drawing/FillStyle.hpp>
++#include <com/sun/star/drawing/LineCap.hpp>
++#include <com/sun/star/drawing/LineJoint.hpp>
++#include <com/sun/star/drawing/LineStyle.hpp>
++#include <com/sun/star/presentation/EffectNodeType.hpp>
++#include <com/sun/star/presentation/EffectPresetClass.hpp>
++#include <com/sun/star/presentation/ParagraphTarget.hpp>
++#include <com/sun/star/table/XTable.hpp>
++#include <com/sun/star/text/XText.hpp>
++#include <com/sun/star/util/XCloneable.hpp>
++#include <com/sun/star/util/XComplexColor.hpp>
++#include <com/sun/star/util/XModifiable.hpp>
++
++#include <basegfx/polygon/b2dpolygontools.hxx>
++#include <basegfx/polygon/b2dpolypolygontools.hxx>
++#include <comphelper/extract.hxx>
++#include <comphelper/scopeguard.hxx>
++#include <comphelper/servicehelper.hxx>
++#include <comphelper/sequence.hxx>
++#include <docmodel/theme/ColorSet.hxx>
++#include <docmodel/theme/Theme.hxx>
++#include <docmodel/uno/UnoComplexColor.hxx>
++#include <editeng/colritem.hxx>
++#include <editeng/editeng.hxx>
++#include <editeng/eeitem.hxx>
++#include <editeng/numitem.hxx>
++#include <editeng/outliner.hxx>
++#include <editeng/outlobj.hxx>
++#include <editeng/editobj.hxx>
++#include <editeng/fhgtitem.hxx>
++#include <o3tl/unit_conversion.hxx>
++#include <o3tl/string_view.hxx>
++#include <rtl/ustrbuf.hxx>
++#include <sfx2/app.hxx>
++#include <sfx2/bindings.hxx>
++#include <sfx2/dispatch.hxx>
++#include <sfx2/docfile.hxx>
++#include <sfx2/docfilt.hxx>
++#include <sfx2/fcontnr.hxx>
++#include <sfx2/lokhelper.hxx>
++#include <sfx2/sfxsids.hrc>
++#include <sfx2/viewfrm.hxx>
++#include <svl/itemiter.hxx>
++#include <svl/undo.hxx>
++#include <svx/sdr/table/tablecontroller.hxx>
++#include <svx/sdgcpitm.hxx>
++#include <svx/svddef.hxx>
++#include <svx/svdlayer.hxx>
++#include <svx/svdetc.hxx>
++#include <svx/svditer.hxx>
++#include <svx/svdograf.hxx>
++#include <svx/svdomedia.hxx>
++#include <svx/svdoole2.hxx>
++#include <svx/svdopath.hxx>
++#include <svx/svdorect.hxx>
++#include <svx/svdotable.hxx>
++#include <svx/svdotext.hxx>
++#include <svx/svdoutl.hxx>
++#include <svx/sdr/properties/properties.hxx>
++#include <svx/svdundo.hxx>
++#include <svx/sdtagitm.hxx>
++#include <svx/xbtmpit.hxx>
++#include <svx/xfillit0.hxx>
++#include <svx/xflbmtit.hxx>
++#include <svx/xflbstit.hxx>
++#include <svx/xflclit.hxx>
++#include <svx/xfltrit.hxx>
++#include <editeng/flditem.hxx>
++#include <svx/svxids.hrc>
++#include <svx/xlnclit.hxx>
++#include <svx/xlncapit.hxx>
++#include <svx/xlinjoit.hxx>
++#include <svx/xlineit0.hxx>
++#include <svx/xlntrit.hxx>
++#include <svx/xlnwtit.hxx>
++#include <tools/urlobj.hxx>
++#include <tools/helpers.hxx>
++#include <tools/json_writer.hxx>
++#include <tools/stream.hxx>
++#include <vcl/graphicfilter.hxx>
++#include <vcl/svapp.hxx>
++
++#include <CustomAnimationEffect.hxx>
++#include <CustomAnimationPreset.hxx>
++#include <app.hrc>
++#include <DrawDocShell.hxx>
++#include <DrawViewShell.hxx>
++#include <ViewShellBase.hxx>
++#include <drawdoc.hxx>
++#include <drawview.hxx>
++#include <sdpage.hxx>
++#include <sdresid.hxx>
++#include <sdundogr.hxx>
++#include <strings.hrc>
++#include <strings.hxx>
++#include <sdundo.hxx>
++#include <undoanim.hxx>
++#include <undoback.hxx>
++#include <undoheaderfooter.hxx>
++#include <unchss.hxx>
++#include <UndoThemeChange.hxx>
++#include <unokywds.hxx>
++#include <unomodel.hxx>
++#include <unopage.hxx>
++
++using namespace css;
++
++namespace sd
++{
++namespace
++{
++typedef boost::property_tree::ptree Tree;
++
++OUString words(const Tree& rTree, const char* pName)
++{
++    return OUString::fromUtf8(rTree.get<std::string>(pName, std::string()));
++}
++
++/// Leaves a slide out of the show, or takes it in again.
++class UndoHidden final : public SdUndoAction
++{
++    rtl::Reference<SdPage> mxPage;
++    const bool mbHidden;
++
++public:
++    UndoHidden(SdDrawDocument& rDoc, SdPage* pPage, bool bHidden)
++        : SdUndoAction(rDoc)
++        , mxPage(pPage)
++        , mbHidden(bHidden)
++    {
++        Redo();
++    }
++    void Undo() override { mxPage->SetExcluded(!mbHidden); }
++    void Redo() override { mxPage->SetExcluded(mbHidden); }
++};
++
++/// All that somebody can change in a chart: its picture, title, look and numbers.
++class ChartState
++{
++    uno::Reference<chart2::XChartDocument> mxLook;
++    uno::Reference<chart2::XAnyDescriptionAccess> mxNumbers;
++
++public:
++    explicit ChartState(const uno::Reference<chart2::XChartDocument>& rChart)
++    {
++        uno::Reference<util::XCloneable> xLook(rChart, uno::UNO_QUERY_THROW);
++        mxLook.set(xLook->createClone(), uno::UNO_QUERY_THROW);
++        if (uno::Reference<util::XCloneable> xNumbers{ rChart->getDataProvider(), uno::UNO_QUERY })
++            mxNumbers.set(xNumbers->createClone(), uno::UNO_QUERY);
++    }
++
++    /// The chart takes the parts over, so this can be done once.
++    void give(const uno::Reference<chart2::XChartDocument>& rChart) const
++    {
++        uno::Reference<frame::XModel> xModel(rChart, uno::UNO_QUERY_THROW);
++        xModel->lockControllers();
++        comphelper::ScopeGuard aGuard([&xModel] { xModel->unlockControllers(); });
++        rChart->setFirstDiagram(mxLook->getFirstDiagram());
++        uno::Reference<chart2::XTitled> xTitled(rChart, uno::UNO_QUERY_THROW), xWas(mxLook, uno::UNO_QUERY_THROW);
++        xTitled->setTitleObject(xWas->getTitleObject());
++        if (uno::Reference<chart2::XAnyDescriptionAccess> xNumbers{ rChart->getDataProvider(), uno::UNO_QUERY }; xNumbers && mxNumbers)
++        {
++            xNumbers->setData(mxNumbers->getData());
++            xNumbers->setAnyRowDescriptions(mxNumbers->getAnyRowDescriptions());
++            xNumbers->setAnyColumnDescriptions(mxNumbers->getAnyColumnDescriptions());
++        }
++        // The series learn of rows and columns that come and go.
++        uno::Reference<chart2::XInternalDataProvider> xProvider(rChart->getDataProvider(), uno::UNO_QUERY);
++        uno::Reference<chart2::data::XDataSource> xUsed(rChart, uno::UNO_QUERY);
++        if (xProvider && xUsed)
++            for (const uno::Reference<chart2::data::XLabeledDataSequence>& rOne : xUsed->getDataSequences())
++            {
++                xProvider->registerDataSequenceForChanges(rOne->getValues());
++                xProvider->registerDataSequenceForChanges(rOne->getLabel());
++            }
++    }
++};
++
++uno::Reference<chart2::XChartDocument> chartOf(SdrObject* pObject)
++{
++    SdrOle2Obj* pChart = dynamic_cast<SdrOle2Obj*>(pObject);
++    if (!pChart || !pChart->IsChart())
++        return nullptr;
++    return uno::Reference<chart2::XChartDocument>(pChart->getXModel(), uno::UNO_QUERY);
++}
++
++void redraw(SdrObject& rChart)
++{
++    rChart.SetChanged();
++    rChart.BroadcastObjectChange();
++}
++
++/// A chart as it was. What it is now is kept for the way back.
++class UndoChart final : public SdUndoAction
++{
++    rtl::Reference<SdrObject> mxObject;
++    std::optional<ChartState> moOther;
++
++    void swap()
++    {
++        try
++        {
++            uno::Reference<chart2::XChartDocument> xChart = chartOf(mxObject.get());
++            if (!xChart || !moOther)
++                return;
++            ChartState aNow(xChart);
++            moOther->give(xChart);
++            moOther.emplace(std::move(aNow));
++            redraw(*mxObject);
++        }
++        catch (const uno::Exception&)
++        {
++        }
++    }
++
++public:
++    UndoChart(SdDrawDocument& rDoc, SdrObject* pObject, ChartState aBefore)
++        : SdUndoAction(rDoc)
++        , mxObject(pObject)
++        , moOther(std::move(aBefore))
++    {
++    }
++    void Undo() override { swap(); }
++    void Redo() override { swap(); }
++};
++
++/// The first row of a table names the columns, or no longer does.
++class UndoHeader final : public SdUndoAction
++{
++    rtl::Reference<sdr::table::SdrTableObj> mxTable;
++    const bool mbOn;
++
++    void set(bool bOn)
++    {
++        uno::Reference<beans::XPropertySet> xTable(mxTable->getUnoShape(), uno::UNO_QUERY_THROW);
++        xTable->setPropertyValue(u"UseFirstRowStyle"_ustr, uno::Any(bOn));
++        mxTable->SetChanged();
++        mxTable->BroadcastObjectChange();
++    }
++
++public:
++    UndoHeader(SdDrawDocument& rDoc, sdr::table::SdrTableObj* pTable, bool bOn)
++        : SdUndoAction(rDoc)
++        , mxTable(pTable)
++        , mbOn(bOn)
++    {
++        Redo();
++    }
++    void Undo() override { set(!mbOn); }
++    void Redo() override { set(mbOn); }
++};
++
++/// Everything that is done in here is one step for the user.
++class Step
++{
++    SfxUndoManager* mpManager;
++
++public:
++    Step(DrawViewShell& rShell, const OUString& rName)
++        : mpManager(rShell.GetDocSh()->GetUndoManager())
++    {
++        if (mpManager)
++            mpManager->EnterListAction(rName, OUString(), 0, rShell.GetViewShellBase().GetViewShellId());
++    }
++    ~Step()
++    {
++        if (mpManager)
++            mpManager->LeaveListAction();
++    }
++    void add(std::unique_ptr<SfxUndoAction> pAction)
++    {
++        if (mpManager)
++            mpManager->AddUndoAction(std::move(pAction));
++    }
++};
++
++class Tools
++{
++    DrawViewShell& mrShell;
++    SdDrawDocument& mrDoc;
++    const Tree& mrAsked;
++    tools::JsonWriter& mrOut;
++
++public:
++    Tools(DrawViewShell& rShell, SdDrawDocument& rDoc, const Tree& rAsked, tools::JsonWriter& rOut)
++        : mrShell(rShell)
++        , mrDoc(rDoc)
++        , mrAsked(rAsked)
++        , mrOut(rOut)
++    {
++    }
++
++    bool run()
++    {
++        const std::string aDo = mrAsked.get<std::string>("do", std::string());
++        // A slide that is moved or copied keeps the names of its shapes: PowerPoint's Morph finds its pairs by them.
++        mrDoc.DoMakePageObjectsNamesUnique(false);
++        if (aDo == "slides")
++            slides();
++        else if (aDo == "objects")
++            objects();
++        else if (aDo == "effects")
++            effects();
++        else if (aDo == "presets")
++            presets();
++        else if (aDo == "chosen")
++            chosen();
++        else if (aDo == "get")
++            get();
++        else if (aDo == "chart")
++            chart();
++        else if (aDo == "drawn")
++            drawn();
++        else if (aDo == "barriers")
++            barriers();
++        else
++        {
++            // The words that are being written belong to their object first.
++            if (aDo != "mark" && aDo != "cellfill" && mrShell.GetDrawView()->IsTextEdit())
++                mrShell.GetDrawView()->SdrEndTextEdit();
++            if (aDo == "notes")
++                notes();
++            else if (aDo == "transition")
++                transition();
++            else if (aDo == "layout")
++                layout();
++            else if (aDo == "design")
++                design();
++            else if (aDo == "colours")
++                colours();
++            else if (aDo == "footer")
++                footer();
++            else if (aDo == "size")
++                size();
++            else if (aDo == "mark")
++                mark();
++            else if (aDo == "describe")
++                describe();
++            else if (aDo == "crop")
++                crop();
++            else if (aDo == "ink")
++                ink();
++            else if (aDo == "rub")
++                rub();
++            else if (aDo == "title")
++                title();
++            else if (aDo == "header")
++                header();
++            else if (aDo == "typed")
++                typed();
++            else if (aDo == "rechart")
++                rechart();
++            else if (aDo == "newchart")
++                newChart();
++            else if (aDo == "set")
++                set();
++            else if (aDo == "film")
++                film();
++            else if (aDo == "ground")
++                ground();
++            else if (aDo == "twin")
++                twin();
++            else if (aDo == "cellfill")
++                cellFill();
++            else if (aDo == "new")
++                add();
++            else if (aDo == "effect")
++                effect();
++            else if (aDo == "order")
++                order();
++            else if (aDo == "drop")
++                drop();
++            else if (aDo == "hide")
++                hide();
++            else if (aDo == "copy")
++                copy();
++            else if (aDo == "masters")
++            {
++                if (mrAsked.get<bool>("on", false))
++                    strangers();
++                mrShell.GetViewShellBase().setEditMode(mrAsked.get<bool>("on", false) ? 1 : 0);
++                return true;
++            }
++            else
++                return false;
++            if (aDo != "mark")
++                mrDoc.SetChanged();
++            // The app shows by these whether there is something to undo.
++            mrShell.GetViewFrame()->GetBindings().Invalidate(SID_UNDO);
++            mrShell.GetViewFrame()->GetBindings().Invalidate(SID_REDO);
++        }
++        return true;
++    }
++
++private:
++    SdPage* page(const char* pName = "slide")
++    {
++        return find(mrAsked.get<std::string>(pName, std::string()));
++    }
++
++    /// A slide is known by its number that never changes, so that a request that comes late means the right one.
++    SdPage* find(const std::string& rId)
++    {
++        for (sal_uInt16 n = 0; n < mrDoc.GetSdPageCount(PageKind::Standard); ++n)
++        {
++            SdPage* pPage = mrDoc.GetSdPage(n, PageKind::Standard);
++            if (std::to_string(pPage->GetUniqueID()) == rId)
++                return pPage;
++        }
++        return nullptr;
++    }
++
++    std::vector<SdPage*> pages()
++    {
++        std::vector<SdPage*> aPages;
++        if (auto pList = mrAsked.get_child_optional("slides"))
++        {
++            for (const auto& rOne : *pList)
++                if (SdPage* pPage = find(rOne.second.data()))
++                    aPages.push_back(pPage);
++        }
++        else
++            for (sal_uInt16 n = 0; n < mrDoc.GetSdPageCount(PageKind::Standard); ++n)
++                aPages.push_back(mrDoc.GetSdPage(n, PageKind::Standard));
++        return aPages;
++    }
++
++    SdPage* notesOf(SdPage* pPage) { return mrDoc.GetSdPage((pPage->GetPageNum() - 1) / 2, PageKind::Notes); }
++
++    static OUString textOf(const SdrObject* pObject)
++    {
++        const SdrTextObj* pText = DynCastSdrTextObj(pObject);
++        if (!pText)
++            return OUString();
++        const OutlinerParaObject* pWords = pText->GetOutlinerParaObject();
++        if (!pWords || pObject->IsEmptyPresObj())
++            return OUString();
++        OUStringBuffer aAll;
++        for (sal_Int32 n = 0; n < pWords->GetTextObject().GetParagraphCount(); ++n)
++        {
++            if (n)
++                aAll.append('\n');
++            const OUString aText = pWords->GetTextObject().GetText(n);
++            std::vector<EECharAttrib> aFields;
++            pWords->GetTextObject().GetCharAttribs(n, aFields);
++            // Links and dates stand in the text as one sign.
++            sal_Int32 nFrom = 0;
++            for (const EECharAttrib& rOne : aFields)
++                if (rOne.pAttr->Which() == EE_FEATURE_FIELD && rOne.nStart >= nFrom)
++                {
++                    const SvxFieldData* pField = static_cast<const SvxFieldItem*>(rOne.pAttr)->GetField();
++                    const SvxURLField* pLink = dynamic_cast<const SvxURLField*>(pField);
++                    aAll.append(aText.subView(nFrom, rOne.nStart - nFrom));
++                    if (pLink)
++                        aAll.append(pLink->GetRepresentation());
++                    nFrom = std::min(rOne.nEnd, aText.getLength());
++                }
++            aAll.append(aText.subView(nFrom));
++        }
++        return aAll.makeStringAndClear();
++    }
++
++    static OUString layoutOf(const SdPage* pPage)
++    {
++        const OUString& rName = pPage->GetLayoutName();
++        const sal_Int32 nEnd = rName.indexOf(SD_LT_SEPARATOR);
++        return nEnd < 0 ? rName : rName.copy(0, nEnd);
++    }
++
++    void slides()
++    {
++        {
++            auto aList = mrOut.startArray("slides");
++            for (SdPage* pPage : pages())
++            {
++                auto aOne = mrOut.startStruct();
++                mrOut.put("id", OUString::number(pPage->GetUniqueID()));
++                mrOut.put("name", pPage->GetName());
++                // What the renderer of the slide show knows it by.
++                mrOut.put("hash", OUString::fromUtf8(GetInterfaceHash(cppu::getXWeak(comphelper::getFromUnoTunnel<SdDrawPage>(pPage->getUnoPage())))));
++                mrOut.put("hidden", pPage->IsExcluded());
++                mrOut.put("layout", layoutOf(pPage));
++                mrOut.put("kind", static_cast<sal_Int32>(pPage->GetAutoLayout()));
++                mrOut.put("title", textOf(pPage->GetPresObj(PresObjKind::Title)));
++                if (SdPage* pNotes = notesOf(pPage))
++                    mrOut.put("notes", textOf(pNotes->GetPresObj(PresObjKind::Notes)));
++                mrOut.put("after", pPage->GetPresChange() == PresChange::Auto ? pPage->GetTime() : -1.0);
++                mrOut.put("effects", pPage->hasAnimationNode() ? pPage->getMainSequence()->getCount() : sal_Int32(0));
++                {
++                    auto aIds = mrOut.startArray("objects");
++                    for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++                        mrOut.putSimpleValue(OUString::number(pPage->GetObj(n)->GetUniqueID()));
++                }
++                {
++                    auto aNode = mrOut.startNode("transition");
++                    mrOut.put("type", static_cast<sal_Int32>(pPage->getTransitionType()));
++                    mrOut.put("subtype", static_cast<sal_Int32>(pPage->getTransitionSubtype()));
++                    mrOut.put("direction", pPage->getTransitionDirection());
++                    mrOut.put("colour", pPage->getTransitionFadeColor());
++                    mrOut.put("length", pPage->getTransitionDuration());
++                }
++                const HeaderFooterSettings& rFooter = pPage->getHeaderFooterSettings();
++                auto aNode = mrOut.startNode("footer");
++                mrOut.put("number", rFooter.mbSlideNumberVisible);
++                mrOut.put("words", rFooter.mbFooterVisible);
++                mrOut.put("text", rFooter.maFooterText);
++                mrOut.put("date", rFooter.mbDateTimeVisible);
++                mrOut.put("fixed", rFooter.mbDateTimeIsFixed);
++                mrOut.put("day", rFooter.maDateTimeText);
++            }
++        }
++        auto aList = mrOut.startArray("layouts");
++        for (sal_uInt16 n = 0; n < mrDoc.GetMasterSdPageCount(PageKind::Standard); ++n)
++        {
++            SdPage* pMaster = mrDoc.GetMasterSdPage(n, PageKind::Standard);
++            auto aOne = mrOut.startStruct();
++            mrOut.put("name", layoutOf(pMaster));
++            sal_Int32 nUsed = 0;
++            for (sal_uInt16 p = 0; p < mrDoc.GetSdPageCount(PageKind::Standard); ++p)
++            {
++                SdPage* pPage = mrDoc.GetSdPage(p, PageKind::Standard);
++                if (pPage->TRG_HasMasterPage() && &pPage->TRG_GetMasterPage() == pMaster)
++                    ++nUsed;
++            }
++            mrOut.put("used", nUsed);
++            if (std::shared_ptr<model::Theme> const& pTheme = pMaster->getSdrPageProperties().getTheme())
++            {
++                mrOut.put("theme", pTheme->GetName());
++                if (std::shared_ptr<model::ColorSet> const& pColours = pTheme->getColorSet())
++                {
++                    auto aColours = mrOut.startArray("colours");
++                    for (sal_Int32 nColour = 0; nColour < 12; ++nColour)
++                        mrOut.putSimpleValue(OUString::number(sal_Int32(pColours->getColor(static_cast<model::ThemeColorType>(nColour)))));
++                }
++            }
++        }
++    }
++
++    // Objects
++
++    void objects()
++    {
++        auto aList = mrOut.startArray("objects");
++        SdPage* pPage = page();
++        if (!pPage)
++            return;
++        const SdrMarkList& rMarked = mrShell.GetDrawView()->GetMarkedObjectList();
++        for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++        {
++            SdrObject* pObject = pPage->GetObj(n);
++            auto aOne = mrOut.startStruct();
++            mrOut.put("id", OUString::number(pObject->GetUniqueID()));
++            mrOut.put("kind", static_cast<sal_Int32>(pObject->GetObjIdentifier()));
++            mrOut.put("place", static_cast<sal_Int32>(pPage->GetPresObjKind(pObject)));
++            mrOut.put("empty", pObject->IsEmptyPresObj());
++            mrOut.put("name", pObject->GetName());
++            mrOut.put("title", pObject->GetTitle());
++            mrOut.put("words", pObject->GetDescription());
++            mrOut.put("decorative", pObject->IsDecorative());
++            mrOut.put("shown", pObject->IsVisible());
++            mrOut.put("text", textOf(pObject));
++            mrOut.put("marked", rMarked.FindObject(pObject) != SAL_MAX_SIZE);
++            const tools::Rectangle& rBox = pObject->GetSnapRect();
++            mrOut.put("box", OUString(OUString::number(rBox.Left()) + "," + OUString::number(rBox.Top()) + "," + OUString::number(rBox.GetWidth()) + "," + OUString::number(rBox.GetHeight())));
++            if (SdrGrafObj* pPicture = dynamic_cast<SdrGrafObj*>(pObject))
++            {
++                const Size aSize = whole(*pPicture);
++                const SdrGrafCropItem& rCrop = pPicture->GetMergedItem(SDRATTR_GRAFCROP);
++                auto aNode = mrOut.startNode("picture");
++                mrOut.put("width", aSize.Width());
++                mrOut.put("height", aSize.Height());
++                mrOut.put("left", rCrop.GetLeft());
++                mrOut.put("top", rCrop.GetTop());
++                mrOut.put("right", rCrop.GetRight());
++                mrOut.put("bottom", rCrop.GetBottom());
++            }
++            if (const SdrOle2Obj* pOther = dynamic_cast<const SdrOle2Obj*>(pObject); pOther && pOther->IsChart())
++                mrOut.put("chart", true);
++            if (auto pTable = dynamic_cast<const sdr::table::SdrTableObj*>(pObject))
++                mrOut.put("cells", pTable->getRowCount() * pTable->getColumnCount());
++        }
++    }
++
++    /// What is chosen on the slide that is shown, and the object that is being written in.
++    void chosen()
++    {
++        DrawView* pView = mrShell.GetDrawView();
++        if (SdPage* pPage = mrShell.GetActualPage())
++            mrOut.put("slide", OUString::number(pPage->GetUniqueID()));
++        if (SdrTextObj* pText = pView->IsTextEdit() ? pView->GetTextEditObject() : nullptr)
++            mrOut.put("writing", OUString::number(pText->GetUniqueID()));
++        const SdrMarkList& rMarked = pView->GetMarkedObjectList();
++        auto aList = mrOut.startArray("objects");
++        for (size_t n = 0; n < rMarked.GetMarkCount(); ++n)
++            mrOut.putSimpleValue(OUString::number(rMarked.GetMark(n)->GetMarkedSdrObj()->GetUniqueID()));
++    }
++
++    /// The size of a picture as it came, in hundredths of a millimetre.
++    static Size whole(const SdrGrafObj& rPicture)
++    {
++        const Graphic& rGraphic = rPicture.GetGraphic();
++        const MapMode aWanted(MapUnit::Map100thMM);
++        if (rGraphic.GetPrefMapMode().GetMapUnit() == MapUnit::MapPixel)
++            return Application::GetDefaultDevice()->PixelToLogic(rGraphic.GetPrefSize(), aWanted);
++        return OutputDevice::LogicToLogic(rGraphic.GetPrefSize(), rGraphic.GetPrefMapMode(), aWanted);
++    }
++
++    SdrObject* object(SdPage* pPage, const std::string& rId)
++    {
++        for (size_t n = 0; pPage && n < pPage->GetObjCount(); ++n)
++            if (std::to_string(pPage->GetObj(n)->GetUniqueID()) == rId)
++                return pPage->GetObj(n);
++        return nullptr;
++    }
++
++    void mark()
++    {
++        DrawView* pView = mrShell.GetDrawView();
++        SdrObject* pObject = object(mrShell.GetActualPage(), mrAsked.get<std::string>("object", std::string()));
++        SdrPageView* pPageView = pView->GetSdrPageView();
++        if (!pObject || !pPageView)
++            return;
++        if (pView->IsTextEdit())
++            pView->SdrEndTextEdit();
++        // One more, or one less when it is chosen already.
++        const bool bMore = mrAsked.get<bool>("more", false);
++        if (!bMore)
++            pView->UnmarkAll();
++        pView->MarkObj(pObject, pPageView, bMore && pView->IsObjMarked(pObject));
++    }
++
++    /// What a screen reader says about an object, and its name in the list.
++    void describe()
++    {
++        SdrObject* pObject = object(page(), mrAsked.get<std::string>("object", std::string()));
++        if (!pObject)
++            return;
++        Step aStep(mrShell, u"Describe object"_ustr);
++        // Each of these notes its own step.
++        if (mrAsked.get_child_optional("name"))
++            pObject->SetName(words(mrAsked, "name"));
++        if (mrAsked.get_child_optional("title"))
++            pObject->SetTitle(words(mrAsked, "title"));
++        if (mrAsked.get_child_optional("words"))
++            pObject->SetDescription(words(mrAsked, "words"));
++        if (mrAsked.get_child_optional("decorative"))
++            pObject->SetDecorative(mrAsked.get<bool>("decorative", false));
++        if (mrAsked.get_child_optional("order"))
++        {
++            SdrPage* pPage = pObject->getSdrPageFromSdrObject();
++            const size_t nTo = std::min(mrAsked.get<size_t>("order", 0), pPage->GetObjCount() - 1);
++            const size_t nFrom = pObject->GetOrdNum();
++            if (nTo != nFrom)
++            {
++                aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoObjectOrdNum(*pObject, nFrom, nTo));
++                pPage->SetObjectOrdNum(nFrom, nTo);
++            }
++        }
++    }
++
++    /// Cuts the sides of a picture, in hundredths of a millimetre of its own size, and lays it into a box.
++    void crop()
++    {
++        SdrGrafObj* pPicture = dynamic_cast<SdrGrafObj*>(object(page(), mrAsked.get<std::string>("object", std::string())));
++        if (!pPicture)
++            return;
++        Step aStep(mrShell, u"Crop picture"_ustr);
++        aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoAttrObject(*pPicture));
++        aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoGeoObject(*pPicture));
++        const tools::Rectangle aBox(Point(mrAsked.get<tools::Long>("x", 0), mrAsked.get<tools::Long>("y", 0)), Size(mrAsked.get<tools::Long>("wide", 1), mrAsked.get<tools::Long>("high", 1)));
++        pPicture->SetMergedItem(SdrGrafCropItem(mrAsked.get<sal_Int32>("left", 0), mrAsked.get<sal_Int32>("top", 0), mrAsked.get<sal_Int32>("right", 0), mrAsked.get<sal_Int32>("bottom", 0)));
++        pPicture->SetSnapRect(aBox);
++        mrShell.GetDrawView()->AdjustMarkHdl();
++    }
++
++    // What shuts somebody out who does not see the slides, or does not see them well.
++
++    void barrier(const char* pWhich, const SdPage& rPage, const SdrObject* pObject, const OUString& rText)
++    {
++        auto aOne = mrOut.startStruct();
++        mrOut.put("which", pWhich);
++        mrOut.put("slide", OUString::number(rPage.GetUniqueID()));
++        if (pObject)
++        {
++            mrOut.put("object", OUString::number(pObject->GetUniqueID()));
++            mrOut.put("name", pObject->GetName());
++        }
++        mrOut.put("text", rText.copy(0, std::min<sal_Int32>(rText.getLength(), 120)));
++    }
++
++    /// How bright a colour is for the eye, as the rules for web pages count it.
++    static double bright(const Color& rColour)
++    {
++        const auto one = [](sal_uInt8 n) { const double f = n / 255.0; return f <= 0.03928 ? f / 12.92 : std::pow((f + 0.055) / 1.055, 2.4); };
++        return 0.2126 * one(rColour.GetRed()) + 0.7152 * one(rColour.GetGreen()) + 0.0722 * one(rColour.GetBlue());
++    }
++    static double contrast(const Color& rOne, const Color& rOther)
++    {
++        const double a = bright(rOne), b = bright(rOther);
++        return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05);
++    }
++
++    /// The one colour of a filling. Nothing where it has several, or lets something through.
++    static std::optional<Color> plain(const SfxItemSet& rItems)
++    {
++        if (rItems.Get(XATTR_FILLSTYLE).GetValue() != drawing::FillStyle_SOLID || rItems.Get(XATTR_FILLTRANSPARENCE).GetValue() > 10)
++            return std::nullopt;
++        return rItems.Get(XATTR_FILLCOLOR).GetColorValue();
++    }
++
++    /// What lies behind the words of an object, where that is one colour.
++    static std::optional<Color> behind(const SdPage& rPage, const SdrObject& rObject)
++    {
++        const auto see = [](const SdrObject& rOne) { return rOne.GetMergedItem(XATTR_FILLSTYLE).GetValue() != drawing::FillStyle_NONE; };
++        if (see(rObject))
++            return plain(rObject.GetMergedItemSet());
++        const tools::Rectangle aBox = rObject.GetSnapRect();
++        for (size_t n = rObject.GetOrdNum(); n-- > 0;)
++        {
++            const SdrObject* pUnder = rPage.GetObj(n);
++            if (!pUnder->GetSnapRect().Overlaps(aBox) || pUnder->IsEmptyPresObj())
++                continue;
++            const bool bShape = dynamic_cast<const SdrTextObj*>(pUnder) && !dynamic_cast<const SdrGrafObj*>(pUnder) && !dynamic_cast<const SdrOle2Obj*>(pUnder)
++                                && !dynamic_cast<const sdr::table::SdrTableObj*>(pUnder);
++            if (bShape && !see(*pUnder))
++                continue;
++            return bShape && pUnder->GetSnapRect().Contains(aBox) ? plain(pUnder->GetMergedItemSet()) : std::nullopt;
++        }
++        const SfxItemSet& rOwn = rPage.getSdrPageProperties().GetItemSet();
++        if (rOwn.Get(XATTR_FILLSTYLE).GetValue() != drawing::FillStyle_NONE)
++            return plain(rOwn);
++        if (!rPage.TRG_HasMasterPage())
++            return std::nullopt;
++        // Pictures and shapes of the layout may lie behind the words too.
++        SdrPage& rMaster = rPage.TRG_GetMasterPage();
++        for (size_t n = 0; n < rMaster.GetObjCount(); ++n)
++            if (const SdrObject* pUnder = rMaster.GetObj(n); !static_cast<SdPage&>(rMaster).IsPresObj(pUnder) && pUnder->GetSnapRect().Overlaps(aBox))
++                return std::nullopt;
++        const SfxItemSet& rTheirs = rMaster.getSdrPageProperties().GetItemSet();
++        if (rTheirs.Get(XATTR_FILLSTYLE).GetValue() == drawing::FillStyle_NONE)
++            return COL_WHITE;
++        return plain(rTheirs);
++    }
++
++    /// The first words of an object that can hardly be read on what lies behind them.
++    static OUString faint(const SdrTextObj& rText, const Color& rBehind)
++    {
++        const OutlinerParaObject* pWords = rText.GetOutlinerParaObject();
++        if (!pWords)
++            return OUString();
++        const EditTextObject& rWords = pWords->GetTextObject();
++        const auto bad = [&rBehind](const Color& rColour, sal_uInt32 nHeight) {
++            // Large letters need less.
++            return !rColour.IsTransparent() && rColour != COL_AUTO && contrast(rColour, rBehind) < (nHeight >= 635 ? 3.0 : 4.5);
++        };
++        for (sal_Int32 nPara = 0; nPara < rWords.GetParagraphCount(); ++nPara)
++        {
++            const OUString aText = rWords.GetText(nPara);
++            if (o3tl::trim(aText).empty())
++                continue;
++            const SfxItemSet& rPara = rWords.GetParaAttribs(nPara);
++            const SvxColorItem* pColour = rPara.GetItemIfSet(EE_CHAR_COLOR, false);
++            const SvxFontHeightItem* pHeight = rPara.GetItemIfSet(EE_CHAR_FONTHEIGHT, false);
++            const Color aBase = pColour ? pColour->getColor() : rText.GetMergedItem(EE_CHAR_COLOR).getColor();
++            const sal_uInt32 nBase = pHeight ? pHeight->GetHeight() : rText.GetMergedItem(EE_CHAR_FONTHEIGHT).GetHeight();
++            std::vector<EECharAttrib> aAll;
++            rWords.GetCharAttribs(nPara, aAll);
++            const auto heightAt = [&](sal_Int32 nAt) {
++                for (const EECharAttrib& rOne : aAll)
++                    if (rOne.pAttr->Which() == EE_CHAR_FONTHEIGHT && rOne.nStart <= nAt && nAt < rOne.nEnd)
++                        return static_cast<const SvxFontHeightItem*>(rOne.pAttr)->GetHeight();
++                return nBase;
++            };
++            sal_Int32 nCovered = 0;
++            for (const EECharAttrib& rOne : aAll)
++            {
++                if (rOne.pAttr->Which() != EE_CHAR_COLOR || rOne.nStart >= rOne.nEnd)
++                    continue;
++                nCovered += rOne.nEnd - rOne.nStart;
++                const OUString aPart = aText.copy(rOne.nStart, std::min(rOne.nEnd, aText.getLength()) - rOne.nStart);
++                if (!o3tl::trim(aPart).empty() && bad(static_cast<const SvxColorItem*>(rOne.pAttr)->getColor(), heightAt(rOne.nStart)))
++                    return aPart;
++            }
++            if (nCovered < aText.getLength() && bad(aBase, heightAt(0)))
++                return aText;
++        }
++        return OUString();
++    }
++
++    /// Links whose words are only their address.
++    void links(const SdPage& rPage, const SdrTextObj& rText)
++    {
++        const OutlinerParaObject* pWords = rText.GetOutlinerParaObject();
++        if (!pWords)
++            return;
++        const EditTextObject& rWords = pWords->GetTextObject();
++        for (sal_Int32 nPara = 0; nPara < rWords.GetParagraphCount(); ++nPara)
++        {
++            std::vector<EECharAttrib> aAll;
++            rWords.GetCharAttribs(nPara, aAll);
++            for (const EECharAttrib& rOne : aAll)
++                if (rOne.pAttr->Which() == EE_FEATURE_FIELD)
++                    if (const SvxURLField* pLink = dynamic_cast<const SvxURLField*>(static_cast<const SvxFieldItem*>(rOne.pAttr)->GetField()))
++                    {
++                        const OUString aShown = pLink->GetRepresentation().trim();
++                        if (aShown.isEmpty() || aShown == pLink->GetURL() || aShown.startsWithIgnoreAsciiCase("http://") || aShown.startsWithIgnoreAsciiCase("https://"))
++                            barrier("link", rPage, &rText, pLink->GetURL());
++                    }
++        }
++    }
++
++    static OUString titleOf(const SdPage& rPage)
++    {
++        for (size_t n = 0; n < rPage.GetObjCount(); ++n)
++            if (const SdrObject* pObject = rPage.GetObj(n); rPage.GetPresObjKind(const_cast<SdrObject*>(pObject)) == PresObjKind::Title && !pObject->IsEmptyPresObj())
++                return textOf(pObject).trim();
++        return OUString();
++    }
++
++    void barriers()
++    {
++        auto aList = mrOut.startArray("barriers");
++        std::set<OUString> aTitles;
++        for (sal_uInt16 nPage = 0; nPage < mrDoc.GetSdPageCount(PageKind::Standard); ++nPage)
++        {
++            const SdPage& rPage = *mrDoc.GetSdPage(nPage, PageKind::Standard);
++            const OUString aTitle = titleOf(rPage);
++            if (aTitle.isEmpty())
++                barrier("title", rPage, nullptr, OUString());
++            else if (!aTitles.insert(aTitle.toAsciiLowerCase()).second)
++                barrier("sameTitle", rPage, nullptr, aTitle);
++            for (size_t n = 0; n < rPage.GetObjCount(); ++n)
++            {
++                SdrObject* pObject = rPage.GetObj(n);
++                if (pObject->IsEmptyPresObj() || !pObject->IsVisible())
++                    continue;
++                const OUString aText = textOf(pObject).trim();
++                const bool bLine = pObject->GetObjIdentifier() == SdrObjKind::Line || pObject->GetObjIdentifier() == SdrObjKind::Edge;
++                const auto pTable = dynamic_cast<sdr::table::SdrTableObj*>(pObject);
++                if (!pTable && !bLine && aText.isEmpty() && !pObject->IsDecorative() && o3tl::trim(pObject->GetTitle()).empty() && o3tl::trim(pObject->GetDescription()).empty())
++                {
++                    // An empty box that is not to be seen shuts nobody out.
++                    if (pObject->GetObjIdentifier() != SdrObjKind::Text)
++                        barrier("noWords", rPage, pObject, OUString());
++                }
++                if (pTable)
++                {
++                    if (pTable->getRowCount() > 1 && !pTable->getTableStyleSettings().mbUseFirstRow)
++                        barrier("noHeader", rPage, pObject, aText);
++                    continue;
++                }
++                const SdrTextObj* pText = DynCastSdrTextObj(pObject);
++                if (!pText || aText.isEmpty())
++                    continue;
++                links(rPage, *pText);
++                if (const std::optional<Color> oBehind = behind(rPage, *pObject))
++                    if (const OUString aFaint = faint(*pText, *oBehind); !aFaint.isEmpty())
++                        barrier("faint", rPage, pObject, aFaint);
++            }
++        }
++    }
++
++    /// Gives a slide a title. One without a place for it gets it above the slide, where a screen reader finds it and nobody sees it.
++    void title()
++    {
++        SdPage* pPage = page();
++        const OUString aText = words(mrAsked, "text").trim();
++        if (!pPage || aText.isEmpty())
++            return;
++        Step aStep(mrShell, SdResId(STR_UNDO_CHANGE_TITLE_AND_LAYOUT));
++        SdrTextObj* pTitle = DynCastSdrTextObj(pPage->GetPresObj(PresObjKind::Title));
++        if (pTitle)
++            aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoObjectSetText(*pTitle, 0));
++        else
++        {
++            const tools::Long nWide = pPage->GetWidth(), nHigh = pPage->GetHeight() / 8;
++            pTitle = DynCastSdrTextObj(pPage->CreatePresObj(PresObjKind::Title, false, tools::Rectangle(Point(nWide / 20, -nHigh - nHigh / 4), Size(nWide - nWide / 10, nHigh))));
++            if (!pTitle)
++                return;
++            // It is read first.
++            pPage->SetObjectOrdNum(pTitle->GetOrdNum(), 0);
++            aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoNewObject(*pTitle));
++        }
++        pTitle->SetEmptyPresObj(false);
++        pTitle->SetText(aText);
++        pTitle->BroadcastObjectChange();
++    }
++
++    /// The first row of a table names its columns.
++    void header()
++    {
++        auto pTable = dynamic_cast<sdr::table::SdrTableObj*>(object(page(), mrAsked.get<std::string>("object", std::string())));
++        if (!pTable)
++            return;
++        Step aStep(mrShell, u"Heading row"_ustr);
++        aStep.add(std::make_unique<UndoHeader>(mrDoc, pTable, mrAsked.get<bool>("on", true)));
++    }
++
++    // What is drawn by hand is a shape with lines, known by its name. Places come in twips, as the app counts.
++
++    static constexpr OUString INK = u"Ink"_ustr;
++    static double inHundredths(double fTwips) { return o3tl::convert(fTwips, o3tl::Length::twip, o3tl::Length::mm100); }
++
++    static SdrPathObj* inkOf(SdrObject* pObject) { return pObject && pObject->GetName().startsWith(INK) ? dynamic_cast<SdrPathObj*>(pObject) : nullptr; }
++
++    /// Lines of one pen, which become one drawing.
++    void ink()
++    {
++        SdPage* pPage = page();
++        const auto pLines = mrAsked.get_child_optional("lines");
++        if (!pPage || !pLines)
++            return;
++        basegfx::B2DPolyPolygon aAll;
++        for (const auto& rLine : *pLines)
++        {
++            basegfx::B2DPolygon aLine;
++            std::optional<double> oAcross;
++            for (const auto& rOne : rLine.second)
++            {
++                const double fOne = inHundredths(OUString::fromUtf8(rOne.second.data()).toDouble());
++                if (oAcross)
++                {
++                    aLine.append(basegfx::B2DPoint(*oAcross, fOne));
++                    oAcross.reset();
++                }
++                else
++                    oAcross = fOne;
++            }
++            if (aLine.count() > 1)
++                aAll.append(aLine);
++        }
++        if (!aAll.count())
++            return;
++        Step aStep(mrShell, INK);
++        rtl::Reference<SdrPathObj> pInk = new SdrPathObj(mrDoc, SdrObjKind::PolyLine, aAll);
++        sal_Int32 nNumber = 1;
++        for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++            if (pPage->GetObj(n)->GetName().startsWith(INK))
++                ++nNumber;
++        pPage->InsertObject(pInk.get());
++        pInk->SetMergedItem(XFillStyleItem(drawing::FillStyle_NONE));
++        pInk->SetMergedItem(XLineStyleItem(drawing::LineStyle_SOLID));
++        pInk->SetMergedItem(XLineColorItem(OUString(), Color(ColorTransparency, mrAsked.get<sal_uInt32>("colour", 0))));
++        pInk->SetMergedItem(XLineWidthItem(mrAsked.get<sal_Int32>("width", 60)));
++        pInk->SetMergedItem(XLineTransparenceItem(mrAsked.get<sal_uInt16>("clear", 0)));
++        pInk->SetMergedItem(XLineCapItem(drawing::LineCap_ROUND));
++        pInk->SetMergedItem(XLineJointItem(drawing::LineJoint_ROUND));
++        pInk->SetName(INK + " " + OUString::number(nNumber), false);
++        aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoNewObject(*pInk));
++        pInk->BroadcastObjectChange();
++        mrOut.put("object", OUString::number(pInk->GetUniqueID()));
++    }
++
++    /// Takes away the drawing at a place, as a whole.
++    void rub()
++    {
++        SdPage* pPage = page();
++        if (!pPage)
++            return;
++        const basegfx::B2DPoint aPlace(inHundredths(mrAsked.get<double>("x", 0)), inHundredths(mrAsked.get<double>("y", 0)));
++        const double fRoom = inHundredths(mrAsked.get<double>("room", 0));
++        for (size_t n = pPage->GetObjCount(); n-- > 0;)
++        {
++            SdrPathObj* pInk = inkOf(pPage->GetObj(n));
++            if (!pInk || !basegfx::utils::isInEpsilonRange(pInk->GetPathPoly(), aPlace, fRoom + pInk->GetMergedItem(XATTR_LINEWIDTH).GetValue() / 2.0))
++                continue;
++            Step aStep(mrShell, u"Eraser"_ustr);
++            take(*pInk, aStep);
++            mrOut.put("gone", true);
++            return;
++        }
++    }
++
++    void take(SdrObject& rObject, Step& rStep)
++    {
++        if (mrShell.GetDrawView()->IsObjMarked(&rObject))
++            mrShell.GetDrawView()->UnmarkAll();
++        rStep.add(mrDoc.GetSdrUndoFactory().CreateUndoDeleteObject(rObject));
++        rObject.getSdrPageFromSdrObject()->RemoveObject(rObject.GetOrdNum());
++    }
++
++    /// The lines of a drawing, for the reader of handwriting. In hundredths of a millimetre.
++    void drawn()
++    {
++        const SdrPathObj* pInk = dynamic_cast<const SdrPathObj*>(object(page(), mrAsked.get<std::string>("object", std::string())));
++        if (!pInk)
++            return;
++        auto aList = mrOut.startArray("lines");
++        for (const basegfx::B2DPolygon& rLine : pInk->GetPathPoly())
++        {
++            auto aLine = mrOut.startAnonArray();
++            const basegfx::B2DPolygon aFlat = rLine.areControlPointsUsed() ? basegfx::utils::adaptiveSubdivideByAngle(rLine) : rLine;
++            for (sal_uInt32 n = 0; n < aFlat.count(); ++n)
++            {
++                mrOut.putSimpleValue(OUString::number(basegfx::fround(aFlat.getB2DPoint(n).getX())));
++                mrOut.putSimpleValue(OUString::number(basegfx::fround(aFlat.getB2DPoint(n).getY())));
++            }
++        }
++    }
++
++    /// Typed words at a place, for what was written there by hand. An "object" goes away for them.
++    void typed()
++    {
++        SdPage* pPage = page();
++        if (!pPage)
++            return;
++        Step aStep(mrShell, u"Text"_ustr);
++        if (SdrObject* pOld = object(pPage, mrAsked.get<std::string>("object", std::string())))
++            take(*pOld, aStep);
++        const tools::Rectangle aBox(Point(mrAsked.get<tools::Long>("x", 0), mrAsked.get<tools::Long>("y", 0)), Size(mrAsked.get<tools::Long>("wide", 1000), mrAsked.get<tools::Long>("high", 500)));
++        rtl::Reference<SdrRectObj> pText = new SdrRectObj(mrDoc, aBox, SdrObjKind::Text);
++        pPage->InsertObject(pText.get());
++        pText->SetMergedItem(makeSdrTextAutoGrowHeightItem(true));
++        pText->SetText(words(mrAsked, "text"));
++        // New words forget the size that was there before them.
++        const sal_uInt32 nHeight = o3tl::convert(mrAsked.get<sal_uInt32>("size", 18), o3tl::Length::pt, o3tl::Length::mm100);
++        for (sal_uInt16 nWhich : { EE_CHAR_FONTHEIGHT, EE_CHAR_FONTHEIGHT_CTL, EE_CHAR_FONTHEIGHT_CJK })
++            pText->SetMergedItem(SvxFontHeightItem(nHeight, 100, nWhich));
++        aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoNewObject(*pText));
++        pText->BroadcastObjectChange();
++        mrOut.put("object", OUString::number(pText->GetUniqueID()));
++    }
++
++    /// What a chart shows: its kind, its title and its numbers. An empty cell is an empty word.
++    void chart()
++    {
++        uno::Reference<chart::XChartDocument> xChart(chartOf(object(page(), mrAsked.get<std::string>("object", std::string()))), uno::UNO_QUERY);
++        if (!xChart)
++            return;
++        uno::Reference<beans::XPropertySet> xSet(xChart, uno::UNO_QUERY_THROW);
++        uno::Reference<beans::XPropertySet> xPicture(xChart->getDiagram(), uno::UNO_QUERY_THROW);
++        uno::Reference<chart::XChartDataArray> xData(xChart->getData(), uno::UNO_QUERY_THROW);
++        mrOut.put("kind", xChart->getDiagram()->getDiagramType());
++        bool bIs = false;
++        if (xPicture->getPropertySetInfo()->hasPropertyByName(u"Vertical"_ustr))
++            xPicture->getPropertyValue(u"Vertical"_ustr) >>= bIs;
++        mrOut.put("lying", bIs);
++        bIs = false;
++        xSet->getPropertyValue(u"HasMainTitle"_ustr) >>= bIs;
++        OUString aTitle;
++        if (bIs)
++            uno::Reference<beans::XPropertySet>(xChart->getTitle(), uno::UNO_QUERY_THROW)->getPropertyValue(u"String"_ustr) >>= aTitle;
++        mrOut.put("title", aTitle);
++        bIs = false;
++        xSet->getPropertyValue(u"HasLegend"_ustr) >>= bIs;
++        mrOut.put("legend", bIs);
++        sal_Int32 nCaption = 0;
++        xPicture->getPropertyValue(u"DataCaption"_ustr) >>= nCaption;
++        mrOut.put("values", (nCaption & chart::ChartDataCaption::VALUE) != 0);
++        // Numbers that are kept elsewhere can only be looked at.
++        mrOut.put("own", bool(uno::Reference<chart2::XChartDocument>(xChart, uno::UNO_QUERY_THROW)->hasInternalDataProvider()));
++        const auto aWords = [this](const char* pName, const uno::Sequence<OUString>& rWords) {
++            auto aList = mrOut.startArray(pName);
++            for (const OUString& rOne : rWords)
++                mrOut.putSimpleValue(rOne);
++        };
++        aWords("rows", xData->getRowDescriptions());
++        aWords("series", xData->getColumnDescriptions());
++        auto aCells = mrOut.startArray("cells");
++        for (const uno::Sequence<double>& rRow : xData->getData())
++        {
++            auto aRow = mrOut.startAnonArray();
++            for (double fOne : rRow)
++                mrOut.putSimpleValue(xData->isNotANumber(fOne) || std::isnan(fOne) ? OUString() : OUString::number(fOne));
++        }
++    }
++
++    uno::Sequence<OUString> list(const char* pName)
++    {
++        std::vector<OUString> aWords;
++        if (auto pList = mrAsked.get_child_optional(pName))
++            for (const auto& rOne : *pList)
++                aWords.push_back(OUString::fromUtf8(rOne.second.data()));
++        return comphelper::containerToSequence(aWords);
++    }
++
++    /// Gives series, and the pieces of a pie, the colours of the slide.
++    static void dress(const uno::Reference<chart::XChartDocument>& rChart, const SdPage& rPage, sal_Int32 nFrom)
++    {
++        const SdrPage& rMaster = rPage.IsMasterPage() ? static_cast<const SdrPage&>(rPage) : rPage.TRG_GetMasterPage();
++        const std::shared_ptr<model::Theme> pTheme = rMaster.getSdrPageProperties().getTheme();
++        const std::shared_ptr<model::ColorSet> pColours = pTheme ? pTheme->getColorSet() : nullptr;
++        uno::Reference<chart::XChartDataArray> xData(rChart->getData(), uno::UNO_QUERY_THROW);
++        const bool bPie = rChart->getDiagram()->getDiagramType() == "com.sun.star.chart.PieDiagram";
++        const sal_Int32 nMany = bPie ? xData->getRowDescriptions().getLength() : xData->getColumnDescriptions().getLength();
++        for (sal_Int32 n = nFrom; pColours && n < nMany; ++n)
++        {
++            const auto eColour = static_cast<model::ThemeColorType>(static_cast<sal_Int32>(model::ThemeColorType::Accent1) + n % 6);
++            Color aColour = pColours->getColor(eColour);
++            // Behind the sixth they start again, lighter and darker by turns.
++            if (n / 6 % 2)
++                aColour.IncreaseLuminance(60);
++            else if (n / 6)
++                aColour.DecreaseLuminance(60);
++            uno::Reference<beans::XPropertySet> xOne = bPie ? rChart->getDiagram()->getDataPointProperties(n, 0) : rChart->getDiagram()->getDataRowProperties(n);
++            if (!xOne)
++                continue;
++            xOne->setPropertyValue(u"Color"_ustr, uno::Any(sal_Int32(aColour)));
++            // By its name in the look of the slides, which is how it is written into the file.
++            model::ComplexColor aNamed;
++            if (n < 6)
++                aNamed.setThemeColor(eColour);
++            else
++                aNamed.setColor(aColour);
++            aNamed.setFinalColor(aColour);
++            if (xOne->getPropertySetInfo()->hasPropertyByName(u"FillComplexColor"_ustr))
++                xOne->setPropertyValue(u"FillComplexColor"_ustr, uno::Any(model::color::createXComplexColor(aNamed)));
++        }
++    }
++
++    static void letters(const uno::Reference<uno::XInterface>& rWhat, float fSize)
++    {
++        if (uno::Reference<beans::XPropertySet> xSet{ rWhat, uno::UNO_QUERY }; xSet && xSet->getPropertySetInfo()->hasPropertyByName(u"CharHeight"_ustr))
++            xSet->setPropertyValue(u"CharHeight"_ustr, uno::Any(fSize));
++    }
++
++    /// The letters of what a chart had already, or 0.
++    static float letters(const uno::Reference<uno::XInterface>& rWhat)
++    {
++        float fSize = 0;
++        if (uno::Reference<beans::XPropertySet> xSet{ rWhat, uno::UNO_QUERY }; xSet && xSet->getPropertySetInfo()->hasPropertyByName(u"CharHeight"_ustr))
++            xSet->getPropertyValue(u"CharHeight"_ustr) >>= fSize;
++        return fSize;
++    }
++
++    /// The engine's own letters are for a sheet, much too small for a slide.
++    static void letters(const uno::Reference<chart::XChartDocument>& rChart, bool bNew, bool bTitled, sal_Int32 nFrom)
++    {
++        const uno::Reference<chart::XDiagram> xPicture = rChart->getDiagram();
++        const float fSize = bNew ? 14 : std::max(letters(rChart->getLegend()), letters(xPicture->getDataRowProperties(0)));
++        if (fSize <= 0)
++            return;
++        if (bNew)
++        {
++            letters(rChart->getLegend(), fSize);
++            if (uno::Reference<chart::XAxisXSupplier> xAxes{ xPicture, uno::UNO_QUERY })
++                letters(xAxes->getXAxis(), fSize);
++            if (uno::Reference<chart::XAxisYSupplier> xAxes{ xPicture, uno::UNO_QUERY })
++                letters(xAxes->getYAxis(), fSize);
++            // As charts of slides are, without a ground of their own.
++            if (uno::Reference<beans::XPropertySet> xGround{ rChart->getArea(), uno::UNO_QUERY })
++                xGround->setPropertyValue(u"FillStyle"_ustr, uno::Any(drawing::FillStyle_NONE));
++        }
++        if (bTitled)
++            letters(rChart->getTitle(), fSize * 1.2f);
++        uno::Reference<chart::XChartDataArray> xData(rChart->getData(), uno::UNO_QUERY_THROW);
++        for (sal_Int32 n = bNew ? 0 : nFrom; n < xData->getColumnDescriptions().getLength(); ++n)
++            letters(xPicture->getDataRowProperties(n), fSize);
++    }
++
++    /// Changes only what is asked for.
++    void fill(const uno::Reference<chart::XChartDocument>& rChart, const SdPage& rPage, bool bNew)
++    {
++        uno::Reference<beans::XPropertySet> xSet(rChart, uno::UNO_QUERY_THROW);
++        uno::Reference<chart::XChartDataArray> xData(rChart->getData(), uno::UNO_QUERY_THROW);
++        const OUString aPie = u"com.sun.star.chart.PieDiagram"_ustr;
++        const OUString aBefore = rChart->getDiagram()->getDiagramType();
++        const sal_Int32 nSeries = xData->getColumnDescriptions().getLength();
++        bool bTitled = false;
++        const sal_Int32 nBefore = aBefore == aPie ? xData->getRowDescriptions().getLength() : xData->getColumnDescriptions().getLength();
++        if (auto pCells = mrAsked.get_child_optional("cells"))
++        {
++            std::vector<uno::Sequence<double>> aRows;
++            for (const auto& rRow : *pCells)
++            {
++                std::vector<double> aRow;
++                for (const auto& rOne : rRow.second)
++                    aRow.push_back(rOne.second.data().empty() ? std::numeric_limits<double>::quiet_NaN() : OUString::fromUtf8(rOne.second.data()).toDouble());
++                aRows.push_back(comphelper::containerToSequence(aRow));
++            }
++            xData->setData(comphelper::containerToSequence(aRows));
++            xData->setRowDescriptions(list("rows"));
++            xData->setColumnDescriptions(list("series"));
++        }
++        if (const OUString aKind = words(mrAsked, "kind"); !aKind.isEmpty())
++        {
++            if (aKind != aBefore)
++            {
++                uno::Reference<lang::XMultiServiceFactory> xMaker(rChart, uno::UNO_QUERY_THROW);
++                rChart->setDiagram(uno::Reference<chart::XDiagram>(xMaker->createInstance(aKind), uno::UNO_QUERY_THROW));
++            }
++            uno::Reference<beans::XPropertySet> xPicture(rChart->getDiagram(), uno::UNO_QUERY_THROW);
++            if (xPicture->getPropertySetInfo()->hasPropertyByName(u"Vertical"_ustr) && mrAsked.get_child_optional("lying"))
++                xPicture->setPropertyValue(u"Vertical"_ustr, uno::Any(mrAsked.get<bool>("lying", false)));
++        }
++        if (mrAsked.get_child_optional("title"))
++        {
++            const OUString aTitle = words(mrAsked, "title");
++            bool bHad = false;
++            xSet->getPropertyValue(u"HasMainTitle"_ustr) >>= bHad;
++            bTitled = !bHad && !aTitle.isEmpty();
++            xSet->setPropertyValue(u"HasMainTitle"_ustr, uno::Any(!aTitle.isEmpty()));
++            if (!aTitle.isEmpty())
++                uno::Reference<beans::XPropertySet>(rChart->getTitle(), uno::UNO_QUERY_THROW)->setPropertyValue(u"String"_ustr, uno::Any(aTitle));
++        }
++        if (mrAsked.get_child_optional("legend"))
++            xSet->setPropertyValue(u"HasLegend"_ustr, uno::Any(mrAsked.get<bool>("legend", false)));
++        if (mrAsked.get_child_optional("values"))
++            uno::Reference<beans::XPropertySet>(rChart->getDiagram(), uno::UNO_QUERY_THROW)
++                ->setPropertyValue(u"DataCaption"_ustr, uno::Any(mrAsked.get<bool>("values", false) ? chart::ChartDataCaption::VALUE : chart::ChartDataCaption::NONE));
++        const bool bPie = rChart->getDiagram()->getDiagramType() == aPie;
++        dress(rChart, rPage, bNew || bPie != (aBefore == aPie) ? 0 : nBefore);
++        letters(rChart, bNew, bTitled, nSeries);
++    }
++
++    void rechart()
++    {
++        SdPage* pPage = page();
++        SdrObject* pObject = object(pPage, mrAsked.get<std::string>("object", std::string()));
++        uno::Reference<chart2::XChartDocument> xChart = chartOf(pObject);
++        if (!xChart)
++            return;
++        Step aStep(mrShell, u"Change chart"_ustr);
++        aStep.add(std::make_unique<UndoChart>(mrDoc, pObject, ChartState(xChart)));
++        {
++            uno::Reference<frame::XModel> xModel(xChart, uno::UNO_QUERY_THROW);
++            xModel->lockControllers();
++            comphelper::ScopeGuard aGuard([&xModel] { xModel->unlockControllers(); });
++            fill(uno::Reference<chart::XChartDocument>(xChart, uno::UNO_QUERY_THROW), *pPage, false);
++        }
++        uno::Reference<util::XModifiable>(xChart, uno::UNO_QUERY_THROW)->setModified(true);
++        redraw(*pObject);
++    }
++
++    /// A chart with its numbers and the colours of the slide, in the chosen empty place or in the middle.
++    void newChart()
++    {
++        SdPage* pPage = mrShell.GetActualPage();
++        if (!pPage)
++            return;
++        std::set<const SdrObject*> aBefore;
++        for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++            aBefore.insert(pPage->GetObj(n));
++        Step aStep(mrShell, u"Insert chart"_ustr);
++        mrShell.GetViewFrame()->GetDispatcher()->Execute(SID_INSERT_DIAGRAM, SfxCallMode::SYNCHRON | SfxCallMode::RECORD);
++        for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++        {
++            SdrObject* pObject = pPage->GetObj(n);
++            uno::Reference<chart::XChartDocument> xChart(aBefore.count(pObject) ? nullptr : chartOf(pObject), uno::UNO_QUERY);
++            if (!xChart)
++                continue;
++            fill(xChart, *pPage, true);
++            // The engine puts it in the middle of what it thinks is seen, which can lie beside the slide.
++            if (!pPage->IsPresObj(pObject))
++            {
++                const Size aPage = pPage->GetSize();
++                Size aSize = pObject->GetSnapRect().GetSize();
++                const double fFits = std::min({ 1.0, 0.9 * aPage.Width() / aSize.Width(), 0.9 * aPage.Height() / aSize.Height() });
++                aSize = Size(tools::Long(aSize.Width() * fFits), tools::Long(aSize.Height() * fFits));
++                pObject->SetSnapRect(tools::Rectangle(Point((aPage.Width() - aSize.Width()) / 2, (aPage.Height() - aSize.Height()) / 2), aSize));
++            }
++            redraw(*pObject);
++            mrOut.put("object", OUString::number(pObject->GetUniqueID()));
++            mrShell.GetDrawView()->UnmarkAll();
++            mrShell.GetDrawView()->MarkObj(pObject, mrShell.GetDrawView()->GetSdrPageView());
++            return;
++        }
++    }
++
++    /// Reads the properties that are asked for, of one object.
++    void get()
++    {
++        SdrObject* pObject = object(page(), mrAsked.get<std::string>("object", std::string()));
++        const auto pNames = mrAsked.get_child_optional("names");
++        if (!pObject || !pNames)
++            return;
++        uno::Reference<beans::XPropertySet> xObject(pObject->getUnoShape(), uno::UNO_QUERY_THROW);
++        uno::Reference<beans::XPropertySetInfo> xInfo = xObject->getPropertySetInfo();
++        auto aNode = mrOut.startNode("values");
++        for (const auto& rOne : *pNames)
++        {
++            const OUString aName = OUString::fromUtf8(rOne.second.data());
++            if (!xInfo->hasPropertyByName(aName))
++                continue;
++            const uno::Any aValue = xObject->getPropertyValue(aName);
++            double fNumber = 0;
++            sal_Int32 nChoice = 0;
++            if (aValue.getValueTypeClass() == uno::TypeClass_BOOLEAN)
++                mrOut.put(rOne.second.data(), aValue.get<bool>());
++            else if (aValue >>= fNumber)
++                mrOut.put(rOne.second.data(), fNumber);
++            else if (cppu::enum2int(nChoice, aValue))
++                mrOut.put(rOne.second.data(), nChoice);
++            else if (OUString aText; aValue >>= aText)
++                mrOut.put(rOne.second.data(), aText);
++        }
++    }
++
++    /// Gives one or more objects the values of the properties that are named, and a box when "wide" is there. A picture is
++    /// named by its address.
++    void set()
++    {
++        SdPage* pPage = page();
++        const auto pObjects = mrAsked.get_child_optional("objects");
++        const auto pValues = mrAsked.get_child_optional("values");
++        if (!pObjects || !pValues)
++            return;
++        Step aStep(mrShell, u"Change object"_ustr);
++        for (const auto& rObject : *pObjects)
++        {
++            SdrObject* pObject = object(pPage, rObject.second.data());
++            if (!pObject)
++                continue;
++            aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoAttrObject(*pObject, true, true));
++            aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoGeoObject(*pObject));
++            uno::Reference<beans::XPropertySet> xObject(pObject->getUnoShape(), uno::UNO_QUERY_THROW);
++            uno::Reference<beans::XPropertySetInfo> xInfo = xObject->getPropertySetInfo();
++            for (const auto& [rName, rValue] : *pValues)
++            {
++                const OUString aName = OUString::fromUtf8(rName);
++                if (!xInfo->hasPropertyByName(aName))
++                    continue;
++                const beans::Property aProperty = xInfo->getPropertyByName(aName);
++                if (aProperty.Attributes & beans::PropertyAttribute::READONLY)
++                    continue;
++                const uno::Type aType = aProperty.Type;
++                uno::Any aValue;
++                switch (aType.getTypeClass())
++                {
++                    case uno::TypeClass_BOOLEAN: aValue <<= rValue.get_value<bool>(false); break;
++                    case uno::TypeClass_SHORT: aValue <<= rValue.get_value<sal_Int16>(0); break;
++                    case uno::TypeClass_LONG: aValue <<= rValue.get_value<sal_Int32>(0); break;
++                    case uno::TypeClass_FLOAT: aValue <<= rValue.get_value<float>(0); break;
++                    case uno::TypeClass_DOUBLE: aValue <<= rValue.get_value<double>(0); break;
++                    case uno::TypeClass_STRING: aValue <<= OUString::fromUtf8(rValue.data()); break;
++                    case uno::TypeClass_ENUM: aValue = cppu::int2enum(rValue.get_value<sal_Int32>(0), aType); break;
++                    case uno::TypeClass_INTERFACE:
++                    {
++                        const Graphic aPicture = picture(OUString::fromUtf8(rValue.data()));
++                        if (!aPicture.IsNone())
++                            aValue <<= aPicture.GetXGraphic();
++                        break;
++                    }
++                    default: break;
++                }
++                if (aValue.hasValue())
++                    xObject->setPropertyValue(aName, aValue);
++            }
++            if (mrAsked.get_child_optional("wide"))
++                pObject->SetSnapRect(tools::Rectangle(Point(mrAsked.get<tools::Long>("x", 0), mrAsked.get<tools::Long>("y", 0)), Size(mrAsked.get<tools::Long>("wide", 1), mrAsked.get<tools::Long>("high", 1))));
++            pObject->ActionChanged();
++        }
++        mrShell.GetDrawView()->AdjustMarkHdl();
++    }
++
++    /// Puts a film or a sound on the slide that is shown, with the picture that stands for it until it plays.
++    void film()
++    {
++        const INetURLObject aFrom(words(mrAsked, "file"));
++        DrawView* pView = mrShell.GetDrawView();
++        if (aFrom.GetProtocol() != INetProtocol::File || !pView->GetSdrPageView())
++            return;
++        Step aStep(mrShell, u"Insert film"_ustr);
++        pView->UnmarkAll();
++        sal_Int8 nAction = DND_ACTION_COPY;
++        const Point aPlace(mrAsked.get<tools::Long>("x", 0), mrAsked.get<tools::Long>("y", 0));
++        const Size aSize(mrAsked.get<tools::Long>("wide", 16000), mrAsked.get<tools::Long>("high", 9000));
++        pView->InsertMediaURL(words(mrAsked, "file"), nAction, aPlace, aSize, false);
++        const SdrMarkList& rMarked = pView->GetMarkedObjectList();
++        SdrMediaObj* pFilm = rMarked.GetMarkCount() == 1 ? dynamic_cast<SdrMediaObj*>(rMarked.GetMark(0)->GetMarkedSdrObj()) : nullptr;
++        if (!pFilm)
++            return;
++        if (const Graphic aPicture = picture(words(mrAsked, "picture")); !aPicture.IsNone())
++        {
++            // Before it is drawn for the first time: what was drawn once is kept.
++            uno::Reference<beans::XPropertySet> xFilm(pFilm->getUnoShape(), uno::UNO_QUERY_THROW);
++            xFilm->setPropertyValue(u"Graphic"_ustr, uno::Any(aPicture.GetXGraphic()));
++        }
++        if (mrAsked.get_child_optional("name"))
++            pFilm->SetName(words(mrAsked, "name"));
++        mrOut.put("object", OUString::number(pFilm->GetUniqueID()));
++    }
++
++    static Graphic picture(const OUString& rFile)
++    {
++        Graphic aPicture;
++        const INetURLObject aFrom(rFile);
++        // Only what the app has laid beside the file.
++        if (aFrom.GetProtocol() == INetProtocol::File)
++            GraphicFilter::LoadGraphic(rFile, OUString(), aPicture);
++        return aPicture;
++    }
++
++    // Slides
++
++    /// The ground of slides: a colour, a picture over all of it, or again what their layout has.
++    void ground()
++    {
++        Graphic aPicture;
++        if (mrAsked.get_child_optional("file"))
++        {
++            aPicture = picture(words(mrAsked, "file"));
++            if (aPicture.IsNone())
++            {
++                mrOut.put("problem", "no picture");
++                return;
++            }
++        }
++        Step aStep(mrShell, SdResId(STR_UNDO_CHANGE_PAGEFORMAT));
++        for (SdPage* pPage : pages())
++        {
++            SdrPageProperties& rHas = pPage->getSdrPageProperties();
++            aStep.add(std::make_unique<SdBackgroundObjUndoAction>(mrDoc, *pPage, rHas.GetItemSet()));
++            for (sal_uInt16 n = XATTR_FILL_FIRST; n <= XATTR_FILL_LAST; ++n)
++                rHas.ClearItem(n);
++            if (!aPicture.IsNone())
++            {
++                rHas.PutItem(XFillBitmapItem(OUString::number(pPage->GetUniqueID()), GraphicObject(aPicture)));
++                rHas.PutItem(XFillBmpStretchItem(true));
++                rHas.PutItem(XFillBmpTileItem(false));
++                rHas.PutItem(XFillStyleItem(drawing::FillStyle_BITMAP));
++            }
++            else if (mrAsked.get_child_optional("colour"))
++            {
++                rHas.PutItem(XFillColorItem(OUString(), Color(ColorTransparency, mrAsked.get<sal_uInt32>("colour", 0xffffff))));
++                rHas.PutItem(XFillStyleItem(drawing::FillStyle_SOLID));
++            }
++            pPage->ActionChanged();
++        }
++        redrawn();
++    }
++
++    /// The chosen things once more, a little to the right and below. The copies are chosen then.
++    void twin()
++    {
++        DrawView* pView = mrShell.GetDrawView();
++        if (!pView->GetMarkedObjectList().GetMarkCount())
++            return;
++        Step aStep(mrShell, SdResId(STR_UNDO_COPYOBJECTS));
++        pView->CopyMarked();
++        pView->MoveAllMarked(Size(500, 500));
++    }
++
++    /// Fills the cells that are chosen, or the one with the caret, with "colour", or takes their ground away.
++    void cellFill()
++    {
++        SfxItemSet aSet(SfxItemSet::makeFixedSfxItemSet<XATTR_FILLSTYLE, XATTR_FILLCOLOR>(mrDoc.GetPool()));
++        if (mrAsked.get_child_optional("colour"))
++        {
++            aSet.Put(XFillStyleItem(drawing::FillStyle_SOLID));
++            aSet.Put(XFillColorItem(OUString(), Color(ColorTransparency, mrAsked.get<sal_uInt32>("colour", 0xffffff))));
++        }
++        else
++            aSet.Put(XFillStyleItem(drawing::FillStyle_NONE));
++        DrawView* pView = mrShell.GetDrawView();
++        const rtl::Reference<sdr::SelectionController> xController = pView->getSelectionController();
++        auto* pTable = dynamic_cast<sdr::table::SvxTableController*>(xController.get());
++        if (!pTable)
++            return;
++        // The end of the writing would forget which cell it was.
++        sdr::table::CellPos aFirst, aLast;
++        pTable->getSelectedCells(aFirst, aLast);
++        if (pView->IsTextEdit())
++            pView->SdrEndTextEdit();
++        pTable->setSelectedCells(aFirst, aLast);
++        pView->SetAttributes(aSet);
++    }
++
++    /// A new slide behind the one that is shown, with a layout, as one step.
++    void add()
++    {
++        Step aStep(mrShell, SdResId(STR_INSERTPAGE));
++        SdPage* pBefore = mrShell.GetActualPage();
++        mrShell.GetViewFrame()->GetDispatcher()->Execute(SID_INSERTPAGE, SfxCallMode::SYNCHRON | SfxCallMode::RECORD);
++        SdPage* pNew = mrShell.GetActualPage();
++        if (!pNew || pNew == pBefore)
++            return;
++        const OUString aName = words(mrAsked, "name");
++        if (!aName.isEmpty() && layoutOf(pNew) != aName)
++            mrDoc.SetMasterPage((pNew->GetPageNum() - 1) / 2, aName, &mrDoc, false, false);
++        if (mrAsked.get_child_optional("kind"))
++            pNew->SetAutoLayout(static_cast<AutoLayout>(mrAsked.get<sal_Int32>("kind", AUTOLAYOUT_NONE)), true);
++        arrange(pNew, aStep);
++        mrOut.put("slide", OUString::number(pNew->GetUniqueID()));
++        redrawn();
++    }
++
++    static OUString idOf(const SdPage* pPage) { return OUString::number(pPage->GetUniqueID()); }
++
++    /// Puts slides behind another one, or before all of them.
++    void order()
++    {
++        const std::vector<SdPage*> aPages = pages();
++        for (sal_uInt16 n = 0; n < mrDoc.GetSdPageCount(PageKind::Standard); ++n)
++        {
++            SdPage* pPage = mrDoc.GetSdPage(n, PageKind::Standard);
++            pPage->SetSelected(std::find(aPages.begin(), aPages.end(), pPage) != aPages.end());
++        }
++        SdPage* pBehind = page("behind");
++        SdPage* pShown = mrShell.GetActualPage();
++        mrDoc.MovePages(pBehind ? (pBehind->GetPageNum() - 1) / 2 : sal_uInt16(-1), aPages);
++        if (pShown && !pShown->IsMasterPage())
++            mrShell.SwitchPage((pShown->GetPageNum() - 1) / 2);
++    }
++
++    void drop()
++    {
++        Step aStep(mrShell, SdResId(STR_UNDO_DELETEPAGES));
++        rtl::Reference<SdDrawPagesAccess> xAll = mrDoc.getUnoModel()->getSdDrawPages();
++        for (SdPage* pPage : pages())
++            if (mrDoc.GetSdPageCount(PageKind::Standard) > 1)
++                xAll->remove(uno::Reference<drawing::XDrawPage>(pPage->getUnoPage(), uno::UNO_QUERY));
++    }
++
++    void hide()
++    {
++        const bool bHidden = mrAsked.get<bool>("on", true);
++        Step aStep(mrShell, SdResId(bHidden ? STR_UNDO_HIDE_SLIDE : STR_UNDO_SHOW_SLIDE));
++        for (SdPage* pPage : pages())
++            if (pPage->IsExcluded() != bHidden)
++                aStep.add(std::make_unique<UndoHidden>(mrDoc, pPage, bHidden));
++    }
++
++    /// The copies lie together behind the last of the slides.
++    void copy()
++    {
++        const std::vector<SdPage*> aPages = pages();
++        if (aPages.empty())
++            return;
++        Step aStep(mrShell, SdResId(STR_INSERTPAGE));
++        sal_uInt16 nTo = (aPages.back()->GetPageNum() - 1) / 2;
++        auto aList = mrOut.startArray("slides");
++        for (SdPage* pPage : aPages)
++        {
++            ++nTo;
++            const SdrLayerIDSet aLayers = pPage->TRG_GetMasterPageVisibleLayers();
++            SdrLayerAdmin& rLayers = mrDoc.GetLayerAdmin();
++            mrDoc.DuplicatePage(pPage, PageKind::Standard, OUString(), OUString(), aLayers.IsSet(rLayers.GetLayerID(sUNO_LayerName_background)),
++                                aLayers.IsSet(rLayers.GetLayerID(sUNO_LayerName_background_objects)), nTo * 2 + 1);
++            SdPage* pNew = mrDoc.GetSdPage(nTo, PageKind::Standard);
++            aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoNewPage(*pNew));
++            aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoNewPage(*mrDoc.GetSdPage(nTo, PageKind::Notes)));
++            mrOut.putSimpleValue(idOf(pNew));
++        }
++        mrShell.SwitchPage(nTo);
++    }
++
++    void notes()
++    {
++        SdPage* pPage = page();
++        SdPage* pNotes = pPage ? notesOf(pPage) : nullptr;
++        if (!pNotes)
++            return;
++        Step aStep(mrShell, u"Notes"_ustr);
++        SdrTextObj* pText = DynCastSdrTextObj(pNotes->GetPresObj(PresObjKind::Notes));
++        if (!pText)
++        {
++            pNotes->SetAutoLayout(AUTOLAYOUT_NOTES, true, true);
++            pText = DynCastSdrTextObj(pNotes->GetPresObj(PresObjKind::Notes));
++            if (!pText)
++                return;
++        }
++        aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoObjectSetText(*pText, 0));
++        const OUString aText = words(mrAsked, "text");
++        if (aText.isEmpty())
++            pNotes->RestoreDefaultText(pText, pNotes->GetPresObjText(PresObjKind::Notes));
++        else
++        {
++            pText->SetEmptyPresObj(false);
++            pText->SetText(aText);
++        }
++    }
++
++    void transition()
++    {
++        Step aStep(mrShell, SdResId(STR_UNDO_SLIDE_PARAMS));
++        const Tree& a = mrAsked;
++        for (SdPage* pPage : pages())
++        {
++            aStep.add(std::make_unique<UndoTransition>(mrDoc, pPage));
++            if (a.get_child_optional("type"))
++            {
++                pPage->setTransitionType(a.get<sal_Int16>("type", 0));
++                pPage->setTransitionSubtype(a.get<sal_Int16>("subtype", 0));
++                pPage->setTransitionDirection(a.get<bool>("direction", true));
++                pPage->setTransitionFadeColor(a.get<sal_Int32>("colour", 0));
++            }
++            if (a.get_child_optional("length"))
++                pPage->setTransitionDuration(a.get<double>("length", 1.0));
++            if (a.get_child_optional("after"))
++            {
++                const double fAfter = a.get<double>("after", -1.0);
++                pPage->SetPresChange(fAfter < 0 ? PresChange::Manual : PresChange::Auto);
++                if (fAfter >= 0)
++                    pPage->SetTime(fAfter);
++            }
++        }
++    }
++
++    /// Lays the title and the places for words and pictures where the layout of a PowerPoint file has them, which this
++    /// program only knows roughly: "places" are boxes, the first is the title's.
++    void arrange(SdPage* pPage, Step& rStep) { arrange(pPage, rStep, mrAsked); }
++
++    static std::vector<tools::Rectangle> boxes(const Tree& rSaid, const char* pName)
++    {
++        std::vector<tools::Rectangle> aBoxes;
++        const auto pPlaces = rSaid.get_child_optional(pName);
++        if (!pPlaces)
++            return aBoxes;
++        for (const auto& rOne : *pPlaces)
++        {
++            const OUString aBox = OUString::fromUtf8(rOne.second.data());
++            sal_Int32 nAt = 0;
++            sal_Int32 a[4] = {};
++            for (sal_Int32& r : a)
++                r = nAt < 0 ? 0 : o3tl::toInt32(o3tl::getToken(aBox, 0, ',', nAt));
++            aBoxes.emplace_back(Point(a[0], a[1]), Size(a[2], a[3]));
++        }
++        return aBoxes;
++    }
++
++    /// "was" are the places of the layout before: what the user has moved away from there stays where it is.
++    void arrange(SdPage* pPage, Step& rStep, const Tree& rSaid)
++    {
++        const std::vector<tools::Rectangle> aBoxes = boxes(rSaid, "places");
++        const std::vector<tools::Rectangle> aWas = boxes(rSaid, "was");
++        if (aBoxes.empty())
++            return;
++        size_t nNext = 1;
++        for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++        {
++            SdrObject* pObject = pPage->GetObj(n);
++            const PresObjKind eKind = pPage->GetPresObjKind(pObject);
++            if (eKind == PresObjKind::NONE || eKind == PresObjKind::Header || eKind == PresObjKind::Footer || eKind == PresObjKind::DateTime || eKind == PresObjKind::SlideNumber)
++                continue;
++            const size_t nBox = eKind == PresObjKind::Title ? 0 : nNext++;
++            if (nBox >= aBoxes.size() || aBoxes[nBox].IsEmpty())
++                continue;
++            if (nBox < aWas.size() && !aWas[nBox].IsEmpty())
++            {
++                // Its height follows the words.
++                const tools::Rectangle& rNow = pObject->GetLogicRect();
++                const auto near = [](tools::Long nOne, tools::Long nTwo) { return std::abs(nOne - nTwo) <= 60; };
++                if (!near(rNow.Left(), aWas[nBox].Left()) || !near(rNow.Top(), aWas[nBox].Top()) || !near(rNow.GetWidth(), aWas[nBox].GetWidth()))
++                    continue;
++            }
++            rStep.add(mrDoc.GetSdrUndoFactory().CreateUndoGeoObject(*pObject));
++            pObject->SetLogicRect(aBoxes[nBox]);
++        }
++    }
++
++    /// The places for words and pictures, without those of the footer, in their order.
++    static std::vector<SdrObject*> placesOf(const SdPage& rPage)
++    {
++        std::vector<SdrObject*> aPlaces;
++        for (size_t n = 0; n < rPage.GetObjCount(); ++n)
++        {
++            SdrObject* pObject = rPage.GetObj(n);
++            switch (const_cast<SdPage&>(rPage).GetPresObjKind(pObject))
++            {
++                case PresObjKind::NONE:
++                case PresObjKind::Header:
++                case PresObjKind::Footer:
++                case PresObjKind::DateTime:
++                case PresObjKind::SlideNumber:
++                    break;
++                case PresObjKind::Title:
++                    aPlaces.insert(aPlaces.begin(), pObject);
++                    break;
++                default:
++                    aPlaces.push_back(pObject);
++            }
++        }
++        if (aPlaces.empty() || const_cast<SdPage&>(rPage).GetPresObjKind(aPlaces[0]) != PresObjKind::Title)
++            aPlaces.insert(aPlaces.begin(), nullptr);
++        return aPlaces;
++    }
++
++    /// How the words of a place look, on each level.
++    struct Look
++    {
++        std::vector<std::pair<sal_Int16, std::pair<SfxItemSet, SfxItemSet>>> maLevels;
++
++        Look(SdDrawDocument& rDoc, const SdrObject* pObject)
++        {
++            const SdrTextObj* pText = DynCastSdrTextObj(pObject);
++            const OutlinerParaObject* pWords = pText ? pText->GetOutlinerParaObject() : nullptr;
++            if (!pWords)
++                return;
++            std::unique_ptr<SdrOutliner> pOutliner = SdrMakeOutliner(OutlinerMode::OutlineObject, rDoc);
++            pOutliner->SetText(*pWords);
++            EditEngine& rEngine = const_cast<EditEngine&>(pOutliner->GetEditEngine());
++            for (sal_Int32 n = 0; n < pOutliner->GetParagraphCount(); ++n)
++                maLevels.push_back({ pOutliner->GetDepth(n),
++                                     { rEngine.GetParaAttribs(n), rEngine.GetAttribs(ESelection(n, 0, n, std::min<sal_Int32>(1, rEngine.GetTextLen(n))), EditEngineAttribs::OnlyHard) } });
++        }
++        const std::pair<SfxItemSet, SfxItemSet>* at(sal_Int16 nDepth) const
++        {
++            const std::pair<SfxItemSet, SfxItemSet>* pBest = nullptr;
++            for (const auto& [nLevel, rSets] : maLevels)
++                if (!pBest || nLevel <= nDepth)
++                    pBest = &rSets;
++            return pBest;
++        }
++    };
++
++    /// What is as the layout before had it becomes as the new one has it. What the user has set stays.
++    static void follow(SfxItemSet& rHas, const SfxItemSet* pWas, const SfxItemSet* pNew, sal_uInt16 nFrom, sal_uInt16 nTo, sal_Int16 nDepth = -1)
++    {
++        // A list carries all its levels, and only the one of the words counts.
++        const auto same = [nDepth](const SfxPoolItem& rOne, const SfxPoolItem& rTwo) {
++            if (rOne.Which() != EE_PARA_NUMBULLET || nDepth < 0)
++                return rOne == rTwo;
++            const SvxNumberFormat* pOne = static_cast<const SvxNumBulletItem&>(rOne).GetNumRule().Get(nDepth);
++            const SvxNumberFormat* pTwo = static_cast<const SvxNumBulletItem&>(rTwo).GetNumRule().Get(nDepth);
++            return pOne == pTwo || (pOne && pTwo && *pOne == *pTwo);
++        };
++        for (sal_uInt16 n = nFrom; n <= nTo; ++n)
++        {
++            if (n == EE_PARA_OUTLLEVEL || n == EE_PARA_WRITINGDIR || n == EE_PARA_XMLATTRIBS || n == EE_CHAR_XMLATTRIBS || n == EE_CHAR_GRABBAG
++                || (n >= EE_CHAR_LANGUAGE && n <= EE_CHAR_LANGUAGE_CTL))
++                continue;
++            const SfxPoolItem* pHas = nullptr;
++            const SfxPoolItem* pBefore = nullptr;
++            const SfxPoolItem* pAfter = nullptr;
++            const bool bHas = rHas.GetItemState(n, false, &pHas) == SfxItemState::SET;
++            const bool bWas = pWas && pWas->GetItemState(n, false, &pBefore) == SfxItemState::SET;
++            if (bHas && !(bWas && same(*pHas, *pBefore)))
++                continue;
++            if (pNew && pNew->GetItemState(n, false, &pAfter) == SfxItemState::SET)
++                rHas.Put(*pAfter);
++            else if (bHas)
++                rHas.ClearItem(n);
++        }
++    }
++
++    static void box(SdrTextObj& rText, const SfxItemSet& rNew)
++    {
++        const SfxItemSet aOld(rText.GetProperties().GetObjectItemSet());
++        for (SfxItemIter aItems(aOld); !aItems.IsAtEnd(); aItems.NextItem())
++            if (rNew.GetItemState(aItems.GetCurItem()->Which(), false) != SfxItemState::SET)
++                rText.GetProperties().ClearObjectItem(aItems.GetCurItem()->Which());
++        rText.GetProperties().SetObjectItemSet(rNew);
++    }
++
++    /// The import of PowerPoint files writes the look of a layout into the words of each slide, so another layout alone
++    /// would change little.
++    void restyle(SdPage* pPage, const SdPage& rBefore, Step& rStep)
++    {
++        SdPage& rNow = static_cast<SdPage&>(pPage->TRG_GetMasterPage());
++        if (&rNow == &rBefore)
++            return;
++        const std::vector<SdrObject*> aOld = placesOf(rBefore), aNew = placesOf(rNow), aHere = placesOf(*pPage);
++        for (size_t nPlace = 0; nPlace < aHere.size(); ++nPlace)
++        {
++            SdrTextObj* pText = aHere[nPlace] ? DynCastSdrTextObj(aHere[nPlace]) : nullptr;
++            if (!pText || pText->GetObjIdentifier() == SdrObjKind::Table)
++                continue;
++            const auto like = [&](const std::vector<SdrObject*>& rAll) -> SdrObject* {
++                return rAll.empty() ? nullptr : nPlace < rAll.size() ? rAll[nPlace] : nPlace ? rAll.back() : nullptr;
++            };
++            const SdrObject* pOld = like(aOld);
++            const SdrObject* pNew = like(aNew);
++            rStep.add(mrDoc.GetSdrUndoFactory().CreateUndoAttrObject(*pText, true, true));
++
++            // How the words stand in their box.
++            SfxItemSet aBox(pText->GetProperties().GetObjectItemSet());
++            const SfxItemSet* pOldBox = pOld ? &pOld->GetProperties().GetObjectItemSet() : nullptr;
++            const SfxItemSet* pNewBox = pNew ? &pNew->GetProperties().GetObjectItemSet() : nullptr;
++            follow(aBox, pOldBox, pNewBox, SDRATTR_TEXT_LEFTDIST, SDRATTR_TEXT_LOWERDIST);
++            follow(aBox, pOldBox, pNewBox, SDRATTR_TEXT_VERTADJUST, SDRATTR_TEXT_VERTADJUST);
++            follow(aBox, pOldBox, pNewBox, XATTR_FILL_FIRST, XATTR_FILL_LAST);
++            follow(aBox, pOldBox, pNewBox, XATTR_LINE_FIRST, XATTR_LINE_LAST);
++            follow(aBox, pOldBox, pNewBox, EE_PARA_START, EE_CHAR_END);
++
++            const Look aWas(mrDoc, pOld), aWill(mrDoc, pNew);
++            const bool bEmpty = pText->IsEmptyPresObj() || !pText->GetOutlinerParaObject();
++            if (bEmpty && pPage->GetPresObjKind(pText) != PresObjKind::Outline)
++                if (const auto* pLevel = aWill.at(-1))
++                {
++                    aBox.Put(pLevel->first);
++                    aBox.Put(pLevel->second);
++                }
++            if (bEmpty)
++            {
++                box(*pText, aBox);
++                continue;
++            }
++
++            std::unique_ptr<SdrOutliner> pOutliner = SdrMakeOutliner(OutlinerMode::OutlineObject, mrDoc);
++            pOutliner->SetText(*pText->GetOutlinerParaObject());
++            EditEngine& rEngine = const_cast<EditEngine&>(pOutliner->GetEditEngine());
++            for (sal_Int32 n = 0; n < pOutliner->GetParagraphCount(); ++n)
++            {
++                const auto* pLevelWas = aWas.at(pOutliner->GetDepth(n));
++                const auto* pLevelWill = aWill.at(pOutliner->GetDepth(n));
++                SfxItemSet aParagraph(rEngine.GetParaAttribs(n));
++                follow(aParagraph, pLevelWas ? &pLevelWas->first : nullptr, pLevelWill ? &pLevelWill->first : nullptr, EE_PARA_START, EE_CHAR_END, pOutliner->GetDepth(n));
++
++                std::vector<sal_Int32> aEnds;
++                rEngine.GetPortions(n, aEnds);
++                std::vector<std::pair<ESelection, SfxItemSet>> aPieces;
++                sal_Int32 nFrom = 0;
++                for (const sal_Int32 nEnd : aEnds)
++                {
++                    if (nEnd <= nFrom)
++                        continue;
++                    const ESelection aPiece(n, nFrom, n, nEnd);
++                    SfxItemSet aLetters(rEngine.GetAttribs(aPiece, EditEngineAttribs::OnlyHard));
++                    follow(aLetters, pLevelWas ? &pLevelWas->second : nullptr, pLevelWill ? &pLevelWill->second : nullptr, EE_CHAR_START, EE_CHAR_END);
++                    aPieces.emplace_back(aPiece, aLetters);
++                    nFrom = nEnd;
++                }
++                pOutliner->RemoveCharAttribs(n);
++                pOutliner->SetParaAttribs(n, aParagraph);
++                for (const auto& [rPiece, rLetters] : aPieces)
++                    pOutliner->QuickSetAttribs(rLetters, rPiece);
++            }
++            std::optional<OutlinerParaObject> oWords = pOutliner->CreateParaObject();
++            box(*pText, aBox);
++            pText->SetOutlinerParaObject(std::move(oWords));
++        }
++    }
++
++    /// The layout of a PowerPoint file is a master slide here.
++    void layout()
++    {
++        Step aStep(mrShell, SdResId(STR_UNDO_SET_PRESLAYOUT));
++        const OUString aName = words(mrAsked, "name");
++        for (SdPage* pPage : pages())
++        {
++            const sal_uInt16 nPage = (pPage->GetPageNum() - 1) / 2;
++            const rtl::Reference<SdPage> xBefore(&static_cast<SdPage&>(pPage->TRG_GetMasterPage()));
++            if (layoutOf(pPage) != aName)
++                mrDoc.SetMasterPage(nPage, aName, &mrDoc, false, false);
++            if (mrAsked.get_child_optional("kind"))
++            {
++                // SetAutoLayout notes its own steps.
++                pPage->SetAutoLayout(static_cast<AutoLayout>(mrAsked.get<sal_Int32>("kind", AUTOLAYOUT_NONE)), true);
++            }
++            restyle(pPage, *xBefore, aStep);
++            arrange(pPage, aStep);
++        }
++        redrawn();
++    }
++
++    /// Another presentation that the app has laid beside this one. It has no view. SdDrawDocument::OpenBookmarkDoc loses
++    /// the styles of the first layout of a PowerPoint file, because it does not begin as a new document.
++    static DrawDocShellRef other(const OUString& rFile)
++    {
++        if (INetURLObject(rFile).GetProtocol() != INetProtocol::File)
++            return nullptr;
++        auto pMedium = std::make_unique<SfxMedium>(rFile, StreamMode::READ | StreamMode::SHARE_DENYNONE);
++        std::shared_ptr<const SfxFilter> pFilter;
++        SfxGetpApp()->GetFilterMatcher().GuessFilter(*pMedium, pFilter);
++        // A text or a sheet can carry the name of a presentation.
++        if (!pFilter || pFilter->GetServiceName() != "com.sun.star.presentation.PresentationDocument")
++            return nullptr;
++        pMedium->SetFilter(pFilter);
++        DrawDocShellRef xOther = new DrawDocShell(SfxObjectCreateMode::STANDARD, false, DocumentType::Impress);
++        // It keeps the medium from here on.
++        if (!xOther->DoLoad(pMedium.release()))
++        {
++            xOther->DoClose();
++            return nullptr;
++        }
++        return xOther;
++    }
++
++    static SdPage* masterOf(SdDrawDocument& rDoc, std::u16string_view rName)
++    {
++        for (sal_uInt16 n = 0; n < rDoc.GetMasterSdPageCount(PageKind::Standard); ++n)
++            if (SdPage* pMaster = rDoc.GetMasterSdPage(n, PageKind::Standard); layoutOf(pMaster) == rName)
++                return pMaster;
++        return nullptr;
++    }
++
++    /// Gives slides the look of another presentation. "plan" says for each slide which layout of the other one it gets, and
++    /// where the boxes of that are. All layouts of the other one come in, so that new slides can have them, and those that
++    /// were here before and that no slide has any more go.
++    void design()
++    {
++        const auto pPlan = mrAsked.get_child_optional("plan");
++        DrawDocShellRef xOther = pPlan ? other(words(mrAsked, "file")) : nullptr;
++        SdDrawDocument* pOther = xOther.is() ? xOther->GetDoc() : nullptr;
++        comphelper::ScopeGuard aClosing([&xOther] { if (xOther.is()) xOther->DoClose(); });
++        if (!pOther || !pOther->GetMasterSdPageCount(PageKind::Standard))
++        {
++            mrOut.put("problem", "not opened");
++            return;
++        }
++        Step aStep(mrShell, SdResId(STR_UNDO_SET_PRESLAYOUT));
++        std::vector<OUString> aBefore;
++        for (sal_uInt16 n = 0; n < mrDoc.GetMasterSdPageCount(PageKind::Standard); ++n)
++            aBefore.push_back(layoutOf(mrDoc.GetMasterSdPage(n, PageKind::Standard)));
++
++        std::vector<rtl::Reference<SdPage>> aMasters;
++        for (sal_uInt16 n = 0; n < mrDoc.GetSdPageCount(PageKind::Standard); ++n)
++            aMasters.emplace_back(&static_cast<SdPage&>(mrDoc.GetSdPage(n, PageKind::Standard)->TRG_GetMasterPage()));
++
++        std::shared_ptr<model::ColorSet> pColoursBefore;
++        if (std::shared_ptr<model::Theme> const& pThemeBefore = aMasters[0]->getSdrPageProperties().getTheme())
++            pColoursBefore = pThemeBefore->getColorSet();
++        std::shared_ptr<model::Theme> pTheme;
++        std::vector<std::pair<OUString, OUString>> aNames;
++        for (sal_uInt16 n = 0; n < pOther->GetMasterSdPageCount(PageKind::Standard); ++n)
++        {
++            SdPage* pMaster = pOther->GetMasterSdPage(n, PageKind::Standard);
++            const OUString aWas = layoutOf(pMaster);
++            OUString aName = aWas;
++            for (sal_Int32 nMore = 2; masterOf(mrDoc, aName) || (nMore > 2 && masterOf(*pOther, aName)); ++nMore)
++                aName = aWas + " " + OUString::number(nMore);
++            if (aName != aWas)
++            {
++                // A copy, because the renaming changes the page's own.
++                const OUString aWhole = pMaster->GetLayoutName();
++                pOther->RenameLayoutTemplate(aWhole, aName);
++            }
++            // The first slide only carries it in.
++            mrDoc.SetMasterPage(0, aName, pOther, false, false);
++            if (SdPage* pNew = masterOf(mrDoc, aName))
++            {
++                pNew->SetPrecious(true);
++                if (std::shared_ptr<model::Theme> pTheirs = pMaster->getSdrPageProperties().getTheme())
++                {
++                    pNew->getSdrPageProperties().setTheme(pTheirs);
++                    if (!pTheme)
++                        pTheme = pTheirs;
++                }
++            }
++            aNames.emplace_back(aWas, aName);
++        }
++        for (const auto& [_, rOne] : *pPlan)
++        {
++            SdPage* pPage = find(rOne.get<std::string>("slide", std::string()));
++            if (!pPage)
++                continue;
++            const OUString aWanted = words(rOne, "layout");
++            auto pName = std::find_if(aNames.begin(), aNames.end(), [&](const auto& r) { return r.first == aWanted; });
++            if (pName == aNames.end())
++                pName = aNames.begin();
++            if (layoutOf(pPage) != pName->second)
++                mrDoc.SetMasterPage((pPage->GetPageNum() - 1) / 2, pName->second, &mrDoc, false, false);
++            restyle(pPage, *aMasters[(pPage->GetPageNum() - 1) / 2], aStep);
++            arrange(pPage, aStep, rOne);
++        }
++        // What has a colour of the theme gets the one of the new theme, also in shapes and tables.
++        if (pTheme && pTheme->getColorSet())
++            recolour(*pTheme->getColorSet(), pColoursBefore.get(), false, aStep);
++        for (const OUString& rName : aBefore)
++            if (SdPage* pOld = masterOf(mrDoc, rName); pOld && !mrDoc.GetMasterPageUserCount(pOld))
++            {
++                pOld->SetPrecious(false);
++                mrDoc.RemoveUnnecessaryMasterPages(pOld);
++            }
++        {
++            auto aList = mrOut.startArray("names");
++            for (const auto& [rWas, rName] : aNames)
++            {
++                auto aOne = mrOut.startStruct();
++                mrOut.put("from", rWas);
++                mrOut.put("to", rName);
++            }
++        }
++        redrawn();
++    }
++
++    /// This program gives every master a title and an outline of its own. A layout of a PowerPoint file, such as an empty
++    /// one, has only what the file says, so the others go before the user sees them.
++    void strangers()
++    {
++        const SfxMedium* pMedium = mrShell.GetDocSh()->GetMedium();
++        const OUString aFilter = pMedium && pMedium->GetFilter() ? pMedium->GetFilter()->GetFilterName() : OUString();
++        if (!aFilter.startsWith("Impress MS PowerPoint 2007 XML") && !aFilter.startsWith("Impress Office Open XML"))
++            return;
++        for (sal_uInt16 n = 0; n < mrDoc.GetMasterSdPageCount(PageKind::Standard); ++n)
++        {
++            SdPage* pMaster = mrDoc.GetMasterSdPage(n, PageKind::Standard);
++            for (const PresObjKind eKind : { PresObjKind::Title, PresObjKind::Outline })
++            {
++                SdrObject* pObject = pMaster->GetPresObj(eKind);
++                const SdrTextObj* pText = DynCastSdrTextObj(pObject);
++                const OutlinerParaObject* pWords = pText ? pText->GetOutlinerParaObject() : nullptr;
++                if (pWords && pMaster->GetPresObjText(eKind).startsWith(pWords->GetTextObject().GetText(0)))
++                    pMaster->RemoveObject(pObject->GetOrdNum());
++            }
++        }
++    }
++
++    void redrawn()
++    {
++        mrShell.GetViewShellBase().GetDrawController();
++        SdPage* pNow = mrShell.GetActualPage();
++        if (pNow)
++            pNow->ActionChanged();
++    }
++
++    /// Puts the new colours into what follows the theme. True when there was something.
++    static bool recoloured(SfxItemSet& rItems, const model::ColorSet& rNew, const model::ColorSet* pOld)
++    {
++        bool bChanged = false;
++        if (const XFillColorItem* pItem = rItems.GetItemIfSet(XATTR_FILLCOLOR, false); pItem && pItem->getComplexColor().isValidThemeType())
++        {
++            std::unique_ptr<XFillColorItem> pNew(pItem->Clone());
++            pNew->SetColorValue(rNew.resolveColor(pItem->getComplexColor()));
++            rItems.Put(*pNew);
++            bChanged = true;
++        }
++        if (const XLineColorItem* pItem = rItems.GetItemIfSet(XATTR_LINECOLOR, false); pItem && pItem->getComplexColor().isValidThemeType())
++        {
++            std::unique_ptr<XLineColorItem> pNew(pItem->Clone());
++            pNew->SetColorValue(rNew.resolveColor(pItem->getComplexColor()));
++            rItems.Put(*pNew);
++            bChanged = true;
++        }
++        if (const SvxColorItem* pItem = rItems.GetItemIfSet(EE_CHAR_COLOR, false); pItem && pItem->getComplexColor().isValidThemeType())
++        {
++            std::unique_ptr<SvxColorItem> pNew(pItem->Clone());
++            pNew->setColor(rNew.resolveColor(pItem->getComplexColor()));
++            rItems.Put(*pNew);
++            bChanged = true;
++        }
++        // Bullets know only a colour. It follows when it is one of the theme's.
++        if (const SvxNumBulletItem* pItem = rItems.GetItemIfSet(EE_PARA_NUMBULLET, false); pItem && pOld)
++        {
++            SvxNumRule aRule(pItem->GetNumRule());
++            bool bBullets = false;
++            for (sal_uInt16 nLevel = 0; nLevel < aRule.GetLevelCount(); ++nLevel)
++                for (sal_Int32 n = 0; n < 12; ++n)
++                    if (const SvxNumberFormat* pLevel = aRule.Get(nLevel); pLevel && pLevel->GetBulletColor() == pOld->getColor(static_cast<model::ThemeColorType>(n)))
++                    {
++                        SvxNumberFormat aLevel(*pLevel);
++                        aLevel.SetBulletColor(rNew.getColor(static_cast<model::ThemeColorType>(n)));
++                        aRule.SetLevel(nLevel, aLevel);
++                        bBullets = true;
++                        break;
++                    }
++            if (bBullets)
++            {
++                rItems.Put(SvxNumBulletItem(std::move(aRule), EE_PARA_NUMBULLET));
++                bChanged = true;
++            }
++        }
++        return bChanged;
++    }
++
++    std::optional<OutlinerParaObject> recoloured(const OutlinerParaObject& rWords, const model::ColorSet& rNew, const model::ColorSet* pOld)
++    {
++        std::unique_ptr<SdrOutliner> pOutliner = SdrMakeOutliner(OutlinerMode::OutlineObject, mrDoc);
++        pOutliner->SetText(rWords);
++        EditEngine& rEngine = const_cast<EditEngine&>(pOutliner->GetEditEngine());
++        bool bChanged = false;
++        for (sal_Int32 n = 0; n < pOutliner->GetParagraphCount(); ++n)
++        {
++            SfxItemSet aParagraph(rEngine.GetParaAttribs(n));
++            if (recoloured(aParagraph, rNew, pOld))
++            {
++                pOutliner->SetParaAttribs(n, aParagraph);
++                bChanged = true;
++            }
++            std::vector<sal_Int32> aEnds;
++            rEngine.GetPortions(n, aEnds);
++            sal_Int32 nFrom = 0;
++            for (const sal_Int32 nEnd : aEnds)
++            {
++                if (nEnd <= nFrom)
++                    continue;
++                const ESelection aPiece(n, nFrom, n, nEnd);
++                SfxItemSet aLetters(rEngine.GetAttribs(aPiece, EditEngineAttribs::OnlyHard));
++                if (recoloured(aLetters, rNew, nullptr))
++                {
++                    SfxItemSet aColour(mrDoc.GetItemPool(), svl::Items<EE_CHAR_COLOR, EE_CHAR_COLOR>);
++                    aColour.Put(aLetters.Get(EE_CHAR_COLOR));
++                    pOutliner->QuickSetAttribs(aColour, aPiece);
++                    bChanged = true;
++                }
++                nFrom = nEnd;
++            }
++        }
++        if (!bChanged)
++            return std::nullopt;
++        return pOutliner->CreateParaObject();
++    }
++
++    void recolour(SdrObject& rObject, const model::ColorSet& rNew, const model::ColorSet* pOld, Step& rStep)
++    {
++        SdrTextObj* pText = DynCastSdrTextObj(&rObject);
++        SfxItemSet aItems(rObject.GetProperties().GetObjectItemSet());
++        const bool bItems = recoloured(aItems, rNew, pOld);
++        const sal_Int32 nTexts = pText ? pText->getTextCount() : 0;
++        std::vector<std::optional<OutlinerParaObject>> aTexts;
++        for (sal_Int32 n = 0; n < nTexts; ++n)
++        {
++            SdrText* pOne = pText->getText(n);
++            const OutlinerParaObject* pWords = pOne && !rObject.IsEmptyPresObj() ? pOne->GetOutlinerParaObject() : nullptr;
++            aTexts.push_back(pWords ? recoloured(*pWords, rNew, pOld) : std::nullopt);
++        }
++        if (bItems)
++        {
++            // Changed items go into every paragraph, so the words are put back behind them.
++            rStep.add(mrDoc.GetSdrUndoFactory().CreateUndoAttrObject(rObject, true, true));
++            std::optional<OutlinerParaObject> oWords;
++            if (pText && pText->GetOutlinerParaObject())
++                oWords = *pText->GetOutlinerParaObject();
++            const bool bEmpty = rObject.IsEmptyPresObj();
++            rObject.GetProperties().SetObjectItemSet(aItems);
++            if (oWords && rObject.GetObjIdentifier() != SdrObjKind::Table)
++                pText->NbcSetOutlinerParaObject(std::move(oWords));
++            rObject.SetEmptyPresObj(bEmpty);
++        }
++        for (sal_Int32 n = 0; n < nTexts; ++n)
++            if (aTexts[n])
++            {
++                rStep.add(mrDoc.GetSdrUndoFactory().CreateUndoObjectSetText(rObject, n));
++                pText->NbcSetOutlinerParaObjectForText(std::move(aTexts[n]), pText->getText(n));
++            }
++        if (rObject.GetObjIdentifier() == SdrObjKind::Table)
++            recolourCells(rObject, rNew, rStep);
++        rObject.SetChanged();
++        rObject.BroadcastObjectChange();
++    }
++
++    class UndoCell : public SdUndoAction
++    {
++        uno::Reference<beans::XPropertySet> mxCell;
++        uno::Any maOld, maNew;
++        void put(const uno::Any& rWhat)
++        {
++            try
++            {
++                mxCell->setPropertyValue(u"FillComplexColor"_ustr, rWhat);
++            }
++            catch (const uno::Exception&)
++            {
++            }
++        }
++
++    public:
++        UndoCell(SdDrawDocument& rDoc, uno::Reference<beans::XPropertySet> xCell, uno::Any aOld, uno::Any aNew)
++            : SdUndoAction(rDoc)
++            , mxCell(std::move(xCell))
++            , maOld(std::move(aOld))
++            , maNew(std::move(aNew))
++        {
++            Redo();
++        }
++        void Undo() override { put(maOld); }
++        void Redo() override { put(maNew); }
++    };
++
++    void recolourCells(SdrObject& rTable, const model::ColorSet& rNew, Step& rStep)
++    {
++        try
++        {
++            uno::Reference<beans::XPropertySet> xShape(rTable.getUnoShape(), uno::UNO_QUERY_THROW);
++            uno::Reference<table::XTable> xTable(xShape->getPropertyValue(u"Model"_ustr), uno::UNO_QUERY_THROW);
++            for (sal_Int32 nRow = 0; nRow < xTable->getRowCount(); ++nRow)
++                for (sal_Int32 nColumn = 0; nColumn < xTable->getColumnCount(); ++nColumn)
++                {
++                    uno::Reference<beans::XPropertySet> xCell(xTable->getCellByPosition(nColumn, nRow), uno::UNO_QUERY_THROW);
++                    uno::Reference<beans::XPropertyState> xState(xCell, uno::UNO_QUERY);
++                    if (!xState.is() || xState->getPropertyState(u"FillColor"_ustr) != beans::PropertyState_DIRECT_VALUE)
++                        continue;
++                    const uno::Any aOld = xCell->getPropertyValue(u"FillComplexColor"_ustr);
++                    uno::Reference<util::XComplexColor> xColour;
++                    aOld >>= xColour;
++                    if (!xColour.is())
++                        continue;
++                    model::ComplexColor aColour = model::color::getFromXComplexColor(xColour);
++                    if (!aColour.isValidThemeType())
++                        continue;
++                    aColour.setFinalColor(rNew.resolveColor(aColour));
++                    rStep.add(std::make_unique<UndoCell>(mrDoc, xCell, aOld, uno::Any(model::color::createXComplexColor(aColour))));
++                }
++        }
++        catch (const uno::Exception&)
++        {
++            // It keeps its colours.
++        }
++    }
++
++    /// Gives everything that follows the theme its new colour. ThemeColorChanger does it for the slides only, turns
++    /// what an object has from its style into its own and writes the hints of empty places as words.
++    void recolour(const model::ColorSet& rNew, const model::ColorSet* pOld, bool bMasters, Step& rStep)
++    {
++        if (bMasters)
++            for (SfxStyleSheetBase* pStyle = mrDoc.GetStyleSheetPool()->First(SfxStyleFamily::All); pStyle; pStyle = mrDoc.GetStyleSheetPool()->Next())
++            {
++                SfxItemSet aItems(pStyle->GetItemSet());
++                if (!recoloured(aItems, rNew, pOld))
++                    continue;
++                rStep.add(std::make_unique<StyleSheetUndoAction>(mrDoc, *static_cast<SfxStyleSheet*>(pStyle), &aItems));
++                pStyle->GetItemSet().Put(aItems);
++                static_cast<SfxStyleSheet*>(pStyle)->Broadcast(SfxHint(SfxHintId::DataChanged));
++            }
++        const auto page = [&](SdrPage& rPage) {
++            for (SdrObjListIter aObjects(&rPage, SdrIterMode::DeepWithGroups); aObjects.IsMore();)
++                recolour(*aObjects.Next(), rNew, pOld, rStep);
++        };
++        for (sal_uInt16 n = 0; n < mrDoc.GetPageCount(); ++n)
++        {
++            SdrPage& rPage = *mrDoc.GetPage(n);
++            page(rPage);
++            SdrPageProperties& rHas = rPage.getSdrPageProperties();
++            SfxItemSet aGround(rHas.GetItemSet());
++            if (recoloured(aGround, rNew, nullptr))
++            {
++                rStep.add(std::make_unique<SdBackgroundObjUndoAction>(mrDoc, static_cast<SdPage&>(rPage), rHas.GetItemSet()));
++                rHas.PutItemSet(aGround);
++            }
++        }
++        if (bMasters)
++            for (sal_uInt16 n = 0; n < mrDoc.GetMasterPageCount(); ++n)
++                page(*mrDoc.GetMasterPage(n));
++    }
++
++    /// Twelve colours: two dark and light pairs, six accents and two for links.
++    void colours()
++    {
++        auto pColours = std::make_shared<model::ColorSet>(words(mrAsked, "name"));
++        sal_Int32 n = 0;
++        if (auto pList = mrAsked.get_child_optional("colours"))
++            for (const auto& rOne : *pList)
++                if (n < 12)
++                    pColours->add(static_cast<model::ThemeColorType>(n++), Color(ColorTransparency, rOne.second.get_value<sal_uInt32>(0)));
++        if (n < 12)
++            return;
++        Step aStep(mrShell, SdResId(STR_UNDO_SET_PRESLAYOUT));
++        std::shared_ptr<model::ColorSet> pBefore;
++        for (sal_uInt16 m = 0; m < mrDoc.GetMasterSdPageCount(PageKind::Standard); ++m)
++        {
++            SdPage* pMaster = mrDoc.GetMasterSdPage(m, PageKind::Standard);
++            std::shared_ptr<model::Theme> pTheme = pMaster->getSdrPageProperties().getTheme();
++            if (!pTheme)
++            {
++                pTheme = std::make_shared<model::Theme>("Office");
++                pMaster->getSdrPageProperties().setTheme(pTheme);
++            }
++            if (!pBefore)
++                pBefore = pTheme->getColorSet();
++            aStep.add(std::make_unique<UndoThemeChange>(mrDoc, pMaster, pTheme->getColorSet(), pColours));
++        }
++        // Several layouts can share one theme, so only after all have told what they had.
++        for (sal_uInt16 m = 0; m < mrDoc.GetMasterSdPageCount(PageKind::Standard); ++m)
++            mrDoc.GetMasterSdPage(m, PageKind::Standard)->getSdrPageProperties().getTheme()->setColorSet(pColours);
++        recolour(*pColours, pBefore.get(), true, aStep);
++        redrawn();
++    }
++
++    void footer()
++    {
++        Step aStep(mrShell, SdResId(STR_UNDO_SLIDE_PARAMS));
++        for (SdPage* pPage : pages())
++        {
++            HeaderFooterSettings aNew = pPage->getHeaderFooterSettings();
++            aNew.mbSlideNumberVisible = mrAsked.get<bool>("number", aNew.mbSlideNumberVisible);
++            aNew.mbFooterVisible = mrAsked.get<bool>("words", aNew.mbFooterVisible);
++            if (mrAsked.get_child_optional("text"))
++                aNew.maFooterText = words(mrAsked, "text");
++            aNew.mbDateTimeVisible = mrAsked.get<bool>("date", aNew.mbDateTimeVisible);
++            aNew.mbDateTimeIsFixed = mrAsked.get<bool>("fixed", aNew.mbDateTimeIsFixed);
++            if (mrAsked.get_child_optional("day"))
++                aNew.maDateTimeText = words(mrAsked, "day");
++            aStep.add(std::make_unique<SdHeaderFooterUndoAction>(mrDoc, pPage, aNew));
++            pPage->setHeaderFooterSettings(aNew);
++        }
++        redrawn();
++    }
++
++    /// In hundredths of a millimetre. What is on the slides becomes smaller or larger with them when "fit" is set.
++    void size()
++    {
++        const Size aNew(mrAsked.get<tools::Long>("wide", 33867), mrAsked.get<tools::Long>("high", 19050));
++        const SdPage* pFirst = mrDoc.GetSdPage(0, PageKind::Standard);
++        Step aStep(mrShell, SdResId(STR_UNDO_CHANGE_PAGEFORMAT));
++        // Undo makes everything smaller or larger once more, which is off by a hair: then these put it where it was.
++        auto keep = [&](const SdrPage* pPage) {
++            for (size_t n = 0; n < pPage->GetObjCount(); ++n)
++                aStep.add(mrDoc.GetSdrUndoFactory().CreateUndoGeoObject(*pPage->GetObj(n)));
++        };
++        for (sal_uInt16 n = 0; n < mrDoc.GetMasterPageCount(); ++n)
++            keep(mrDoc.GetMasterPage(n));
++        for (sal_uInt16 n = 0; n < mrDoc.GetPageCount(); ++n)
++            keep(mrDoc.GetPage(n));
++        mrShell.SetPageSizeAndBorder(PageKind::Standard, aNew, pFirst->GetLeftBorder(), pFirst->GetRightBorder(), pFirst->GetUpperBorder(), pFirst->GetLowerBorder(),
++                                     mrAsked.get<bool>("fit", true), aNew.Width() > aNew.Height() ? Orientation::Landscape : Orientation::Portrait, 0, true);
++    }
++
++    // Animations
++
++    void presets()
++    {
++        const CustomAnimationPresets& rAll = CustomAnimationPresets::getCustomAnimationPresets();
++        const std::pair<std::string_view, const PresetCategoryList*> aKinds[] = { { "in", &rAll.getEntrancePresets() }, { "stress", &rAll.getEmphasisPresets() }, { "out", &rAll.getExitPresets() }, { "way", &rAll.getMotionPathsPresets() } };
++        for (const auto& [rKind, pList] : aKinds)
++        {
++            auto aList = mrOut.startArray(rKind);
++            for (const PresetCategoryPtr& pGroup : *pList)
++                for (const CustomAnimationPresetPtr& pPreset : pGroup->maEffects)
++                {
++                    if (!pPreset)
++                        continue;
++                    auto aOne = mrOut.startStruct();
++                    mrOut.put("id", pPreset->getPresetId());
++                    mrOut.put("name", pPreset->getLabel());
++                    mrOut.put("group", pGroup->maLabel);
++                    mrOut.put("length", pPreset->getDuration());
++                    mrOut.put("text", pPreset->isTextOnly());
++                    auto aWays = mrOut.startArray("ways");
++                    for (const OUString& rWay : pPreset->getSubTypes())
++                        mrOut.putSimpleValue(rWay);
++                }
++        }
++    }
++
++    void effects()
++    {
++        auto aList = mrOut.startArray("effects");
++        SdPage* pPage = page();
++        if (!pPage || !pPage->hasAnimationNode())
++            return;
++        const CustomAnimationPresets& rAll = CustomAnimationPresets::getCustomAnimationPresets();
++        const std::shared_ptr<MainSequence>& pSequence = pPage->getMainSequence();
++        auto tell = [&](const CustomAnimationEffectPtr& pEffect, bool bTriggered) {
++            auto aOne = mrOut.startStruct();
++            mrOut.put("preset", pEffect->getPresetId());
++            mrOut.put("name", rAll.getUINameForPresetId(pEffect->getPresetId()));
++            mrOut.put("class", static_cast<sal_Int32>(pEffect->getPresetClass()));
++            mrOut.put("way", pEffect->getPresetSubType());
++            mrOut.put("start", static_cast<sal_Int32>(pEffect->getNodeType()));
++            mrOut.put("wait", std::max(0.0, pEffect->getBegin()));
++            mrOut.put("length", pEffect->getDuration());
++            mrOut.put("triggered", bTriggered);
++            mrOut.put("group", pEffect->getGroupId());
++            mrOut.put("letters", static_cast<sal_Int32>(pEffect->getIterateType()));
++            presentation::ParagraphTarget aPart;
++            if (pEffect->getTarget() >>= aPart)
++                mrOut.put("paragraph", static_cast<sal_Int32>(aPart.Paragraph));
++            if (SdrObject* pObject = SdrObject::getSdrObjectFromXShape(pEffect->getTargetShape()))
++            {
++                mrOut.put("object", OUString::number(pObject->GetUniqueID()));
++                mrOut.put("label", pObject->GetName());
++                mrOut.put("text", textOf(pObject));
++            }
++        };
++        for (auto it = pSequence->getBegin(); it != pSequence->getEnd(); ++it)
++            tell(*it, false);
++        for (const InteractiveSequencePtr& pOther : pSequence->getInteractiveSequenceVector())
++            for (auto it = pOther->getBegin(); it != pOther->getEnd(); ++it)
++                tell(*it, true);
++    }
++
++    /// Adds, changes, moves or takes away one animation of the main row, which is known by its place in it.
++    void effect()
++    {
++        SdPage* pPage = page();
++        if (!pPage)
++            return;
++        const std::shared_ptr<MainSequence> pSequence = pPage->getMainSequence();
++        std::vector<CustomAnimationEffectPtr> aChosen;
++        std::unique_ptr<UndoAnimation> pUndo(new UndoAnimation(&mrDoc, pPage));
++        const std::string aAct = mrAsked.get<std::string>("act", std::string());
++        const sal_Int32 nAt = mrAsked.get<sal_Int32>("at", -1);
++        auto at = [&](sal_Int32 n) {
++            CustomAnimationEffectPtr pFound;
++            if (n >= 0 && n < pSequence->getCount())
++                pFound = *std::next(pSequence->getBegin(), n);
++            return pFound;
++        };
++        CustomAnimationPresetPtr pPreset;
++        if (const OUString aPreset = words(mrAsked, "preset"); !aPreset.isEmpty())
++            pPreset = CustomAnimationPresets::getCustomAnimationPresets().getEffectDescriptor(aPreset);
++        const double fLength = mrAsked.get<double>("length", -1.0);
++        if (aAct == "add")
++        {
++            if (!pPreset)
++                return;
++            auto pList = mrAsked.get_child_optional("objects");
++            if (!pList)
++                return;
++            for (const auto& rOne : *pList)
++            {
++                SdrObject* pObject = object(pPage, rOne.second.data());
++                if (!pObject)
++                    continue;
++                CustomAnimationEffectPtr pNew = pSequence->append(pPreset, uno::Any(uno::Reference<drawing::XShape>(pObject->getUnoShape(), uno::UNO_QUERY)), fLength < 0 ? pPreset->getDuration() : fLength);
++                if (!pNew)
++                    continue;
++                // Those that were chosen together move together.
++                if (!aChosen.empty())
++                    pNew->setNodeType(presentation::EffectNodeType::WITH_PREVIOUS);
++                aChosen.push_back(pNew);
++            }
++        }
++        else if (CustomAnimationEffectPtr pEffect = at(nAt))
++        {
++            if (aAct == "remove")
++                pSequence->remove(pEffect);
++            else if (aAct == "move")
++                pSequence->moveToBeforeEffect(pEffect, at(mrAsked.get<sal_Int32>("to", -1)));
++            else
++            {
++                if (pPreset && pPreset->getPresetId() != pEffect->getPresetId())
++                    pSequence->replace(pEffect, pPreset, fLength < 0 ? pPreset->getDuration() : fLength);
++                else if (fLength >= 0)
++                    pEffect->setDuration(fLength);
++                aChosen.push_back(pEffect);
++            }
++        }
++        else
++            return;
++        for (size_t n = 0; n < aChosen.size(); ++n)
++        {
++            const CustomAnimationEffectPtr& pEffect = aChosen[n];
++            if (const OUString aWay = words(mrAsked, "way"); !aWay.isEmpty() && aWay != pEffect->getPresetSubType())
++                CustomAnimationPresets::getCustomAnimationPresets().changePresetSubType(pEffect, aWay);
++            if (mrAsked.get_child_optional("start") && n == 0)
++                pEffect->setNodeType(mrAsked.get<sal_Int16>("start", presentation::EffectNodeType::ON_CLICK));
++            if (mrAsked.get_child_optional("wait"))
++                pEffect->setBegin(mrAsked.get<double>("wait", 0.0));
++            if (mrAsked.get_child_optional("letters"))
++            {
++                pEffect->setIterateType(mrAsked.get<sal_Int16>("letters", 0));
++                pEffect->setIterateInterval(0.1);
++            }
++            if (mrAsked.get_child_optional("paragraphs") && pEffect->hasText())
++            {
++                const sal_Int32 nHow = mrAsked.get<sal_Int32>("paragraphs", -1);
++                CustomAnimationTextGroupPtr pGroup = pSequence->findGroup(pEffect->getGroupId());
++                if (pGroup)
++                    pSequence->setTextGrouping(pGroup, nHow);
++                else if (nHow >= 0)
++                    pSequence->createTextGroup(pEffect, nHow, -1.0, false, false);
++            }
++        }
++        pSequence->rebuild();
++        if (SfxUndoManager* pManager = mrShell.GetDocSh()->GetUndoManager())
++            pManager->AddUndoAction(std::move(pUndo));
++    }
++};
++}
++
++bool isSlideTool(std::string_view rCommand) { return o3tl::starts_with(rCommand, ".uno:QuillnestSlides"); }
++
++void slideTool(DrawViewShell& rShell, SdDrawDocument& rDoc, std::string_view rCommand, tools::JsonWriter& rOut)
++{
++    // Nobody can close a box of the engine while it answers, so each is answered with no.
++    const DialogCancelMode eBefore = Application::GetDialogCancelMode();
++    Application::SetDialogCancelMode(DialogCancelMode::LOKSilent);
++    comphelper::ScopeGuard aBoxes([eBefore] { Application::SetDialogCancelMode(eBefore); });
++
++    const size_t nStart = rCommand.find('?');
++    Tree aAsked;
++    try
++    {
++        if (nStart != std::string_view::npos)
++        {
++            std::istringstream aText{ std::string(rCommand.substr(nStart + 1)) };
++            boost::property_tree::read_json(aText, aAsked);
++        }
++        rOut.put("done", Tools(rShell, rDoc, aAsked, rOut).run());
++    }
++    catch (const boost::property_tree::json_parser_error& rError)
++    {
++        rOut.put("problem", OUString::fromUtf8(rError.what()));
++    }
++    catch (const uno::Exception& rError)
++    {
++        rOut.put("problem", rError.Message);
++    }
++}
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */

@@ -1,0 +1,35 @@
+The parts of a slide in a slide show are drawn by the renderer that knows clear ground. Without it a shape with a soft
+shadow, or with something half clear, had a grey box around it.
+
+--- a/drawinglayer/source/processor2d/processor2dtools.cxx
++++ b/drawinglayer/source/processor2d/processor2dtools.cxx
+@@ -16,6 +16,7 @@
+  *   except in compliance with the License. You may obtain a copy of
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
++#include <comphelper/lok.hxx>
+ #include <drawinglayer/processor2d/processor2dtools.hxx>
+ #include <vcl/gdimtf.hxx>
+ #include "vclpixelprocessor2d.hxx"
+@@ -48,7 +49,9 @@
+     // causing graphical artifacts. Disable it by default.
+     static bool bUsePrimitiveRenderer(nullptr != std::getenv("ENABLE_SYSTEM_DEPENDENT_PRIMITIVE_RENDERER"));
+ 
+-    if (bUsePrimitiveRenderer)
++    // Quillnest: the parts of a slide are drawn on nothing. The usual renderer mixes what is half clear with
++    // the ground below it, which gives a shape with a soft shadow a grey box around it.
++    if (bUsePrimitiveRenderer || comphelper::LibreOfficeKit::isSlideshowRendering())
+     {
+         // create CairoPixelProcessor2D with given size
+         std::unique_ptr<CairoPixelProcessor2D> aRetval(
+@@ -82,7 +85,9 @@
+     // causing graphical artifacts. Disable it by default.
+     static bool bUsePrimitiveRenderer(nullptr != std::getenv("ENABLE_SYSTEM_DEPENDENT_PRIMITIVE_RENDERER"));
+ 
+-    if (bUsePrimitiveRenderer)
++    // Quillnest: the parts of a slide are drawn on nothing. The usual renderer mixes what is half clear with
++    // the ground below it, which gives a shape with a soft shadow a grey box around it.
++    if (bUsePrimitiveRenderer || comphelper::LibreOfficeKit::isSlideshowRendering())
+     {
+         // tdf#165061 do not use SDPR when RTL is enabled, SDPR is designed
+         // for rendering EditViews and does not support RTL (yet?)
