@@ -1,0 +1,291 @@
+Groups of shapes in a DOCX. A chart in a group was asked for its size while the file still loaded, before it had any content,
+and its page stayed empty (standard LibreOffice does this since 24.8.4). It was also measured in twips instead of hundredths
+of a millimetre, so its letters were too large. The words of a shape in a group take the color from the style of the shape,
+as they do outside of a group: white on Word's blue shapes, and not black.
+
+--- a/chart2/inc/ChartView.hxx
++++ b/chart2/inc/ChartView.hxx
+@@ -165,6 +165,9 @@
+     virtual void SAL_CALL updateSoft() override;
+     virtual void SAL_CALL updateHard() override;
+ 
++    /** Quillnest: the model changed, so the next update builds the shapes anew. Nobody is told. */
++    void setOutdated();
++
+     // css::beans::XPropertySet
+     virtual css::uno::Reference< css::beans::XPropertySetInfo > SAL_CALL getPropertySetInfo(  ) override;
+     virtual void SAL_CALL setPropertyValue( const OUString& aPropertyName, const css::uno::Any& aValue ) override;
+--- a/chart2/source/model/main/ChartModel_Persistence.cxx
++++ b/chart2/source/model/main/ChartModel_Persistence.cxx
+@@ -20,6 +20,7 @@
+ #include <memory>
+ #include <ChartModel.hxx>
+ #include <MediaDescriptorHelper.hxx>
++#include <ChartView.hxx>
+ #include <ChartViewHelper.hxx>
+ #include <ChartTypeManager.hxx>
+ #include <ChartTypeTemplate.hxx>
+@@ -640,7 +641,13 @@
+         // Check it before LifeTimeGuard, to avoid deadlocking solar mutex and this guard
+         if (auto pParentShell = SfxObjectShell::GetShellFromComponent(getParent());
+             pParentShell && !pParentShell->IsEnableSetModified())
++        {
++            // Quillnest: while a document loads, a chart in a group of shapes is asked for its size before it has any
++            // content. It must be drawn anew afterwards, or the page shows an empty one.
++            if (mxChartView.is())
++                mxChartView->setOutdated();
+             return;
++        }
+     }
+ 
+     apphelper::LifeTimeGuard aGuard(m_aLifeTimeManager);
+--- a/chart2/source/view/main/ChartView.cxx
++++ b/chart2/source/view/main/ChartView.cxx
+@@ -1723,6 +1723,13 @@
+     impl_updateView(false);
+ }
+ 
++void ChartView::setOutdated()
++{
++    // Changes that the update itself makes must not ask for another one.
++    if( !m_bInViewUpdate )
++        m_bViewDirty = true;
++}
++
+ // ____ XPropertySet ____
+ Reference< beans::XPropertySetInfo > SAL_CALL ChartView::getPropertySetInfo()
+ {
+--- a/include/oox/shape/ShapeContextHandler.hxx
++++ b/include/oox/shape/ShapeContextHandler.hxx
+@@ -26,10 +26,12 @@
+ #include <oox/core/fragmenthandler2.hxx>
+ #include <oox/core/xmlfilterbase.hxx>
+ #include <rtl/ref.hxx>
++#include <com/sun/star/beans/XPropertySet.hpp>
+ #include <com/sun/star/document/XDocumentProperties.hpp>
+ #include <com/sun/star/graphic/XGraphicMapper.hpp>
+ #include <com/sun/star/drawing/XDrawPage.hpp>
+ #include <com/sun/star/frame/XModel.hpp>
++#include <com/sun/star/text/XText.hpp>
+ 
+ namespace oox::vml { class DrawingFragment; }
+ 
+@@ -61,6 +63,11 @@
+ 
+     virtual ~ShapeContextHandler() override;
+ 
++    /** Quillnest: gives the color that a shape has for its letters to all runs of its text that have none of their own.
++        The writerfilter needs it too, for shapes in a group. */
++    static void applyShapeColor(const css::uno::Reference<css::beans::XPropertySet>& xPropertySet,
++                                const css::uno::Reference<css::text::XText>& xText);
++
+     // css::xml::sax::XFastContextHandler:
+     virtual void SAL_CALL startFastElement
+     (::sal_Int32 Element,
+--- a/oox/source/drawingml/shape.cxx
++++ b/oox/source/drawingml/shape.cxx
+@@ -2306,6 +2306,15 @@
+             }
+         }
+ 
++        // Quillnest: a shape in a group has a text body, but only for its distances. Its text comes from Word like the one
++        // above, and needs the color of the style as well.
++        if (mpTextBody && getIsTextBox() && isWPGChild())
++        {
++            const ShapeStyleRef* pFontRef = getShapeStyleRef(XML_fontRef);
++            if (pFontRef && pFontRef->maPhClr.isUsed())
++                aPropertySet.setAnyProperty(PROP_CharColor, uno::Any(pFontRef->maPhClr.getColor(rGraphicHelper)));
++        }
++
+         // Set glow effect properties
+         if (aEffectProperties.maGlow.moGlowRad.has_value()
+             && aServiceName != "com.sun.star.drawing.GroupShape")
+--- a/oox/source/shape/WpsContext.cxx
++++ b/oox/source/shape/WpsContext.cxx
+@@ -26,6 +26,7 @@
+ #include <oox/drawingml/shape.hxx>
+ #include <oox/drawingml/shapepropertymap.hxx>
+ #include <oox/helper/attributelist.hxx>
++#include <oox/shape/ShapeContextHandler.hxx>
+ #include <oox/token/namespaces.hxx>
+ #include <oox/token/tokens.hxx>
+ #include <svx/svdoashp.hxx>
+@@ -550,6 +551,70 @@
+ 
+ namespace oox::shape
+ {
++void ShapeContextHandler::applyShapeColor(const uno::Reference<beans::XPropertySet>& xPropertySet,
++                                          const uno::Reference<text::XText>& xText)
++{
++    uno::Any xCharColor = xPropertySet->getPropertyValue(u"CharColor"_ustr);
++    Color aColor = COL_AUTO;
++    if ((xCharColor >>= aColor) && aColor != COL_AUTO)
++    {
++        // tdf#135923 Apply character color of the shape to the textrun
++        //            when the character color of the textrun is default.
++        // tdf#153791 But only if the run has no background color (shd element in OOXML)
++        if (uno::Reference<container::XEnumerationAccess> paraEnumAccess{
++                xText, uno::UNO_QUERY })
++        {
++            uno::Reference<container::XEnumeration> paraEnum(
++                paraEnumAccess->createEnumeration());
++
++            while (paraEnum->hasMoreElements())
++            {
++                uno::Reference<text::XTextRange> xParagraph(paraEnum->nextElement(),
++                                                            uno::UNO_QUERY);
++                uno::Reference<container::XEnumerationAccess> runEnumAccess(
++                    xParagraph, uno::UNO_QUERY);
++                if (!runEnumAccess.is())
++                    continue;
++                if (uno::Reference<beans::XPropertySet> xParaPropSet{
++                        xParagraph, uno::UNO_QUERY })
++                    if ((xParaPropSet->getPropertyValue(u"ParaBackColor"_ustr)
++                         >>= aColor)
++                        && aColor != COL_AUTO)
++                        continue;
++
++                uno::Reference<container::XEnumeration> runEnum
++                    = runEnumAccess->createEnumeration();
++
++                while (runEnum->hasMoreElements())
++                {
++                    uno::Reference<text::XTextRange> xRun(runEnum->nextElement(),
++                                                          uno::UNO_QUERY);
++                    const uno::Reference<beans::XPropertyState> xRunState(
++                        xRun, uno::UNO_QUERY);
++                    if (!xRunState
++                        || xRunState->getPropertyState(u"CharColor"_ustr)
++                               == beans::PropertyState_DEFAULT_VALUE)
++                    {
++                        uno::Reference<beans::XPropertySet> xRunPropSet(
++                            xRun, uno::UNO_QUERY);
++                        if (!xRunPropSet)
++                            continue;
++                        if ((xRunPropSet->getPropertyValue(u"CharBackColor"_ustr)
++                             >>= aColor)
++                            && aColor != COL_AUTO)
++                            continue;
++                        if (!(xRunPropSet->getPropertyValue(u"CharColor"_ustr)
++                              >>= aColor)
++                            || aColor == COL_AUTO)
++                            xRunPropSet->setPropertyValue(u"CharColor"_ustr,
++                                                          xCharColor);
++                    }
++                }
++            }
++        }
++    }
++}
++
+ WpsContext::WpsContext(ContextHandler2Helper const& rParent, uno::Reference<drawing::XShape> xShape,
+                        const drawingml::ShapePtr& pMasterShapePtr,
+                        const drawingml::ShapePtr& pShapePtr)
+@@ -734,65 +799,7 @@
+                 uno::Reference<text::XText> xText(mxShape, uno::UNO_QUERY);
+                 if (xText)
+                 {
+-                    uno::Any xCharColor = xPropertySet->getPropertyValue(u"CharColor"_ustr);
+-                    Color aColor = COL_AUTO;
+-                    if ((xCharColor >>= aColor) && aColor != COL_AUTO)
+-                    {
+-                        // tdf#135923 Apply character color of the shape to the textrun
+-                        //            when the character color of the textrun is default.
+-                        // tdf#153791 But only if the run has no background color (shd element in OOXML)
+-                        if (uno::Reference<container::XEnumerationAccess> paraEnumAccess{
+-                                xText, uno::UNO_QUERY })
+-                        {
+-                            uno::Reference<container::XEnumeration> paraEnum(
+-                                paraEnumAccess->createEnumeration());
+-
+-                            while (paraEnum->hasMoreElements())
+-                            {
+-                                uno::Reference<text::XTextRange> xParagraph(paraEnum->nextElement(),
+-                                                                            uno::UNO_QUERY);
+-                                uno::Reference<container::XEnumerationAccess> runEnumAccess(
+-                                    xParagraph, uno::UNO_QUERY);
+-                                if (!runEnumAccess.is())
+-                                    continue;
+-                                if (uno::Reference<beans::XPropertySet> xParaPropSet{
+-                                        xParagraph, uno::UNO_QUERY })
+-                                    if ((xParaPropSet->getPropertyValue(u"ParaBackColor"_ustr)
+-                                         >>= aColor)
+-                                        && aColor != COL_AUTO)
+-                                        continue;
+-
+-                                uno::Reference<container::XEnumeration> runEnum
+-                                    = runEnumAccess->createEnumeration();
+-
+-                                while (runEnum->hasMoreElements())
+-                                {
+-                                    uno::Reference<text::XTextRange> xRun(runEnum->nextElement(),
+-                                                                          uno::UNO_QUERY);
+-                                    const uno::Reference<beans::XPropertyState> xRunState(
+-                                        xRun, uno::UNO_QUERY);
+-                                    if (!xRunState
+-                                        || xRunState->getPropertyState(u"CharColor"_ustr)
+-                                               == beans::PropertyState_DEFAULT_VALUE)
+-                                    {
+-                                        uno::Reference<beans::XPropertySet> xRunPropSet(
+-                                            xRun, uno::UNO_QUERY);
+-                                        if (!xRunPropSet)
+-                                            continue;
+-                                        if ((xRunPropSet->getPropertyValue(u"CharBackColor"_ustr)
+-                                             >>= aColor)
+-                                            && aColor != COL_AUTO)
+-                                            continue;
+-                                        if (!(xRunPropSet->getPropertyValue(u"CharColor"_ustr)
+-                                              >>= aColor)
+-                                            || aColor == COL_AUTO)
+-                                            xRunPropSet->setPropertyValue(u"CharColor"_ustr,
+-                                                                          xCharColor);
+-                                    }
+-                                }
+-                            }
+-                        }
+-                    }
++                    ShapeContextHandler::applyShapeColor(xPropertySet, xText);
+                 }
+ 
+                 if (xPropertySetInfo && xPropertySetInfo->hasPropertyByName(u"TextWordWrap"_ustr))
+--- a/svx/source/unodraw/unoshap4.cxx
++++ b/svx/source/unodraw/unoshap4.cxx
+@@ -428,6 +428,11 @@
+         {
+             awt::Size aSz;
+             Size aSize = aRect.GetSize();
++            // Quillnest: Writer measures shapes in twips. A chart in a group of shapes became smaller by that factor
++            // and was drawn stretched, with letters too large.
++            if (GetSdrObject()->getSdrModelFromSdrObject().GetScaleUnit() == MapUnit::MapTwip)
++                aSize = OutputDevice::LogicToLogic(aSize, MapMode(MapUnit::MapTwip),
++                    MapMode(VCLUnoHelper::UnoEmbed2VCLMapUnit(xObj->getMapUnit(pOle2Obj->GetAspect()))));
+             aSz.Width = aSize.Width();
+             aSz.Height = aSize.Height();
+             if (aSz.Width != 0 || aSz.Height != 0)
+--- a/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
+@@ -98,6 +98,7 @@
+ #include <o3tl/safeint.hxx>
+ #include <o3tl/temporary.hxx>
+ #include <oox/mathml/imexport.hxx>
++#include <oox/shape/ShapeContextHandler.hxx>
+ #include <utility>
+ #include <xmloff/odffields.hxx>
+ #include <rtl/uri.hxx>
+@@ -6278,6 +6279,16 @@
+         return;
+     }
+ 
++    // Quillnest: the words of a shape in a group have the color that the style of the shape says.
++    try
++    {
++        oox::shape::ShapeContextHandler::applyShapeColor(xProps, uno::Reference<text::XText>(static_cast<cppu::OWeakObject*>(xTextBox.get()), uno::UNO_QUERY));
++    }
++    catch (const uno::Exception&)
++    {
++        TOOLS_WARN_EXCEPTION("writerfilter.dmapper", "the color of a text box");
++    }
++
+     // If attaching is successful, then do the linking
+     try
+     {

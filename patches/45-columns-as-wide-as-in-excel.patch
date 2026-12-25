@@ -1,0 +1,283 @@
+Columns on the screen as wide as in Excel.
+
+Excel counts the width of a column in digits of the workbook's own font, each of whole dots at 96 dpi: 7 in Calibri 11, 8 in
+Verdana 10. The engine measured the digit with whatever device it had. That changes once a sheet was shown, so the first
+workbook had columns that were 6% too wide, and all later ones had others.
+
+- Opening an XLSX or XLS and writing one use the same digit now, so a file keeps its widths however often it is saved.
+- A column without a width of its own has the 64 dots of Excel, or what they are in another font.
+
+What is opened for its pages (Pages=true) keeps the widths of patches 12, 19 and 44. This patch needs patch 44.
+
+--- a/sc/source/filter/excel/impop.cxx
++++ b/sc/source/filter/excel/impop.cxx
+@@ -19,6 +19,7 @@
+ 
+ #include <memory>
+ #include <imp_op.hxx>
++#include <unitconverter.hxx>
+ 
+ #include <filter/msfilter/countryid.hxx>
+ 
+@@ -641,8 +642,8 @@
+ 
+ void ImportExcel::DefColWidth()
+ {
+-    // stored as entire characters -> convert to 1/256 of characters (as in COLINFO)
+-    double fDefWidth = 256.0 * maStrm.ReaduInt16();
++    // stored as entire characters
++    const sal_uInt16 nChars = maStrm.ReaduInt16();
+ 
+     if (!pColRowBuff)
+     {
+@@ -650,12 +651,8 @@
+         return;
+     }
+ 
+-    // #i3006# additional space for default width - Excel adds space depending on font size
+-    tools::Long nFontHt = GetFontBuffer().GetAppFontData().mnHeight;
+-    fDefWidth += XclTools::GetXclDefColWidthCorrection( nFontHt );
+-
+-    sal_uInt16 nScWidth = XclTools::GetScColumnWidth( limit_cast< sal_uInt16 >( fDefWidth ), GetCharWidth() );
+-    pColRowBuff->SetDefWidth( nScWidth );
++    // a dot of 96 dpi has 15 twips
++    pColRowBuff->SetDefWidth( limit_cast< sal_uInt16 >( 15.0 * oox::xls::getExcelStandardColumn( nChars, GetCharWidth() / 15.0 ) ) );
+ }
+ 
+ void ImportExcel::Colinfo()
+--- a/sc/source/filter/excel/xetable.cxx
++++ b/sc/source/filter/excel/xetable.cxx
+@@ -1751,7 +1751,6 @@
+     XclExpRoot( rRoot ),
+     mbCustomWidth( false ),
+     mnWidth( 0 ),
+-    mnScWidth( 0 ),
+     mnFlags( 0 ),
+     mnOutlineLevel( 0 ),
+     mnFirstXclCol( static_cast< sal_uInt16 >( nScCol ) ),
+@@ -1767,7 +1766,6 @@
+     // column width. If column is hidden then we should return real value (not zero)
+     sal_uInt16 nScWidth = rDoc.GetColWidth( nScCol, nScTab, false );
+     mnWidth = XclTools::GetXclColumnWidth( nScWidth, GetCharWidth() );
+-    mnScWidth = convertTwipToMm100(nScWidth);
+ 
+     // column flags
+     ::set_flag( mnFlags, EXC_COLINFO_HIDDEN, rDoc.ColHidden(nScCol, nScTab) );
+@@ -1824,17 +1822,8 @@
+ 
+ void XclExpColinfo::SaveXml( XclExpXmlStream& rStrm )
+ {
+-    const double nExcelColumnWidth = mnScWidth / convertTwipToMm100<double>(GetCharWidth());
+-
+-    // tdf#101363 In MS specification the output value is set with double precision after delimiter:
+-    // =Truncate(({width in pixels} - 5)/{Maximum Digit Width} * 100 + 0.5)/100
+-    // Explanation of magic numbers:
+-    // 5 number - are 4 pixels of margin padding (two on each side), plus 1 pixel padding for the gridlines.
+-    //            It is unknown if it should be applied during LibreOffice export
+-    // 100 number - used to limit precision to 0.01 with formula =Truncate( {value}*100+0.5 ) / 100
+-    // 0.5 number (0.005 to output value) - used to increase value before truncating,
+-    //            to avoid situation when 2.997 will be truncated to 2.99 and not to 3.00
+-    const double nTruncatedExcelColumnWidth = std::trunc( nExcelColumnWidth * 100.0 + 0.5 ) / 100.0;
++    // In 256ths of a digit, as Excel writes it. With fewer decimals a width would move at every save. Excel takes no more than 255.
++    const double fWidth = std::min( mnWidth / 256.0, 255.0 );
+     rStrm.GetCurrentStream()->singleElement( XML_col,
+             // OOXTODO: XML_bestFit,
+             XML_collapsed,      ToPsz( ::get_flag( mnFlags, EXC_COLINFO_COLLAPSED ) ),
+@@ -1845,7 +1834,7 @@
+             XML_min,            OString::number(mnFirstXclCol + 1),
+             // OOXTODO: XML_phonetic,
+             XML_style,          lcl_GetStyleId(rStrm, maXFId.mnXFIndex),
+-            XML_width,          OString::number(nTruncatedExcelColumnWidth) );
++            XML_width,          OString::number(fWidth) );
+ }
+ 
+ XclExpColinfoBuffer::XclExpColinfoBuffer( const XclExpRoot& rRoot ) :
+--- a/sc/source/filter/excel/xlroot.cxx
++++ b/sc/source/filter/excel/xlroot.cxx
+@@ -20,6 +20,7 @@
+ #include <memory>
+ #include <utility>
+ #include <xlroot.hxx>
++#include <unitconverter.hxx>
+ #include <sal/log.hxx>
+ #include <com/sun/star/awt/XDevice.hpp>
+ #include <com/sun/star/frame/Desktop.hpp>
+@@ -218,14 +219,20 @@
+         aFont.SetCharSet( rFontData.GetFontEncoding() );
+         aFont.SetWeight( rFontData.GetScWeight() );
+         pPrinter->SetFont( aFont );
++        // Set the width of space ' ' character.
++        mrData.mnSpaceWidth = pPrinter->GetTextWidth(OUString(' '));
++
+         // Usually digits have the same width, but in some fonts they don't ...
+         // Match the import in sc/source/filter/oox/unitconverter.cxx
+-        // UnitConverter::finalizeImport()
++        // UnitConverter::finalizeImport(). It is measured in a large size, where nothing is rounded.
++        aFont.SetFontHeight( 20000 );
++        pPrinter->SetFont( aFont );
++        tools::Long nWidest = 0;
+         for (sal_Unicode cChar = '0'; cChar <= '9'; ++cChar)
+-            mrData.mnCharWidth = std::max( pPrinter->GetTextWidth( OUString(cChar)), mrData.mnCharWidth);
+-
+-        // Set the width of space ' ' character.
+-        mrData.mnSpaceWidth = pPrinter->GetTextWidth(OUString(' '));
++            nWidest = std::max( pPrinter->GetTextWidth( OUString(cChar)), nWidest );
++        // a dot of 96 dpi has 15 twips
++        if( nWidest > 0 )
++            mrData.mnCharWidth = static_cast< tools::Long >( 15.0 * oox::xls::getExcelScreenDigit( rFontData.maName, rFontData.mnHeight / 20.0, nWidest / 20000.0 ) );
+     }
+     if( mrData.mnCharWidth <= 0 )
+     {
+--- a/sc/source/filter/excel/xltools.cxx
++++ b/sc/source/filter/excel/xltools.cxx
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <math.h>
+ #include <string_view>
+ 
+@@ -305,14 +306,13 @@
+ 
+ sal_uInt16 XclTools::GetScColumnWidth( sal_uInt16 nXclWidth, tools::Long nScCharWidth )
+ {
+-    double fScWidth = static_cast< double >( nXclWidth ) / 256.0 * nScCharWidth - 0.5;
+-    return limit_cast< sal_uInt16 >( fScWidth );
++    return limit_cast< sal_uInt16 >( std::round( nXclWidth / 256.0 * nScCharWidth ) );
+ }
+ 
+ sal_uInt16 XclTools::GetXclColumnWidth( sal_uInt16 nScWidth, tools::Long nScCharWidth )
+ {
+-    double fXclWidth = ( static_cast< double >( nScWidth ) + 0.5 ) * 256.0 / nScCharWidth;
+-    return limit_cast< sal_uInt16 >( fXclWidth );
++    // Rounded both ways, so that a width doesn't move when a file is saved again and again.
++    return limit_cast< sal_uInt16 >( std::round( nScWidth * 256.0 / nScCharWidth ) );
+ }
+ 
+ // takes font height in twips (1/20 pt = 1/1440 in)
+--- a/sc/source/filter/inc/unitconverter.hxx
++++ b/sc/source/filter/inc/unitconverter.hxx
+@@ -20,6 +20,7 @@
+ #pragma once
+ 
+ #include <map>
++#include <string_view>
+ #include <vector>
+ #include <o3tl/enumarray.hxx>
+ #include "workbookhelper.hxx"
+@@ -42,6 +43,14 @@
+     LAST
+ };
+ 
++/** Width of the widest digit of a font on the screen, in whole dots of 96 dpi: Excel counts the width of columns in these.
++    Reading and writing a file have to use the same, or its columns change with every save.
++    @param fMeasured  that width against the size of the font, as measured here. Only for fonts whose digits aren't known. */
++double getExcelScreenDigit( std::u16string_view rFontName, double fPoints, double fMeasured );
++
++/** Width in dots of a column that has none in the file, for a number of characters and a digit of so many dots. */
++double getExcelStandardColumn( sal_Int32 nChars, double fDigit );
++
+ /** Helper class that provides functions to convert values from and to
+     different units.
+ 
+@@ -67,7 +76,7 @@
+     /** True when the file is opened only for its pages ("Pages=true" among the load options): columns, rows and cell
+         margins then get the sizes that Excel gives them on paper, which are not those on the screen. */
+     bool                isForPages() const { return mbForPages; }
+-    /** Width in digits of a column that has none in the file. For pages only. */
++    /** Width in digits of a column that has none in the file. */
+     double              getStandardColumn( sal_Int32 nChars ) const;
+     /** What a row height of the file is multiplied with on paper.
+         @param fDefHeight  default row height of the sheet in points
+--- a/sc/source/filter/inc/xetable.hxx
++++ b/sc/source/filter/inc/xetable.hxx
+@@ -759,7 +759,6 @@
+     XclExpXFId          maXFId;             /// The XF identifier for column default format.
+     bool                mbCustomWidth;      /// True = Column width is different from default width
+     sal_uInt16          mnWidth;            /// Excel width of the column.
+-    sal_uInt16          mnScWidth;          /// Calc width of the column.
+     sal_uInt16          mnFlags;            /// Additional column flags.
+     sal_uInt8           mnOutlineLevel;     /// Outline Level of column (for OOXML)
+     sal_uInt16          mnFirstXclCol;      /// Index to first column.
+--- a/sc/source/filter/oox/unitconverter.cxx
++++ b/sc/source/filter/oox/unitconverter.cxx
+@@ -132,8 +132,37 @@
+     return false;
+ }
+ 
++/** Width of the widest digit against the size of the font. It is measured in a large size, where nothing is rounded. */
++double lclMeasureDigit( const Reference< XDevice >& rxDevice, const FontDescriptor& rDesc )
++{
++    FontDescriptor aLarge( rDesc );
++    aLarge.Height = 20000;
++    const Reference< XFont > xLarge = rxDevice->getFont( aLarge );
++    sal_Int32 nWidest = 0;
++    if( xLarge.is() )
++        for( sal_Unicode cChar = '0'; cChar <= '9'; ++cChar )
++            nWidest = std::max< sal_Int32 >( nWidest, xLarge->getCharWidth( cChar ) );
++    return nWidest / 20000.0;
++}
++
+ } // namespace
+ 
++double getExcelScreenDigit( std::u16string_view rFontName, double fPoints, double fMeasured )
++{
++    double fDigit = fMeasured;
++    for( const KnownFont& rFont : aKnownFonts )
++        if( o3tl::equalsIgnoreAsciiCase( rFontName, std::string_view( rFont.pName ) ) )
++            fDigit = rFont.fDigit / 2048.0;
++    return std::max( 1.0, std::round( fDigit * fPoints * 96.0 / 72.0 ) );
++}
++
++double getExcelStandardColumn( sal_Int32 nChars, double fDigit )
++{
++    // The digits, a space at both sides and the line of the grid, and all that in steps of eight dots.
++    const double fDots = nChars * fDigit + 2.0 * std::ceil( fDigit / 4.0 ) + 1.0;
++    return std::ceil( fDots / 8.0 ) * 8.0;
++}
++
+ UnitConverter::UnitConverter( const WorkbookHelper& rHelper ) :
+     WorkbookHelper( rHelper ),
+     mbForPages( lclIsForPages( getBaseFilter().getMediaDescriptor() ) ),
+@@ -199,7 +228,17 @@
+         maCoeffs[ Unit::Space ] = nSpaceWidth;
+ 
+     if( !mbForPages )
++    {
++        // Not the digit measured above: that depends on the device, which changes once a sheet was shown.
++        const double fPoints = pDefFont->getModel().mfHeight;
++        const double fMeasured = lclMeasureDigit( xDevice, aDesc );
++        if( fPoints > 0.0 && fMeasured > 0.0 )
++        {
++            mfScreenDigit = getExcelScreenDigit( aDesc.Name, fPoints, fMeasured );
++            maCoeffs[ Unit::Digit ] = mfScreenDigit * o3tl::convert( 1.0, o3tl::Length::in, o3tl::Length::emu ) / 96.0;
++        }
+         return;
++    }
+ 
+     /*  Excel lays a sheet out anew for the printer, in whole dots of 600 dpi: a column has its number of characters times
+         the dots of the widest digit, and a row grows or shrinks as the line height of the default font does. */
+@@ -251,9 +290,7 @@
+ 
+ double UnitConverter::getStandardColumn( sal_Int32 nChars ) const
+ {
+-    // On the screen: the digits, a space at both sides and the line of the grid, and all that in steps of eight dots.
+-    const double fDots = nChars * mfScreenDigit + 2.0 * std::ceil( mfScreenDigit / 4.0 ) + 1.0;
+-    return std::ceil( fDots / 8.0 ) * 8.0 / mfScreenDigit;
++    return getExcelStandardColumn( nChars, mfScreenDigit ) / mfScreenDigit;
+ }
+ 
+ double UnitConverter::getRowFactor( double fDefHeight, bool bCustom ) const
+--- a/sc/source/filter/oox/worksheethelper.cxx
++++ b/sc/source/filter/oox/worksheethelper.cxx
+@@ -749,8 +749,7 @@
+     // do not modify width, if setDefaultColumnWidth() has been used
+     if( !mbHasDefWidth && (nWidth > 0) )
+     {
+-        // #i3006# add 5 pixels padding to the width
+-        maDefColModel.mfWidth = getUnitConverter().isForPages() ? getUnitConverter().getStandardColumn( nWidth ) : nWidth + getUnitConverter().scaleValue( 5, Unit::ScreenX, Unit::Digit );
++        maDefColModel.mfWidth = getUnitConverter().getStandardColumn( nWidth );
+     }
+ }
+ 
