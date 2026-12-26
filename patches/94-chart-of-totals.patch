@@ -1,0 +1,31 @@
+A chart that is made of the row of totals of a table, and of nothing else, was empty, and a save left its numbers out of the
+file. LibreOffice leaves the last row of a chart's cells out when it is the row of totals. That stands for a chart of the whole
+table; a chart of that row alone now shows it.
+
+A workbook that says to use the settings of the printer, and names its paper beside that, was laid out on Letter, and a save wrote
+Letter into it. Excel takes the paper that the file names. Now so do we.
+
+--- a/sc/source/ui/unoobj/chart2uno.cxx
++++ b/sc/source/ui/unoobj/chart2uno.cxx
+@@ -2631,7 +2631,8 @@
+                     m_pDocument->InitColumnBlockPosition( hint, nTab, nCol );
+                     for (SCROW nRow = aRange.aStart.Row(); nRow <= aRange.aEnd.Row(); ++nRow)
+                     {
+-                        if (nRow == aRange.aEnd.Row())
++                        // Quillnest: a chart of the totals row alone shows it.
++                        if (nRow == aRange.aEnd.Row() && nRow > aRange.aStart.Row())
+                         {
+                             // Excel behavior: if the last row is the totals row, the data
+                             // is not added to the chart. If it's not the last row, the data
+--- a/sc/source/filter/oox/pagesettings.cxx
++++ b/sc/source/filter/oox/pagesettings.cxx
+@@ -179,7 +179,8 @@
+     maModel.mnPageOrder     = rAttribs.getToken( XML_pageOrder, XML_downThenOver );
+     maModel.mnCellComments  = rAttribs.getToken( XML_cellComments, XML_none );
+     maModel.mnPrintErrors   = rAttribs.getToken( XML_errors, XML_displayed );
+-    maModel.mbValidSettings = rAttribs.getBool( XML_usePrinterDefaults, false );
++    // Excel prints on the paper that the file names, also where it says to use the settings of the printer.
++    maModel.mbValidSettings = rAttribs.getBool( XML_usePrinterDefaults, false ) && !rAttribs.hasAttribute( XML_paperSize );
+     maModel.mbUseFirstPage  = rAttribs.getBool( XML_useFirstPageNumber, false );
+     maModel.mbBlackWhite    = rAttribs.getBool( XML_blackAndWhite, false );
+     maModel.mbDraftQuality  = rAttribs.getBool( XML_draft, false );
