@@ -1,0 +1,31 @@
+The engine ended a while after it had opened a file with many drawings and pictures. Standard LibreOffice does the same.
+
+Once more than 300 MB of pictures are unpacked, vcl puts those aside that nobody looked at for ten seconds. It goes through a copy
+of its list. A drawing (EMF, WMF, SVG) that is put aside takes the pictures inside it along, and the copy still named them: the
+next question went to an object that was gone. Now each one is looked up in the real list first, and a picture leaves that list
+at the very beginning of its end, while it can still be asked.
+
+--- a/vcl/source/gdi/impgraph.cxx
++++ b/vcl/source/gdi/impgraph.cxx
+@@ -197,6 +197,8 @@
+ 
+ ImpGraphic::~ImpGraphic()
+ {
++    // Quillnest: while it is still whole, because another thread may be asking what can be put aside.
++    unregisterFromManager();
+ }
+ 
+ ImpGraphic& ImpGraphic::operator=(const ImpGraphic& rImpGraphic)
+--- a/vcl/source/graphic/Manager.cxx
++++ b/vcl/source/graphic/Manager.cxx
+@@ -197,6 +197,10 @@
+ 
+     for (MemoryManaged* pMemoryManaged : aObjectListCopy)
+     {
++        // Quillnest: a drawing that was put aside in an earlier round took the pictures inside it along.
++        if (!maObjectList.contains(pMemoryManaged))
++            continue;
++
+         if (!pMemoryManaged->canReduceMemory())
+             continue;
+ 
