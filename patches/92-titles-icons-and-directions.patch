@@ -1,0 +1,370 @@
+Faults that a person sees at once, found by comparing pages with those that Office makes. Standard LibreOffice has all of them.
+
+Cells: the icons of a conditional format were dots of a hundredth of an inch on paper. They are as high as the letters now,
+stand where the cell puts its words, and beside a number as high as the number.
+
+Slides: a title that does not fit is made smaller by one step only, to 90%. A placeholder that the layout does not know keeps
+the look of the master's titles and lists, and a title without a place of its own stands where the master has it; it was not
+on the slide at all. Words that run from the left keep their order in a paragraph that runs from the right. A
+gradient that lies over a picture and is multiplied with it gives a shape its colour. The shape is saved with the gradient.
+
+Saved slides: a paragraph that runs from the left says so, or it came back turned round in a template that runs from the right.
+A shape with a look of depth keeps the angle that it has, also that of a group around it and one that was given in the app.
+
+--- a/editeng/source/editeng/impedit2.cxx
++++ b/editeng/source/editeng/impedit2.cxx
+@@ -74,6 +74,7 @@
+ #include <comphelper/configuration.hxx>
+ 
+ #include <unicode/ubidi.h>
++#include <unicode/uchar.h>
+ #include <algorithm>
+ #include <limits>
+ #include <memory>
+@@ -1987,6 +1988,34 @@
+         ubidi_close( pBidi );
+     }
+ 
++    // PowerPoint keeps a paragraph that runs from the right but holds only letters that run from the left
++    // in their order. Its last question mark or full stop came to stand before the first word. Not in cells:
++    // Excel does put it there.
++    if (rInfos.size() > 1 && IsRightToLeft(nPara) && dynamic_cast<OutlinerEditEng*>(mpEditEngine)
++        && std::none_of(rInfos.begin(), rInfos.end(), [this, nPara](const WritingDirectionInfo& rInfo) {
++               if (rInfo.nType % 2 == 0)
++                   return false;
++               const OUString aText = GetParaPortions().SafeGetObject(nPara)->GetNode()->GetString();
++               for (sal_Int32 n = rInfo.nStartPos; n < rInfo.nEndPos;)
++               {
++                   const UCharDirection eDir = u_charDirection(aText.iterateCodePoints(&n));
++                   if (eDir == U_RIGHT_TO_LEFT || eDir == U_RIGHT_TO_LEFT_ARABIC)
++                       return true;
++               }
++               return false;
++           })
++        && std::any_of(rInfos.begin(), rInfos.end(), [this, nPara](const WritingDirectionInfo& rInfo) {
++               const OUString aText = GetParaPortions().SafeGetObject(nPara)->GetNode()->GetString();
++               for (sal_Int32 n = rInfo.nStartPos; n < rInfo.nEndPos;)
++                   if (u_charDirection(aText.iterateCodePoints(&n)) == U_LEFT_TO_RIGHT)
++                       return true;
++               return false;
++           }))
++    {
++        rInfos.clear();
++        rInfos.emplace_back(2, 0, pParaPortion->GetNode()->Len());
++    }
++
+     // No infos mean ubidi error, default to LTR
+     if ( rInfos.empty() )
+         rInfos.emplace_back( 0, 0, pParaPortion->GetNode()->Len() );
+--- a/oox/inc/drawingml/effectproperties.hxx
++++ b/oox/inc/drawingml/effectproperties.hxx
+@@ -62,12 +62,17 @@
+     css::beans::PropertyValue getEffect();
+ };
+ 
++struct FillProperties;
++
+ struct EffectProperties
+ {
+     EffectShadowProperties maShadow;
+     EffectGlowProperties maGlow;
+     EffectSoftEdgeProperties maSoftEdge;
+ 
++    /** A second fill that lies over the first one and is mixed with it. */
++    std::shared_ptr<FillProperties> mpFillOverlay;
++
+     /** Stores all effect properties, including those not supported by core yet */
+     std::vector<std::unique_ptr<Effect>> m_Effects;
+ 
+--- a/oox/source/drawingml/effectproperties.cxx
++++ b/oox/source/drawingml/effectproperties.cxx
+@@ -48,6 +48,8 @@
+     maShadow.assignUsed(rSourceProps.maShadow);
+     maGlow.assignUsed(rSourceProps.maGlow);
+     maSoftEdge.assignUsed(rSourceProps.maSoftEdge);
++    if (rSourceProps.mpFillOverlay)
++        mpFillOverlay = rSourceProps.mpFillOverlay;
+     if (!rSourceProps.m_Effects.empty())
+     {
+         m_Effects.clear();
+--- a/oox/source/drawingml/effectpropertiescontext.cxx
++++ b/oox/source/drawingml/effectpropertiescontext.cxx
+@@ -10,6 +10,8 @@
+ #include <drawingml/effectpropertiescontext.hxx>
+ #include <drawingml/effectproperties.hxx>
+ #include <drawingml/colorchoicecontext.hxx>
++#include <drawingml/fillproperties.hxx>
++#include <drawingml/misccontexts.hxx>
+ #include <oox/helper/attributelist.hxx>
+ #include <oox/token/namespaces.hxx>
+ #include <oox/token/tokens.hxx>
+@@ -72,6 +74,16 @@
+ 
+ ContextHandlerRef EffectPropertiesContext::onCreateContext( sal_Int32 nElement, const AttributeList& rAttribs )
+ {
++    if (nElement == A_TOKEN(fillOverlay))
++    {
++        if (rAttribs.getToken(XML_blend, XML_over) != XML_mult)
++            return nullptr;
++        mrEffectProperties.mpFillOverlay = std::make_shared<FillProperties>();
++        return this;
++    }
++    if (getCurrentElement() == A_TOKEN(fillOverlay))
++        return FillPropertiesContext::createFillContext(*this, nElement, rAttribs, *mrEffectProperties.mpFillOverlay, nullptr);
++
+     sal_Int32 nPos = mrEffectProperties.m_Effects.size();
+     mrEffectProperties.m_Effects.push_back(std::make_unique<Effect>());
+     switch( nElement )
+--- a/oox/source/drawingml/shape.cxx
++++ b/oox/source/drawingml/shape.cxx
+@@ -1684,6 +1684,14 @@
+         if ((getFillProperties().moFillType.has_value() && getFillProperties().moFillType.value() == XML_grpFill) ||
+             aFillProperties.maFillColor.isPlaceHolder() )
+             getFillProperties().assignUsed(aFillProperties);
++        // A colour that lies over a picture and is multiplied with it, as below the slides of the template
++        // Concourse. The picture is a light pattern there and the shape was grey. The colour is what is seen.
++        if (const auto pOverlay = getActualEffectProperties(pTheme).mpFillOverlay;
++            pOverlay && pOverlay->moFillType.value_or(XML_noFill) == XML_gradFill
++            && aFillProperties.moFillType.value_or(XML_noFill) == XML_blipFill)
++        {
++            aFillProperties = *pOverlay;
++        }
+         if (!bIsCroppedGraphic && !bIs3DGraphic)
+         {
+             aFillProperties.pushToPropMap(aShapeProps, rGraphicHelper, getRotation(), nFillPhClr,
+--- a/oox/source/drawingml/shapecontext.cxx
++++ b/oox/source/drawingml/shapecontext.cxx
+@@ -87,7 +87,9 @@
+         return new HyperLinkContext( *this, rAttribs,  getShape()->getShapeProperties() );
+     case XML_ph:
+         mpShapePtr->setSubType( rAttribs.getToken( XML_type, XML_obj ) );
+-        if( rAttribs.hasAttribute( XML_idx ) )
++        // PowerPoint gives a placeholder that it can't find in the layout the index 4294967295. That
++        // is no index: 0 in its place took the letters of the master's titles and lists from it.
++        if( rAttribs.hasAttribute( XML_idx ) && rAttribs.getUnsigned( XML_idx, 0 ) != SAL_MAX_UINT32 )
+             mpShapePtr->setSubTypeIndex( rAttribs.getInteger( XML_idx, 0 ) );
+         if( rAttribs.hasAttribute( XML_hasCustomPrompt ) )
+             mpShapePtr->setCustomPrompt( rAttribs.getBool( XML_hasCustomPrompt, false ) );
+--- a/oox/source/drawingml/shapegroupcontext.cxx
++++ b/oox/source/drawingml/shapegroupcontext.cxx
+@@ -73,7 +73,9 @@
+     }
+     case XML_ph:
+         mpGroupShapePtr->setSubType( rAttribs.getToken( XML_type, FastToken::DONTKNOW ) );
+-        if( rAttribs.hasAttribute( XML_idx ) )
++        // PowerPoint gives a placeholder that it can't find in the layout the index 4294967295. That
++        // is no index: 0 in its place took the letters of the master's titles and lists from it.
++        if( rAttribs.hasAttribute( XML_idx ) && rAttribs.getUnsigned( XML_idx, 0 ) != SAL_MAX_UINT32 )
+             mpGroupShapePtr->setSubTypeIndex( rAttribs.getInteger( XML_idx, 0 ) );
+         break;
+     // nvSpPr CT_ShapeNonVisual end
+--- a/oox/source/export/drawingml.cxx
++++ b/oox/source/export/drawingml.cxx
+@@ -41,6 +41,7 @@
+ #include <oox/drawingml/drawingmltypes.hxx>
+ #include <svtools/unitconv.hxx>
+ #include <sax/fastattribs.hxx>
++#include <comphelper/sequenceashashmap.hxx>
+ #include <comphelper/diagnose_ex.hxx>
+ #include <comphelper/processfactory.hxx>
+ #include <comphelper/string.hxx>
+@@ -2345,6 +2346,19 @@
+     mpFS->endElementNS( nXmlNamespace, XML_xfrm );
+ }
+ 
++// Most shapes with a look of depth are seen straight from the front, and then the camera adds nothing to
++// their angle. The angle of the shape itself is the right one for these: the one kept from the file does
++// not know the angle of a group around the shape, nor a turn that was made since.
++static bool lcl_isSeenFromTheFront(const uno::Sequence<beans::PropertyValue>& r3DEffectProps)
++{
++    const comphelper::SequenceAsHashMap aEffects(r3DEffectProps);
++    const comphelper::SequenceAsHashMap aCamera(aEffects.getUnpackedValueOrDefault(u"Camera"_ustr, uno::Sequence<beans::PropertyValue>()));
++    return aCamera.getUnpackedValueOrDefault(u"prst"_ustr, OUString()) == "orthographicFront"
++           && aCamera.getUnpackedValueOrDefault(u"rotLat"_ustr, sal_Int32(0)) == 0
++           && aCamera.getUnpackedValueOrDefault(u"rotLon"_ustr, sal_Int32(0)) == 0
++           && aCamera.getUnpackedValueOrDefault(u"rotRev"_ustr, sal_Int32(0)) == 0;
++}
++
+ void DrawingML::WriteShapeTransformation( const Reference< XShape >& rXShape, sal_Int32 nXmlNamespace, bool bFlipH, bool bFlipV, bool bSuppressRotation, bool bSuppressFlipping, bool bFlippedBeforeRotation )
+ {
+     SAL_INFO("oox.shape",  "write shape transformation");
+@@ -2436,7 +2450,8 @@
+                 uno::Sequence<beans::PropertyValue> a3DEffectProps;
+                 p3DEffectProps->Value >>= a3DEffectProps;
+                 // We have imported a scene3d.
+-                if (rXShape->getShapeType() == "com.sun.star.drawing.CustomShape")
++                if (rXShape->getShapeType() == "com.sun.star.drawing.CustomShape"
++                    && !lcl_isSeenFromTheFront(a3DEffectProps))
+                 {
+                     auto pMSORotation
+                         = std::find_if(std::cbegin(aGrabBagProps), std::cend(aGrabBagProps),
+@@ -3646,13 +3661,18 @@
+         bHasLinespacing = true;
+ 
+     bool bRtl = false;
++    bool bLtr = false;
+     if (GetProperty(rXPropSet, u"WritingMode"_ustr))
+     {
+-        sal_Int16 nWritingMode;
++        sal_Int16 nWritingMode = -1;
+         if( ( mAny >>= nWritingMode ) && nWritingMode == text::WritingMode2::RL_TB )
+         {
+             bRtl = true;
+         }
++        // Said for the other way too: where the titles and lists of the master run from the right, as
++        // in Arabic templates, a paragraph from the left would come back running from the right.
++        else if (mbPlaceholder && nWritingMode == text::WritingMode2::LR_TB)
++            bLtr = true;
+     }
+ 
+     sal_Int32 nParaLeftMargin = 0;
+@@ -3705,7 +3725,7 @@
+                            XML_indent, sax_fastparser::UseIf(OString::number((bForceZeroIndent && nParaFirstLineIndent == 0) ? 0 : oox::drawingml::convertHmmToEmu(nParaFirstLineIndent)), (bForceZeroIndent || nParaFirstLineIndent != 0)),
+                            XML_algn, GetAlignment( nAlignment, bRtl, mbPlaceholder ),
+                            XML_defTabSz, sax_fastparser::UseIf(OString::number(oox::drawingml::convertHmmToEmu(nParaDefaultTabSize)), nParaDefaultTabSize > 0),
+-                           XML_rtl, sax_fastparser::UseIf(ToPsz10(bRtl), bRtl));
++                           XML_rtl, sax_fastparser::UseIf(ToPsz10(bRtl), bRtl || bLtr));
+     else
+         mpFS->startElementNS( XML_a, nElement,
+                            XML_marL, sax_fastparser::UseIf(OString::number(oox::drawingml::convertHmmToEmu(nLeftMargin)), nLeftMargin > 0),
+@@ -3713,7 +3733,7 @@
+                            XML_indent, sax_fastparser::UseIf(OString::number(!bForceZeroIndent ? oox::drawingml::convertHmmToEmu(nLineIndentation) : 0), (bForceZeroIndent || ( nLineIndentation != 0))),
+                            XML_algn, GetAlignment( nAlignment, bRtl, mbPlaceholder ),
+                            XML_defTabSz, sax_fastparser::UseIf(OString::number(oox::drawingml::convertHmmToEmu(nParaDefaultTabSize)), nParaDefaultTabSize > 0),
+-                           XML_rtl, sax_fastparser::UseIf(ToPsz10(bRtl), bRtl));
++                           XML_rtl, sax_fastparser::UseIf(ToPsz10(bRtl), bRtl || bLtr));
+ 
+ 
+     if( bHasLinespacing )
+--- a/oox/source/ppt/pptshapecontext.cxx
++++ b/oox/source/ppt/pptshapecontext.cxx
+@@ -138,6 +138,17 @@
+                               default:
+                                   break;
+                         }
++                        // A title that its layout does not know takes its place and look from the
++                        // title of the slide master, as in PowerPoint. The place of the layout's
++                        // title would be wrong, and without any place it stands in the corner.
++                        if ( bSkipPlaceholderLookup && eShapeLocation == Slide && pMasterPersist
++                             && ( nSubType == XML_title || nSubType == XML_ctrTitle ) )
++                        {
++                            oox::drawingml::ShapePtr pTitle = PPTShape::findPlaceholder( XML_title, XML_title,
++                                    std::optional<sal_Int32>(), pMasterPersist->getShapes()->getChildren(), true );
++                            if ( pTitle && pTitle->getSubType() == XML_title )
++                                mpShapePtr->applyShapeReference( *pTitle );
++                        }
+                         if ( nFirstPlaceholder && !bSkipPlaceholderLookup )
+                         {
+                               oox::drawingml::ShapePtr pPlaceholder;
+--- a/oox/source/ppt/pptshapegroupcontext.cxx
++++ b/oox/source/ppt/pptshapegroupcontext.cxx
+@@ -82,7 +82,9 @@
+     }
+     case PPT_TOKEN( ph ):
+         mpGroupShapePtr->setSubType( rAttribs.getToken( XML_type, FastToken::DONTKNOW ) );
+-        if( rAttribs.hasAttribute( XML_idx ) )
++        // PowerPoint gives a placeholder that it can't find in the layout the index 4294967295. That
++        // is no index: 0 in its place took the letters of the master's titles and lists from it.
++        if( rAttribs.hasAttribute( XML_idx ) && rAttribs.getUnsigned( XML_idx, 0 ) != SAL_MAX_UINT32 )
+             mpGroupShapePtr->setSubTypeIndex( rAttribs.getInteger( XML_idx, 0 ) );
+         break;
+     // nvSpPr CT_ShapeNonVisual end
+--- a/sc/inc/fillinfo.hxx
++++ b/sc/inc/fillinfo.hxx
+@@ -93,6 +93,9 @@
+     ScConditionMode eConditionMode;
+     tools::Long mnHeight = 0;
+     bool mbShowValue;
++    // Where the icon stands in its cell: 0 at the left or lower edge, 1 in the middle, 2 at the right or upper edge.
++    sal_uInt8 mnAcross = 0;
++    sal_uInt8 mnUp = 0;
+ };
+ 
+ // FillInfo() computes some info for all cells starting from column 0,
+--- a/sc/source/core/data/colorscale.cxx
++++ b/sc/source/core/data/colorscale.cxx
+@@ -17,6 +17,7 @@
+ #include <refupdatecontext.hxx>
+ #include <refdata.hxx>
+ #include <editeng/fhgtitem.hxx>
++#include <editeng/justifyitem.hxx>
+ #include <scitems.hxx>
+ #include <token.hxx>
+ 
+@@ -1219,7 +1220,8 @@
+ 
+     std::unique_ptr<ScIconSetInfo> pInfo(new ScIconSetInfo);
+ 
+-    const SvxFontHeightItem& rPoolItem = mrDoc.GetPattern(rAddr)->GetItem(ATTR_FONT_HEIGHT);
++    const ScPatternAttr* pPattern = mrDoc.GetPattern(rAddr);
++    const SvxFontHeightItem& rPoolItem = pPattern->GetItem(ATTR_FONT_HEIGHT);
+     tools::Long aFontHeight = rPoolItem.GetHeight();
+     pInfo->mnHeight = aFontHeight;
+ 
+@@ -1251,6 +1253,14 @@
+         return nullptr;
+ 
+     pInfo->mbShowValue = mpFormatData->mbShowValue;
++    // As in Excel: an icon without its number stands where the number would, and one beside it as high as the number.
++    if (!pInfo->mbShowValue)
++    {
++        SvxCellHorJustify eAcross = pPattern->GetItem(ATTR_HOR_JUSTIFY).GetValue();
++        pInfo->mnAcross = eAcross == SvxCellHorJustify::Center ? 1 : eAcross == SvxCellHorJustify::Right ? 2 : 0;
++    }
++    SvxCellVerJustify eUp = pPattern->GetItem(ATTR_VER_JUSTIFY).GetValue();
++    pInfo->mnUp = eUp == SvxCellVerJustify::Center ? 1 : eUp == SvxCellVerJustify::Top ? 2 : 0;
+     pInfo->eConditionMode = eMode;
+     return pInfo;
+ }
+--- a/sc/source/ui/view/output.cxx
++++ b/sc/source/ui/view/output.cxx
+@@ -980,7 +980,8 @@
+ 
+     if (pOldIconSetInfo->mnHeight)
+     {
+-        if (comphelper::LibreOfficeKit::isActive())
++        // On paper the cells are measured in hundredths of a millimetre here too, and an icon of 15 of them was a dot.
++        if (comphelper::LibreOfficeKit::isActive() && rRenderContext.GetMapMode().GetMapUnit() == MapUnit::MapPixel)
+         {
+             aHeight = rRenderContext.LogicToPixel(Size(0, pOldIconSetInfo->mnHeight), MapMode(MapUnit::MapTwip)).Height();
+             aHeight *= comphelper::LibreOfficeKit::getDPIScale();
+@@ -997,7 +998,13 @@
+ 
+     auto popIt = rRenderContext.ScopedPush();
+     rRenderContext.SetClipRegion(vcl::Region(rRect));
+-    rRenderContext.DrawBitmap(Point(rRect.Left() + 2 * nOneX, rRect.Bottom() - 2 * nOneY - aHeight), Size(aWidth, aHeight), rIcon);
++    tools::Long nX = rRect.Left() + 2 * nOneX;
++    if (pOldIconSetInfo->mnAcross && rRect.GetWidth() > aWidth)
++        nX = pOldIconSetInfo->mnAcross == 1 ? rRect.Left() + (rRect.GetWidth() - aWidth) / 2 : rRect.Right() - 2 * nOneX - aWidth;
++    tools::Long nY = rRect.Bottom() - 2 * nOneY - aHeight;
++    if (pOldIconSetInfo->mnUp && rRect.GetHeight() > aHeight)
++        nY = pOldIconSetInfo->mnUp == 1 ? rRect.Top() + (rRect.GetHeight() - aHeight) / 2 : rRect.Top() + 2 * nOneY;
++    rRenderContext.DrawBitmap(Point(nX, nY), Size(aWidth, aHeight), rIcon);
+ }
+ 
+ void drawCells(vcl::RenderContext& rRenderContext, std::optional<Color> const & pColor, const SvxBrushItem* pBackground, std::optional<Color>& pOldColor, const SvxBrushItem*& pOldBackground,
+--- a/svx/source/svdraw/svdotext.cxx
++++ b/svx/source/svdraw/svdotext.cxx
+@@ -1238,6 +1238,22 @@
+     double fFontScale = rItem.getFontScale();
+     double fSpacingScale = rItem.getSpacingScale();
+ 
++    if (GetObjIdentifier() == SdrObjKind::TitleText && !rOutliner.IsVertical())
++    {
++        // PowerPoint makes the letters of a title smaller by one step only, to 90%. A title that is
++        // still too high stands out of its box above and below.
++        constexpr double fTitleScale = 0.9;
++        rOutliner.SetMaxAutoPaperSize(Size(rTextBoxSize.Width(), 1000000));
++        rOutliner.resetScalingParameters();
++        rOutliner.QuickFormatDoc();
++        if (rOutliner.GetTextHeight() > rTextBoxSize.Height())
++        {
++            rOutliner.setScalingParameters({ fTitleScale, fTitleScale, 1.0, 1.0 });
++            rOutliner.QuickFormatDoc();
++        }
++        return;
++    }
++
+     if (fFontScale > 0.0 && fSpacingScale > 0.0 && !mbInEditMode)
+     {
+         rOutliner.setScalingParameters({ fFontScale, fFontScale, 1.0, fSpacingScale });
