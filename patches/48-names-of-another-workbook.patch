@@ -1,0 +1,139 @@
+Names of another workbook.
+
+Excel keeps the names of a workbook that a file is linked with. Four things went wrong with them:
+- A function of the other workbook, of which only the name is kept, became error 509. It says #NAME? now, as in Excel.
+- IFERROR and ISERROR around an unknown function with arguments gave error 509 too, because the arguments were not counted.
+- A name that stands for cells of the other workbook was read as a name of this one, so it said #NAME?. It takes the kept values now.
+  Such a name also goes into the saved file as Excel writes it, and with it the kept values, which a save dropped before.
+- The formula that is shown for such a name could not be entered again.
+A name that belongs to one sheet of the other workbook still says #NAME?.
+
+--- a/formula/source/core/api/token.cxx
++++ b/formula/source/core/api/token.cxx
+@@ -95,7 +95,8 @@
+ 
+ sal_uInt8 FormulaToken::GetParamCount() const
+ {
+-    if (eOp < ocStopDiv && eOp != ocLambdaCall && eOp != ocExternal && eOp != ocMacro && eOp != ocUDExternal
++    // An unknown function has arguments too. Uncounted, they stayed behind and IFERROR(UNKNOWN(1),2) became error 509.
++    if (eOp < ocStopDiv && eOp != ocLambdaCall && eOp != ocBad && eOp != ocExternal && eOp != ocMacro && eOp != ocUDExternal
+         && !FormulaCompiler::IsOpCodeJumpCommand(eOp) && eOp != ocPercentSign)
+         return 0;       // parameters and specials
+                         // ocIf... jump commands not for FAP, have cByte then
+--- a/sc/source/core/tool/compiler.cxx
++++ b/sc/source/core/tool/compiler.cxx
+@@ -603,7 +603,10 @@
+     OUStringBuffer aTmpName;
+     sal_Int32 i = 0;
+     bool bInName = false;
+-    if (cSep == '!')
++    // What makeExternalNameStr() writes, 'file:///folder/book.xlsx'!Name, is read below. The parser for XL takes it for a sheet, so
++    // a formula with such a name could not be entered again.
++    const bool bWhole = rSymbol.startsWith("'") && rSymbol.indexOf("://") > 0 && rSymbol.indexOf('[') < 0;
++    if (cSep == '!' && !bWhole)
+     {
+         // For XL use existing parser that resolves bracketed and quoted and
+         // indexed external document names.
+@@ -5670,9 +5673,11 @@
+             ScExternalRefCache::TokenArrayRef xNew = pRefMgr->getRangeNameTokens(
+                 rExtToken.GetFileId(), aName, &aPos);
+ 
+-            if (!xNew)
++            // A name of which only the name is kept, as with a function of another workbook that is not there. Excel says #NAME?, and
++            // so does a name that nobody knows, with or without arguments. The formula itself keeps the name as it stands.
++            if (!xNew || !xNew->GetLen())
+             {
+-                SetError(FormulaError::NoName);
++                mpToken = new FormulaStringOpToken(ocBad, rDoc.GetSharedStringPool().intern(aName));
+                 return true;
+             }
+ 
+--- a/sc/source/filter/excel/xelink.cxx
++++ b/sc/source/filter/excel/xelink.cxx
+@@ -24,6 +24,7 @@
+ #include <formula/errorcodes.hxx>
+ #include <oox/token/namespaces.hxx>
+ #include <oox/token/relationship.hxx>
++#include <o3tl/string_view.hxx>
+ #include <unotools/collatorwrapper.hxx>
+ #include <svl/numformat.hxx>
+ #include <svl/zforlist.hxx>
+@@ -1044,11 +1045,17 @@
+ {
+     sax_fastparser::FSHelperPtr pExternalLink = rStrm.GetCurrentStream();
+ 
+-    /* TODO: mpArray contains external references. It doesn't cause any problems, but it's enough
+-    to export it without the external document identifier. */
+     if (mpArray->GetLen())
+     {
+-        const OUString aFormula = XclXmlUtils::ToOUString(GetCompileFormulaContext(), ScAddress(0, 0, 0), mpArray.get());
++        // mpArray holds references to the other workbook: [1]Berths!$A$1 or '[1]Berth list'!$A$1. Here that workbook is the one
++        // spoken of, so Excel writes =Berths!$A$1.
++        OUString aFormula = XclXmlUtils::ToOUString(GetCompileFormulaContext(), ScAddress(0, 0, 0), mpArray.get());
++        const sal_Int32 nBook = aFormula.startsWith("'[") ? 1 : 0;
++        if (const sal_Int32 nEnd = aFormula.indexOf(']', nBook); aFormula.match("[", nBook) && nEnd > nBook + 1
++            && o3tl::toUInt32(aFormula.subView(nBook + 1, nEnd - nBook - 1)) > 0)
++            aFormula = OUString::Concat(aFormula.subView(0, nBook)) + aFormula.subView(nEnd + 1);
++        if (!aFormula.startsWith("="))
++            aFormula = "=" + aFormula;
+         pExternalLink->startElement(XML_definedName,
+             XML_name, maName.toUtf8(),
+             XML_refersTo, aFormula.toUtf8(),
+--- a/sc/source/filter/oox/externallinkbuffer.cxx
++++ b/sc/source/filter/oox/externallinkbuffer.cxx
+@@ -35,6 +35,7 @@
+ #include <o3tl/safeint.hxx>
+ #include <osl/diagnose.h>
+ #include <sal/log.hxx>
++#include <svl/sharedstringpool.hxx>
+ #include <oox/core/filterbase.hxx>
+ #include <oox/helper/attributelist.hxx>
+ #include <oox/helper/binaryinputstream.hxx>
+@@ -103,6 +104,47 @@
+         return;
+     }
+ 
++    // Cells of the other workbook, such as ='Sheet one'!$A$1:$B$2. This one mostly has no sheet of that name. What is kept of
++    // those cells is known by the name of their sheet.
++    const OUString aFormula = maModel.maFormula.startsWith("=") ? maModel.maFormula.copy(1) : maModel.maFormula;
++    if (const sal_Int32 nMark = aFormula.lastIndexOf('!'); nMark > 0 && aFormula.indexOf('[') < 0)
++    {
++        OUString aSheet = aFormula.copy(0, nMark);
++        const bool bQuoted = aSheet.getLength() > 2 && aSheet.startsWith("'") && aSheet.endsWith("'");
++        if (bQuoted)
++            aSheet = aSheet.copy(1, aSheet.getLength() - 2).replaceAll("''", "'");
++        ScDocument& rDoc = getScDocument();
++        ScRange aRange;
++        const OUString aPlace = aFormula.copy(nMark + 1);
++        // One cell is no valid range for the engine, so it is read as what it is.
++        const bool bRange = aPlace.indexOf(':') >= 0;
++        const ScRefFlags nFlags = bRange ? aRange.Parse(aPlace, rDoc, formula::FormulaGrammar::CONV_XL_A1)
++                                         : aRange.aStart.Parse(aPlace, rDoc, formula::FormulaGrammar::CONV_XL_A1);
++        constexpr ScRefFlags nFixed = ScRefFlags::VALID | ScRefFlags::COL_ABS | ScRefFlags::ROW_ABS;
++        constexpr ScRefFlags nFixed2 = ScRefFlags::COL2_ABS | ScRefFlags::ROW2_ABS;
++        if ((bQuoted || aSheet.indexOf('\'') < 0) && (nFlags & nFixed) == nFixed && (!bRange || (nFlags & nFixed2) == nFixed2))
++        {
++            ScTokenArray aCells(rDoc);
++            const svl::SharedString aTab = rDoc.GetSharedStringPool().intern(aSheet);
++            if (bRange)
++            {
++                ScComplexRefData aRef;
++                aRef.InitRange(aRange);
++                aRef.Ref1.SetFlag3D(true);
++                aCells.AddExternalDoubleReference(nFileId, aTab, aRef);
++            }
++            else
++            {
++                ScSingleRefData aRef;
++                aRef.InitAddress(aRange.aStart);
++                aRef.SetFlag3D(true);
++                aCells.AddExternalSingleReference(nFileId, aTab, aRef);
++            }
++            pRefMgr->storeRangeNameTokens(nFileId, maModel.maName, aCells);
++            return;
++        }
++    }
++
+     // cache external defined names and formulas
+     ScCompiler aComp(getScDocument(), ScAddress(0, 0, maModel.mnSheet), formula::FormulaGrammar::GRAM_OOXML);
+     aComp.SetExternalLinks(getExternalLinks().getLinkInfos());
