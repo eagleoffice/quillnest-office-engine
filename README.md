@@ -14,6 +14,14 @@ Each patch says at its top what it changes and why.
 
 To build it, copy `android.input` or `desktop.input` to `autogen.input`, then run `./autogen.sh` and `make build`. LibreOffice's own guide has what a computer needs for that.
 
-`sources` also holds the unchanged sources of the libraries under the Mozilla Public License that are part of the engine: cairo, hunspell, hyphen, liblangtag, libetonyek, libepubgen, libmwaw, libodfgen, librevenge, libstaroffice, libvisio, libwps and NSS. LibreOffice's build puts them into `external/tarballs` and applies LibreOffice's own patches to them, which are in its source. GitHub takes no file above 100 MB, so LibreOffice and NSS are in parts: join them with `cat` in the order of their numbers. `SHA256SUMS` has the checksums of the whole files.
+For Android, `make build` makes the parts. LibreOffice's own step puts them together into `liblo-native-code.so`, which then lies in `android/jniLibs/arm64-v8a`:
+
+```
+gb_UnpackedTarball_workdir=$PWD/workdir/UnpackedTarball make cmd cmd="make -C android/source link-so"
+```
+
+Quillnest links a small start-up file of its own into it, so that the engine reads its data from a folder and not from an APK.
+
+`sources` also holds the unchanged sources of the libraries under the Mozilla Public License that belong to the engine for Android: cairo, hunspell, hyphen, liblangtag, libetonyek, libepubgen, libmwaw, libodfgen, librevenge, libstaroffice, libvisio, libwps and NSS. LibreOffice's build puts them into `external/tarballs` and applies LibreOffice's own patches to them, which are in its source. GitHub takes no file above 100 MB, so LibreOffice and NSS are in parts: join them with `cat` in the order of their numbers. `SHA256SUMS` has the checksums of the whole files.
 
 Quillnest is not made or endorsed by The Document Foundation. LibreOffice is a trademark of The Document Foundation.
