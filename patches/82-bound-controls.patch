@@ -1,0 +1,1137 @@
+A content control of a DOCX can be bound to a value elsewhere in the file: to a property of the document, such as its title, or to a part
+of its own XML. Word fills the control from there when it opens the file, so a wrong value there undoes what the page shows.
+- A control bound to the title or the company was saved with its new words and with its binding, but the property still held the old
+  words. A binding is now left out whenever the place it leads to will not hold what the page shows.
+- A value that is shown twice got the words of the last control, also when only the first one had been changed. The changed one counts.
+- A placeholder was saved as if it were a value. Its flag alone did not tell: words that were pasted, replaced or came from an input
+  method left it on, and an undo left it off. So the words are compared.
+- A date was saved in words where the store has 2026-12-24T00:00:00, and a chosen item by its words and not by its value.
+- A picture's data in the store was emptied. It is left alone, and the control is let go.
+- On opening, a bound list showed the value of the item and not its words, and a bound check box the word "true".
+Two things without a binding: a list that fills a paragraph lost the words of its items, its name and its number, because it became a
+field. It is a content control now, as inside a line. And a check box that fills a paragraph was saved with w:val where Word wants w14:val.
+
+--- a/sw/inc/formatcontentcontrol.hxx
++++ b/sw/inc/formatcontentcontrol.hxx
+@@ -120,6 +120,9 @@
+     /// Current content is placeholder text.
+     bool m_bShowingPlaceHolder = false;
+ 
++    /// Quillnest: the words of the placeholder, as they stood when the content control was made.
++    std::optional<OUString> m_oPlaceHolderWords;
++
+     /// Display the content control as a checkbox.
+     bool m_bCheckbox = false;
+ 
+@@ -237,6 +240,13 @@
+ 
+     bool GetShowingPlaceHolder() const { return m_bShowingPlaceHolder; }
+ 
++    /// Quillnest: remembers the words of the placeholder, for ShowsPlaceHolderWords().
++    void KeepPlaceHolderWords();
++
++    /// Quillnest: whether the placeholder is what a reader sees. The flag alone does not say so:
++    /// words from an input method, a paste or a replacement leave it on, an undo leaves it off.
++    bool ShowsPlaceHolderWords() const;
++
+     void SetCheckbox(bool bCheckbox) { m_bCheckbox = bCheckbox; }
+ 
+     bool GetCheckbox() const { return m_bCheckbox; }
+--- a/sw/source/core/txtnode/attrcontentcontrol.cxx
++++ b/sw/source/core/txtnode/attrcontentcontrol.cxx
+@@ -203,6 +203,7 @@
+     }
+ 
+     SetShowingPlaceHolder(pOther->m_bShowingPlaceHolder);
++    m_oPlaceHolderWords = pOther->m_oPlaceHolderWords;
+     SetCheckbox(pOther->m_bCheckbox);
+     SetChecked(pOther->m_bChecked);
+     SetCheckedState(pOther->m_aCheckedState);
+@@ -281,6 +282,19 @@
+     }
+ }
+ 
++void SwContentControl::KeepPlaceHolderWords()
++{
++    if (m_bShowingPlaceHolder && !m_bPicture && !m_bCheckbox && GetTextAttr() && GetTextNode())
++        m_oPlaceHolderWords = GetTextAttr()->ToString();
++}
++
++bool SwContentControl::ShowsPlaceHolderWords() const
++{
++    if (!m_oPlaceHolderWords || !GetTextAttr() || !GetTextNode())
++        return m_bShowingPlaceHolder;
++    return GetTextAttr()->ToString() == *m_oPlaceHolderWords;
++}
++
+ std::optional<size_t> SwContentControl::GetSelectedListItem(bool bCheckDocModel) const
+ {
+     if (!bCheckDocModel || m_oSelectedListItem)
+--- a/sw/source/core/unocore/unocontentcontrol.cxx
++++ b/sw/source/core/unocore/unocontentcontrol.cxx
+@@ -493,6 +493,8 @@
+             u"SwXContentControl::AttachImpl(): cannot create content control"_ustr, getXWeak());
+     }
+ 
++    pContentControl->KeepPlaceHolderWords();
++
+     m_pImpl->EndListeningAll();
+     m_pImpl->m_pContentControl = pContentControl.get();
+     m_pImpl->StartListening(pContentControl->GetNotifier());
+--- a/sw/source/filter/ww8/docxattributeoutput.cxx
++++ b/sw/source/filter/ww8/docxattributeoutput.cxx
+@@ -802,6 +802,7 @@
+         m_pTokenChildren.clear();
+     if (m_pDataBindingAttrs.is() )
+         m_pDataBindingAttrs.clear();
++    m_aDataBinding = {};
+     if (m_pTextAttrs.is())
+         m_pTextAttrs.clear();
+     if (!m_aAlias.isEmpty())
+@@ -855,7 +856,12 @@
+         if (/* m_oSdtPrToken == FSNS(XML_w, XML_date) ||*/ m_oSdtPrToken == FSNS(XML_w, XML_docPartObj) || m_oSdtPrToken == FSNS(XML_w, XML_docPartList) || m_oSdtPrToken == FSNS(XML_w14, XML_checkbox)) {
+             for (auto& it : *m_pTokenChildren)
+             {
+-                pSerializer->singleElement(it.getToken(), FSNS(XML_w, XML_val), it.toCString());
++                // Quillnest: a check box is Word 2010's, and so are the values inside it
++                pSerializer->singleElement(it.getToken(),
++                                           m_oSdtPrToken == FSNS(XML_w14, XML_checkbox)
++                                               ? FSNS(XML_w14, XML_val)
++                                               : FSNS(XML_w, XML_val),
++                                           it.toCString());
+             }
+         }
+ 
+@@ -982,14 +988,23 @@
+             for (const auto& rProp : aGrabBag)
+             {
+                 if (rProp.Name == "ooxml:CT_DataBinding_prefixMappings")
++                {
++                    m_aDataBinding.aPrefixMappings = rProp.Value.get<OUString>();
+                     DocxAttributeOutput::AddToAttrList( m_pDataBindingAttrs,
+-                                    FSNS( XML_w, XML_prefixMappings ), rProp.Value.get<OUString>());
++                                    FSNS( XML_w, XML_prefixMappings ), m_aDataBinding.aPrefixMappings);
++                }
+                 else if (rProp.Name == "ooxml:CT_DataBinding_xpath")
++                {
++                    m_aDataBinding.aXPath = rProp.Value.get<OUString>();
+                     DocxAttributeOutput::AddToAttrList( m_pDataBindingAttrs,
+-                                    FSNS( XML_w, XML_xpath ), rProp.Value.get<OUString>());
++                                    FSNS( XML_w, XML_xpath ), m_aDataBinding.aXPath);
++                }
+                 else if (rProp.Name == "ooxml:CT_DataBinding_storeItemID")
++                {
++                    m_aDataBinding.aStoreItemID = rProp.Value.get<OUString>();
+                     DocxAttributeOutput::AddToAttrList( m_pDataBindingAttrs,
+-                                    FSNS( XML_w, XML_storeItemID ), rProp.Value.get<OUString>());
++                                    FSNS( XML_w, XML_storeItemID ), m_aDataBinding.aStoreItemID);
++                }
+             }
+         }
+         else if (aPropertyValue.Name == "ooxml:CT_SdtPr_text")
+@@ -1335,6 +1350,8 @@
+     {
+         const bool bForceRichText
+             = m_bRunTextIsOn && m_rExport.SdrExporter().IsParagraphHasDrawing();
++        if (m_aParagraphSdt.m_pDataBindingAttrs.is())
++            CheckDataBinding(m_aParagraphSdt, GetParagraphSdtWords());
+         m_aParagraphSdt.WriteSdtBlock(m_pSerializer, m_rExport.m_pCurPam->Start(), bForceRichText);
+ 
+         if (m_aParagraphSdt.m_bStartedSdt)
+@@ -2205,6 +2222,7 @@
+     {
+         const bool bForceRichText
+             = m_bRunTextIsOn && m_rExport.SdrExporter().IsParagraphHasDrawing();
++        CheckDataBinding(m_aRunSdt, {});
+         m_aRunSdt.WriteSdtBlock(m_pSerializer, nullptr, bForceRichText);
+     }
+ 
+@@ -2656,6 +2674,44 @@
+     }
+ }
+ 
++void DocxAttributeOutput::CheckDataBinding(SdtBlockHelper& rSdt,
++                                           const std::optional<OUString>& rShown)
++{
++    if (rSdt.m_pDataBindingAttrs.is()
++        && !m_rExport.KeepsDataBinding(rSdt.m_aDataBinding, rShown, rSdt.m_bShowingPlaceHolder))
++    {
++        rSdt.m_pDataBindingAttrs.clear();
++        rSdt.m_aDataBinding = {};
++    }
++}
++
++std::optional<OUString> DocxAttributeOutput::GetParagraphSdtWords() const
++{
++    const SwTextNode* pNode = m_rExport.m_pCurPam->GetPointNode().GetTextNode();
++    if (!pNode)
++        return {};
++    // It ends in front of the next paragraph, or a second one belongs to it as well.
++    const SwNode& rNext = *m_rExport.m_rDoc.GetNodes()[pNode->GetIndex() + 1];
++    if (rNext.IsTextNode() && !lcl_hasParaSdtEndBefore(rNext))
++        return {};
++
++    const OUString aText = pNode->GetExpandText(nullptr);
++    if (m_aParagraphSdt.m_oSdtPrToken != FSNS(XML_w14, XML_checkbox))
++        return aText;
++    if (!m_aParagraphSdt.m_pTokenChildren.is() || aText.getLength() != 1)
++        return {};
++    for (auto& rChild : *m_aParagraphSdt.m_pTokenChildren)
++    {
++        if (OUString::fromUtf8(rChild.toCString()).toUInt32(16) != aText[0])
++            continue;
++        if (rChild.getToken() == FSNS(XML_w14, XML_checkedState))
++            return u"true"_ustr;
++        if (rChild.getToken() == FSNS(XML_w14, XML_uncheckedState))
++            return u"false"_ustr;
++    }
++    return {};
++}
++
+ void DocxAttributeOutput::WriteFormDateStart(const OUString& sFullDate, const OUString& sDateFormat, const OUString& sLang, const uno::Sequence<beans::PropertyValue>& aGrabBagSdt)
+ {
+     m_pSerializer->startElementNS(XML_w, XML_sdt);
+@@ -2666,6 +2722,16 @@
+         // There are some extra sdt parameters came from grab bag
+         SdtBlockHelper aSdtBlock;
+         aSdtBlock.GetSdtParamsFromGrabBag(aGrabBagSdt, nullptr);
++        if (aSdtBlock.m_pDataBindingAttrs.is())
++        {
++            // Quillnest: the store says 2026-12-24T00:00:00, compare the day
++            const BoundValue aStored = m_rExport.GetBoundValue(aSdtBlock.m_aDataBinding);
++            std::optional<OUString> oShown = sFullDate;
++            if (!sFullDate.isEmpty() && aStored.oValue
++                && aStored.oValue->startsWith(sFullDate.subView(0, 10)))
++                oShown = aStored.oValue;
++            CheckDataBinding(aSdtBlock, oShown);
++        }
+         aSdtBlock.WriteExtraParams(m_pSerializer);
+     }
+ 
+@@ -2701,6 +2767,7 @@
+         // There are some extra sdt parameters came from grab bag
+         SdtBlockHelper aSdtBlock;
+         aSdtBlock.GetSdtParamsFromGrabBag(aGrabBagSdt, nullptr);
++        CheckDataBinding(aSdtBlock, sValue);
+         aSdtBlock.WriteExtraParams(m_pSerializer);
+ 
+         if (aSdtBlock.m_oSdtPrToken.has_value() && *aSdtBlock.m_oSdtPrToken)
+@@ -2708,32 +2775,6 @@
+             // Write <w:text/> or whatsoever from grabbag
+             m_pSerializer->singleElement(*aSdtBlock.m_oSdtPrToken);
+         }
+-
+-        // Store databindings data for later writing to corresponding XMLs
+-        OUString sPrefixMapping, sXpath, sStoreItemID;
+-        for (const auto& rProp : aGrabBagSdt)
+-        {
+-            if (rProp.Name == "ooxml:CT_SdtPr_dataBinding")
+-            {
+-                uno::Sequence<beans::PropertyValue> aDataBindingProps;
+-                rProp.Value >>= aDataBindingProps;
+-                for (const auto& rDBProp : aDataBindingProps)
+-                {
+-                    if (rDBProp.Name == "ooxml:CT_DataBinding_prefixMappings")
+-                        sPrefixMapping = rDBProp.Value.get<OUString>();
+-                    else if (rDBProp.Name == "ooxml:CT_DataBinding_xpath")
+-                        sXpath = rDBProp.Value.get<OUString>();
+-                    else if (rDBProp.Name == "ooxml:CT_DataBinding_storeItemID")
+-                        sStoreItemID = rDBProp.Value.get<OUString>();
+-                }
+-            }
+-        }
+-
+-        if (sXpath.getLength())
+-        {
+-            // Given xpath is sufficient
+-            m_rExport.AddSdtData(sPrefixMapping, sXpath, sStoreItemID, sValue);
+-        }
+     }
+ 
+     m_pSerializer->endElementNS(XML_w, XML_sdtPr);
+@@ -2795,14 +2836,15 @@
+         m_pSerializer->endElementNS(XML_w, XML_placeholder);
+     }
+ 
+-    if (m_pContentControl->GetShowingPlaceHolder())
++    if (m_pContentControl->ShowsPlaceHolderWords())
+     {
+         m_pSerializer->singleElementNS(XML_w, XML_showingPlcHdr);
+     }
+ 
+     const OUString sID = m_pContentControl->GetDataBindingStoreItemID();
+-    if (!sID.isEmpty() || !m_pContentControl->GetDataBindingPrefixMappings().isEmpty()
+-        || !m_pContentControl->GetDataBindingXpath().isEmpty())
++    if ((!sID.isEmpty() || !m_pContentControl->GetDataBindingPrefixMappings().isEmpty()
++         || !m_pContentControl->GetDataBindingXpath().isEmpty())
++        && m_rExport.KeepsDataBinding(*m_pContentControl))
+     {
+         m_pSerializer->singleElementNS( XML_w, XML_dataBinding,
+             FSNS(XML_w, XML_prefixMappings), m_pContentControl->GetDataBindingPrefixMappings(),
+@@ -2913,6 +2955,19 @@
+             m_pSerializer->singleElementNS(XML_w, XML_lid, FSNS(XML_w, XML_val),
+                                            aDateLanguage);
+         }
++        // Quillnest: say how the store holds the date, which is a time of day too if nothing else
++        // is said there
++        const BoundValue aStored = m_rExport.GetBoundValue(
++            { m_pContentControl->GetDataBindingPrefixMappings(),
++              m_pContentControl->GetDataBindingXpath(),
++              m_pContentControl->GetDataBindingStoreItemID() });
++        const OUString aValue = aStored.oValue.value_or(OUString());
++        const bool bIsoDate = aValue.getLength() >= 10 && aValue[4] == '-' && aValue[7] == '-';
++        m_pSerializer->singleElementNS(XML_w, XML_storeMappedDataAs, FSNS(XML_w, XML_val),
++                                       aValue.isEmpty() || (bIsoDate && aValue.getLength() > 10)
++                                           ? "dateTime"
++                                           : (bIsoDate ? "date" : "text"));
++        m_pSerializer->singleElementNS(XML_w, XML_calendar, FSNS(XML_w, XML_val), "gregorian");
+         m_pSerializer->endElementNS(XML_w, XML_date);
+     }
+ 
+@@ -2928,29 +2983,6 @@
+     m_pSerializer->endElementNS(XML_w, XML_sdtPr);
+     m_pSerializer->startElementNS(XML_w, XML_sdtContent);
+ 
+-    const OUString& rPrefixMapping = m_pContentControl->GetDataBindingPrefixMappings();
+-    const OUString& rXpath = m_pContentControl->GetDataBindingXpath();
+-    if (!rXpath.isEmpty())
+-    {
+-        // This content control has a data binding, update the data source.
+-        SwTextContentControl* pTextAttr = m_pContentControl->GetTextAttr();
+-        SwTextNode* pTextNode = m_pContentControl->GetTextNode();
+-        if (pTextNode && pTextAttr)
+-        {
+-            SwPosition aPoint(*pTextNode, pTextAttr->GetStart());
+-            SwPosition aMark(*pTextNode, *pTextAttr->GetEnd());
+-            SwPaM aPam(aMark, aPoint);
+-            OUString aSnippet = aPam.GetText();
+-            static sal_Unicode const aForbidden[] = {
+-                CH_TXTATR_BREAKWORD,
+-                0
+-            };
+-            aSnippet = comphelper::string::removeAny(aSnippet, aForbidden);
+-            m_rExport.AddSdtData(rPrefixMapping, rXpath,
+-                                 m_pContentControl->GetDataBindingStoreItemID(), aSnippet);
+-        }
+-    }
+-
+     m_pContentControl = nullptr;
+ }
+ 
+--- a/sw/source/filter/ww8/docxattributeoutput.hxx
++++ b/sw/source/filter/ww8/docxattributeoutput.hxx
+@@ -191,6 +191,8 @@
+     rtl::Reference<sax_fastparser::FastAttributeList> m_pTokenAttributes;
+     rtl::Reference<sax_fastparser::FastAttributeList> m_pTextAttrs;
+     rtl::Reference<sax_fastparser::FastAttributeList> m_pDataBindingAttrs;
++    /// Quillnest: the same data binding, to look up what the written file holds there.
++    DataBinding m_aDataBinding;
+     OUString m_aColor;
+     OUString m_aAppearance;
+     OUString m_aPlaceHolderDocPart;
+@@ -829,6 +831,11 @@
+ 
+     void WriteFormDateStart(const OUString& sFullDate, const OUString& sDateFormat, const OUString& sLang, const uno::Sequence<beans::PropertyValue>& aGrabBagSdt);
+     void WriteSdtPlainText(const OUString& sValue, const uno::Sequence<beans::PropertyValue>& aGrabBagSdt);
++    /// Quillnest: takes the data binding off a remembered control if Word would show other words
++    /// than rShown there.
++    void CheckDataBinding(SdtBlockHelper& rSdt, const std::optional<OUString>& rShown);
++    /// Quillnest: what the paragraph shows that m_aParagraphSdt stands around, if that is all of it.
++    std::optional<OUString> GetParagraphSdtWords() const;
+     void WriteSdtDropDownStart(const OUString& rName, OUString const& rSelected, uno::Sequence<OUString> const& rListItems);
+     void WriteSdtDropDownEnd(OUString const& rSelected, uno::Sequence<OUString> const& rListItems);
+     void WriteContentControlStart();
+--- a/sw/source/filter/ww8/docxexport.cxx
++++ b/sw/source/filter/ww8/docxexport.cxx
+@@ -25,6 +25,7 @@
+ #include "docxsdrexport.hxx"
+ #include "docxhelper.hxx"
+ 
++#include <com/sun/star/beans/XPropertyAccess.hpp>
+ #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+ #include <com/sun/star/document/XDocumentProperties.hpp>
+ #include <com/sun/star/document/XStorageBasedDocument.hpp>
+@@ -41,6 +42,7 @@
+ #include <com/sun/star/text/XTextFieldsSupplier.hpp>
+ #include <com/sun/star/util/XModifiable.hpp>
+ #include <com/sun/star/xml/xpath/XPathAPI.hpp>
++#include <com/sun/star/xml/dom/NodeType.hpp>
+ #include <com/sun/star/xml/dom/XNode.hpp>
+ #include <com/sun/star/xml/dom/XNodeList.hpp>
+ #include <com/sun/star/xml/xpath/XXPathObject.hpp>
+@@ -83,6 +85,11 @@
+ #include <pagedesc.hxx>
+ #include <poolfmt.hxx>
+ #include <redline.hxx>
++#include <docary.hxx>
++#include <IDocumentRedlineAccess.hxx>
++#include <formatcontentcontrol.hxx>
++#include <textcontentcontrol.hxx>
++#include <hintids.hxx>
+ #include <swdbdata.hxx>
+ #include <drawdoc.hxx>
+ 
+@@ -103,6 +110,9 @@
+ #include <comphelper/sequence.hxx>
+ #include <comphelper/storagehelper.hxx>
+ #include <comphelper/sequenceashashmap.hxx>
++#include <comphelper/string.hxx>
++#include <rtl/character.hxx>
++#include <unotools/securityoptions.hxx>
+ #include <o3tl/any.hxx>
+ #include <sal/log.hxx>
+ #include <unotools/ucbstreamhelper.hxx>
+@@ -1872,31 +1882,381 @@
+     }
+ }
+ 
+-static void lcl_UpdateXmlValues(const SdtData& rSdtData,
+-                                const uno::Reference<xml::dom::XDocument>& xDocument)
++namespace
+ {
+-    uno::Reference<xml::xpath::XXPathAPI> xXPathAPI
+-        = xml::xpath::XPathAPI::create(comphelper::getProcessComponentContext());
+-    sw::RegisterDataBindingNamespaces(rSdtData.namespaces, xXPathAPI);
++constexpr OUString CORE_PROPERTIES_ID = u"{6C3C8BC8-F283-45AE-878A-BAB7291924A1}"_ustr;
++constexpr OUString EXTENDED_PROPERTIES_ID = u"{6668398D-A668-4E3E-A5EB-62B293D839F1}"_ustr;
++
++/// Quillnest: words as they are compared, with one kind of line end
++OUString lcl_OneLineEnd(const OUString& rText)
++{
++    return rText.replaceAll("\r\n", "\n").replace('\r', '\n');
++}
++
++/// 2026-12-24, alone or with a time behind it
++bool lcl_StartsWithIsoDate(std::u16string_view aText)
++{
++    if (aText.size() < 10 || (aText.size() > 10 && aText[10] != 'T'))
++        return false;
++    for (size_t i = 0; i < 10; ++i)
++    {
++        if (i == 4 || i == 7 ? aText[i] != '-' : !rtl::isAsciiDigit(aText[i]))
++            return false;
++    }
++    return true;
++}
++
++/// A followed insertion or deletion that is only partly in the control, or a deletion around it
++bool lcl_HasFollowedChange(const SwTextNode& rNode, const SwTextContentControl& rAttr)
++{
++    const SwPosition aStart(rNode, rAttr.GetStart());
++    const SwPosition aEnd(rNode, *rAttr.GetEnd());
++    SwDoc& rDoc = const_cast<SwTextNode&>(rNode).GetDoc();
++    for (const SwRangeRedline* pRedline : rDoc.getIDocumentRedlineAccess().GetRedlineTable())
++    {
++        if (pRedline->GetType() != RedlineType::Insert
++            && pRedline->GetType() != RedlineType::Delete)
++            continue;
++        if (*pRedline->End() <= aStart || *pRedline->Start() >= aEnd)
++            continue;
++        if (pRedline->GetType() == RedlineType::Delete || *pRedline->Start() > aStart
++            || *pRedline->End() < aEnd)
++            return true;
++    }
++    return false;
++}
++
++/**
++ * Quillnest: what a content control shows, said the way its store says it: a date as 2026-12-24, the
++ * value of a chosen item and not its words, a tick as true.
++ *
++ * @param rStored what the store holds now, for the form of the value
++ * @return nothing if the control shows something that the store can't hold
++ */
++std::optional<OUString> lcl_GetShownValue(const SwContentControl& rControl, const OUString& rStored)
++{
++    const SwTextContentControl* pAttr = rControl.GetTextAttr();
++    const SwTextNode* pNode = rControl.GetTextNode();
++    if (!pAttr || !pNode || lcl_HasFollowedChange(*pNode, *pAttr))
++        return {};
++
++    static sal_Unicode const aForbidden[] = { CH_TXTATR_BREAKWORD, CH_TXTATR_INWORD, 0 };
++    const OUString aText
++        = lcl_OneLineEnd(comphelper::string::removeAny(pAttr->ToString(), aForbidden));
++    const bool bSame = aText == lcl_OneLineEnd(rStored);
++
++    if (rControl.ShowsPlaceHolderWords())
++    {
++        // The hint is no value.
++        if (rStored.isEmpty() || bSame)
++            return rStored;
++        return {};
++    }
++
++    switch (rControl.GetType())
++    {
++        case SwContentControlType::PICTURE:
++            // The store holds the picture itself.
++            return {};
++        case SwContentControlType::CHECKBOX:
++        {
++            const bool bChecked = rControl.GetChecked();
++            const bool bStored = rStored == "1" || rStored.equalsIgnoreAsciiCase("true");
++            if (bStored == bChecked)
++                return rStored;
++            if (rStored == "1" || rStored == "0")
++                return bChecked ? u"1"_ustr : u"0"_ustr;
++            return OUString::boolean(bChecked);
++        }
++        case SwContentControlType::DROP_DOWN_LIST:
++        case SwContentControlType::COMBO_BOX:
++        {
++            std::optional<OUString> oValue;
++            for (const SwContentControlListItem& rItem : rControl.GetListItems())
++            {
++                if (lcl_OneLineEnd(rItem.ToString()) != aText)
++                    continue;
++                if (rItem.m_aValue == rStored)
++                    return rStored;
++                if (!oValue)
++                    oValue = rItem.m_aValue;
++            }
++            if (!oValue && (bSame || aText.isEmpty() || rControl.GetComboBox()))
++                oValue = bSame ? rStored : aText;
++            return oValue;
++        }
++        case SwContentControlType::DATE:
++        {
++            if (bSame || aText.isEmpty())
++                return aText.isEmpty() ? OUString() : rStored;
++            // Somebody can write other words than those of the chosen date.
++            if (aText != lcl_OneLineEnd(rControl.GetDateString(/*bAsISO8601=*/false)))
++                return {};
++            const OUString aDate = rControl.GetDateString(/*bAsISO8601=*/true).copy(0, 10);
++            if (!lcl_StartsWithIsoDate(aDate))
++                return {};
++            if (rStored.isEmpty())
++                return aDate + "T00:00:00";
++            if (lcl_StartsWithIsoDate(rStored))
++                return aDate + rStored.subView(10);
++            return aText; // The store holds the date in words.
++        }
++        default:
++            return bSame ? rStored : aText;
++    }
++}
++
++DataBinding lcl_GetDataBinding(const SwContentControl& rControl)
++{
++    return { rControl.GetDataBindingPrefixMappings(), rControl.GetDataBindingXpath(),
++             rControl.GetDataBindingStoreItemID() };
++}
++
++/// The node an XPath leads to in one part, and its words
++uno::Reference<xml::dom::XNode> lcl_FindNode(const uno::Reference<xml::dom::XDocument>& xDocument,
++                                             const DataBinding& rBinding, OUString& rValue)
++{
++    if (!xDocument.is())
++        return {};
++    try
++    {
++        uno::Reference<xml::xpath::XXPathAPI> xXPathAPI
++            = xml::xpath::XPathAPI::create(comphelper::getProcessComponentContext());
++        sw::RegisterDataBindingNamespaces(rBinding.aPrefixMappings, xXPathAPI);
++        uno::Reference<xml::xpath::XXPathObject> xResult
++            = xXPathAPI->eval(xDocument, rBinding.aXPath);
++        uno::Reference<xml::dom::XNodeList> xNodes = xResult->getNodeList();
++        if (!xNodes.is() || !xNodes->getLength())
++            return {};
++        rValue = xResult->getString();
++        return xNodes->item(0);
++    }
++    catch (uno::Exception const&)
++    {
++        TOOLS_WARN_EXCEPTION("sw.ww8", "custom xml value at " << rBinding.aXPath);
++        return {};
++    }
++}
++}
++
++void DocxExport::ReadCustomXml()
++{
++    if (m_bCustomXmlRead)
++        return;
++    m_bCustomXmlRead = true;
++
++    uno::Reference<beans::XPropertySetInfo> xPropSetInfo = m_xTextDoc->getPropertySetInfo();
++    if (!xPropSetInfo->hasPropertyByName(UNO_NAME_MISC_OBJ_INTEROPGRABBAG))
++        return;
++
++    uno::Sequence<uno::Reference<xml::dom::XDocument>> aItems;
++    uno::Sequence<uno::Reference<xml::dom::XDocument>> aItemProps;
++    uno::Sequence<beans::PropertyValue> aGrabBag;
++    m_xTextDoc->getPropertyValue(UNO_NAME_MISC_OBJ_INTEROPGRABBAG) >>= aGrabBag;
++    for (const beans::PropertyValue& rProp : aGrabBag)
++    {
++        if (rProp.Name == "OOXCustomXml")
++            rProp.Value >>= aItems;
++        else if (rProp.Name == "OOXCustomXmlProps")
++            rProp.Value >>= aItemProps;
++    }
++    for (sal_Int32 i = 0; i < aItems.getLength(); ++i)
++    {
++        const OUString aId
++            = i < aItemProps.getLength() ? lcl_GetStoreItemID(aItemProps[i]) : OUString();
++        m_aCustomXml.push_back({ aId, aItems[i], aItems[i] });
++    }
++    if (m_aCustomXml.empty())
++        return;
++
++    // In the order of the document, so that it does not depend on the order they were made in.
++    SwContentControlManager& rManager = m_rDoc.GetContentControlManager();
++    std::vector<const SwContentControl*> aControls;
++    for (size_t i = 0; i < rManager.GetCount(); ++i)
++    {
++        const SwContentControl* pControl
++            = rManager.UnsortedGet(i)->GetContentControl().GetContentControl().get();
++        if (pControl && pControl->GetTextAttr() && pControl->GetTextNode()
++            && pControl->GetTextNode()->GetNodes().IsDocNodes()
++            && !pControl->GetDataBindingXpath().isEmpty())
++            aControls.push_back(pControl);
++    }
++    std::sort(aControls.begin(), aControls.end(),
++              [](const SwContentControl* pLeft, const SwContentControl* pRight) {
++                  const SwNodeOffset nLeft = pLeft->GetTextNode()->GetIndex();
++                  const SwNodeOffset nRight = pRight->GetTextNode()->GetIndex();
++                  if (nLeft != nRight)
++                      return nLeft < nRight;
++                  return pLeft->GetTextAttr()->GetStart() < pRight->GetTextAttr()->GetStart();
++              });
++    for (const SwContentControl* pControl : aControls)
++        StoreShownValue(*pControl);
++}
++
++uno::Reference<xml::dom::XNode> DocxExport::FindBoundNode(const DataBinding& rBinding, bool bNow,
++                                                          CustomXmlItem** ppItem, OUString& rValue)
++{
++    for (CustomXmlItem& rItem : m_aCustomXml)
++    {
++        if (!rBinding.aStoreItemID.isEmpty()
++            && !rItem.aId.equalsIgnoreAsciiCase(rBinding.aStoreItemID))
++            continue;
++        uno::Reference<xml::dom::XNode> xNode
++            = lcl_FindNode(bNow ? rItem.xNow : rItem.xWas, rBinding, rValue);
++        if (!xNode.is())
++            continue;
++        if (ppItem)
++            *ppItem = &rItem;
++        return xNode;
++    }
++    return {};
++}
++
++void DocxExport::StoreShownValue(const SwContentControl& rControl)
++{
++    // One value can be shown in several places. The place that shows something new wins, not the
++    // last one: that one can still show what was there before.
++    const DataBinding aBinding = lcl_GetDataBinding(rControl);
++    CustomXmlItem* pItem = nullptr;
++    OUString aWas;
++    if (!FindBoundNode(aBinding, false, &pItem, aWas).is())
++        return;
++    const std::optional<OUString> oShown = lcl_GetShownValue(rControl, aWas);
++    if (!oShown || *oShown == aWas)
++        return;
++    OUString aNow;
++    if (!lcl_FindNode(pItem->xNow, aBinding, aNow).is() || aNow != aWas)
++        return;
+ 
+     try
+     {
+-        uno::Reference<xml::dom::XNodeList> xNodes
+-            = xXPathAPI->eval(xDocument, rSdtData.xpath)->getNodeList();
+-        for (sal_Int32 nNode = 0; nNode < xNodes->getLength(); ++nNode)
+-        {
+-            uno::Reference<xml::dom::XNode> xNode = xNodes->item(nNode);
+-            while (uno::Reference<xml::dom::XNode> xChild = xNode->getFirstChild())
+-                xNode->removeChild(xChild);
+-            xNode->appendChild(xDocument->createTextNode(rSdtData.data));
++        // The edit goes to a copy, which leaves the document model as it is.
++        if (pItem->xNow == pItem->xWas)
++            pItem->xNow.set(pItem->xWas->cloneNode(true), uno::UNO_QUERY_THROW);
++        uno::Reference<xml::dom::XNode> xNode = lcl_FindNode(pItem->xNow, aBinding, aNow);
++        if (!xNode.is())
++            return;
++        if (xNode->getNodeType() == xml::dom::NodeType_ATTRIBUTE_NODE)
++        {
++            xNode->setNodeValue(*oShown);
++            return;
++        }
++        for (uno::Reference<xml::dom::XNode> xChild = xNode->getFirstChild(); xChild.is();
++             xChild = xChild->getNextSibling())
++        {
++            if (xChild->getNodeType() == xml::dom::NodeType_ELEMENT_NODE)
++                return; // Not a value of its own.
+         }
++        while (uno::Reference<xml::dom::XNode> xChild = xNode->getFirstChild())
++            xNode->removeChild(xChild);
++        xNode->appendChild(pItem->xNow->createTextNode(*oShown));
+     }
+     catch (uno::Exception const&)
+     {
+-        TOOLS_WARN_EXCEPTION("sw.ww8", "custom xml value at " << rSdtData.xpath);
++        TOOLS_WARN_EXCEPTION("sw.ww8", "custom xml value at " << aBinding.aXPath);
+     }
+ }
+ 
++BoundValue DocxExport::GetBoundValue(const DataBinding& rBinding)
++{
++    if (rBinding.aXPath.isEmpty() || !m_xTextDoc.is())
++        return {};
++    ReadCustomXml();
++
++    OUString aValue;
++    if (FindBoundNode(rBinding, true, nullptr, aValue).is())
++        return { true, aValue };
++
++    const bool bAnyStore = rBinding.aStoreItemID.isEmpty();
++    const bool bCore
++        = rBinding.aStoreItemID.equalsIgnoreAsciiCase(CORE_PROPERTIES_ID)
++          || (bAnyStore
++              && rBinding.aPrefixMappings.indexOf("package/2006/metadata/core-properties") != -1);
++    const bool bExtended
++        = rBinding.aStoreItemID.equalsIgnoreAsciiCase(EXTENDED_PROPERTIES_ID)
++          || (bAnyStore
++              && rBinding.aPrefixMappings.indexOf("officeDocument/2006/extended-properties")
++                     != -1);
++    if (!bCore && !bExtended)
++        return {}; // Word finds nothing there either, and shows what stands in the document.
++
++    // The properties of the document are written from the document, not from the controls.
++    uno::Reference<document::XDocumentProperties> xProps = m_xTextDoc->getDocumentProperties();
++    if (!xProps.is())
++        return { true, {} };
++
++    // /ns1:coreProperties[1]/ns0:title[1]
++    OUString aName = rBinding.aXPath.copy(rBinding.aXPath.lastIndexOf('/') + 1);
++    aName = aName.copy(aName.indexOf(':') + 1);
++    if (const sal_Int32 nBracket = aName.indexOf('['); nBracket != -1)
++        aName = aName.copy(0, nBracket);
++
++    OUString aCustomName;
++    if (bCore)
++    {
++        if (aName == "title")
++            return { true, xProps->getTitle() };
++        if (aName == "subject")
++            return { true, xProps->getSubject() };
++        if (aName == "description")
++            return { true, xProps->getDescription() };
++        if (aName == "creator"
++            && !SvtSecurityOptions::IsOptionSet(
++                SvtSecurityOptions::EOption::DocWarnRemovePersonalInfo))
++            return { true, xProps->getAuthor() };
++        if (aName == "keywords")
++        {
++            OUStringBuffer aWords;
++            for (const OUString& rWord : xProps->getKeywords())
++            {
++                if (!aWords.isEmpty())
++                    aWords.append(' ');
++                aWords.append(rWord);
++            }
++            return { true, aWords.makeStringAndClear() };
++        }
++        if (aName == "category")
++            aCustomName = "OOXMLCorePropertyCategory";
++        else if (aName == "contentStatus")
++            aCustomName = "OOXMLCorePropertyContentStatus";
++    }
++    else if (aName == "Company" || aName == "Manager")
++        aCustomName = aName;
++    if (aCustomName.isEmpty())
++        return { true, {} };
++
++    uno::Reference<beans::XPropertyAccess> xCustom(xProps->getUserDefinedProperties(),
++                                                   uno::UNO_QUERY);
++    if (!xCustom.is())
++        return { true, {} };
++    comphelper::SequenceAsHashMap aCustom(xCustom->getPropertyValues());
++    return { true, aCustom.getUnpackedValueOrDefault(aCustomName, OUString()) };
++}
++
++bool DocxExport::KeepsDataBinding(const SwContentControl& rControl)
++{
++    const BoundValue aStored = GetBoundValue(lcl_GetDataBinding(rControl));
++    if (!aStored.bFound)
++        return true;
++    if (!aStored.oValue)
++        return false;
++    const std::optional<OUString> oShown = lcl_GetShownValue(rControl, *aStored.oValue);
++    return oShown && *oShown == *aStored.oValue;
++}
++
++bool DocxExport::KeepsDataBinding(const DataBinding& rBinding,
++                                  const std::optional<OUString>& rShown, bool bShowingPlaceHolder)
++{
++    const BoundValue aStored = GetBoundValue(rBinding);
++    if (!aStored.bFound)
++        return true;
++    if (!aStored.oValue)
++        return false;
++    if (bShowingPlaceHolder && aStored.oValue->isEmpty())
++        return true;
++    return rShown && lcl_OneLineEnd(*rShown) == lcl_OneLineEnd(*aStored.oValue);
++}
++
+ void DocxExport::WriteCustomXml()
+ {
+     uno::Reference< beans::XPropertySetInfo > xPropSetInfo = m_xTextDoc->getPropertySetInfo();
+@@ -1917,6 +2277,7 @@
+     if (pProp != std::cend(propList))
+         pProp->Value >>= customXmlDomPropslist;
+ 
++    ReadCustomXml();
+     for (sal_Int32 j = 0; j < customXmlDomlist.getLength(); j++)
+     {
+         uno::Reference < css::io::XOutputStream > xCustomXmlItemOutStream;
+@@ -1931,29 +2292,9 @@
+             xCustomXmlItemOutStream = GetFilter().openFragmentStream(
+                 "customXml/item" + OUString::number(j + 1) + ".xml", u"application/xml"_ustr);
+ 
+-            uno::Reference<xml::dom::XDocument> xItemDom = customXmlDom;
+-            const OUString aStoreItemID = lcl_GetStoreItemID(customXmlDomProps);
+-            if (!aStoreItemID.isEmpty())
+-            {
+-                // A data-bound content control can hold a value the user has edited since the
+-                // document was loaded, so write the current values into the stored XML. Each
+-                // value goes to the item its own data binding names. The edit goes to a copy,
+-                // which leaves the document model as it is.
+-                uno::Reference<xml::dom::XDocument> xCopy;
+-                for (const SdtData& rSdtData : m_SdtData)
+-                {
+-                    if (rSdtData.storeItemID != aStoreItemID)
+-                        continue;
+-
+-                    if (!xCopy.is())
+-                        xCopy.set(customXmlDom->cloneNode(true), uno::UNO_QUERY_THROW);
+-
+-                    lcl_UpdateXmlValues(rSdtData, xCopy);
+-                }
+-
+-                if (xCopy.is())
+-                    xItemDom = xCopy;
+-            }
++            // A data-bound content control can hold a value the user has edited since the document
++            // was loaded, so write the part with the current values.
++            const uno::Reference<xml::dom::XDocument>& xItemDom = m_aCustomXml[j].xNow;
+ 
+             uno::Reference<xml::sax::XSAXSerializable> xSerializer(xItemDom, uno::UNO_QUERY_THROW);
+             uno::Reference<xml::sax::XWriter> xWriter
+--- a/sw/source/filter/ww8/docxexport.hxx
++++ b/sw/source/filter/ww8/docxexport.hxx
+@@ -27,11 +27,16 @@
+ #include <rtl/ustring.hxx>
+ 
+ #include <map>
++#include <com/sun/star/xml/dom/XDocument.hpp>
++#include <com/sun/star/xml/dom/XNode.hpp>
++
+ #include <memory>
++#include <optional>
+ #include <ndole.hxx>
+ #include <unotools/securityoptions.hxx>
+ 
+ class DocxAttributeOutput;
++class SwContentControl;
+ class DocxExportFilter;
+ class DocxSdrExport;
+ 
+@@ -57,14 +62,22 @@
+     bool trackRevisions;    // Should 'Track Revisions' be set
+ };
+ 
+-/// Data to keep and write to XMLs
+-struct SdtData
++/// Quillnest: what the data binding of a content control names
++struct DataBinding
++{
++    OUString aPrefixMappings;
++    OUString aXPath;
++    /// The ds:itemID of the customXml item. Empty when the binding names none.
++    OUString aStoreItemID;
++};
++
++/// Quillnest: the value that a data binding leads to
++struct BoundValue
+ {
+-    OUString namespaces;
+-    OUString xpath;
+-    /// The ds:itemID of the customXml item the value belongs to. Empty when the binding names none.
+-    OUString storeItemID;
+-    OUString data;
++    /// The place is there.
++    bool bFound = false;
++    /// Its value, or nothing when we can't tell what the written file will hold there.
++    std::optional<OUString> oValue;
+ };
+ 
+ /// The class that does all the actual DOCX export-related work.
+@@ -134,8 +147,23 @@
+     /// Map authors to remove personal info
+     std::unique_ptr<SvtSecurityMapPersonalInfo> m_pAuthorIDs;
+ 
+-    /// Storage for sdt data which need to be written to other XMLs
+-    std::vector<SdtData> m_SdtData;
++    /// Quillnest: a part of customXml that content controls can be bound to
++    struct CustomXmlItem
++    {
++        OUString aId;
++        css::uno::Reference<css::xml::dom::XDocument> xWas;
++        /// What is written: a copy as soon as the words of a content control change it.
++        css::uno::Reference<css::xml::dom::XDocument> xNow;
++    };
++    std::vector<CustomXmlItem> m_aCustomXml;
++    bool m_bCustomXmlRead = false;
++
++    /// Quillnest: reads the parts and brings what the content controls show into them.
++    void ReadCustomXml();
++    void StoreShownValue(const SwContentControl& rControl);
++    css::uno::Reference<css::xml::dom::XNode> FindBoundNode(const DataBinding& rBinding, bool bNow,
++                                                            CustomXmlItem** ppItem,
++                                                            OUString& rValue);
+ 
+     std::set<SwNode*> m_aDummyFloatingTableAnchors;
+ 
+@@ -224,11 +252,15 @@
+ 
+     virtual ExportFormat GetExportFormat() const override { return ExportFormat::DOCX; }
+ 
+-    void AddSdtData(const OUString & namespaces, const OUString & xpath,
+-                    const OUString & storeItemID, const OUString & data)
+-    {
+-        m_SdtData.push_back({ namespaces, xpath, storeItemID, data });
+-    }
++    /// Quillnest: the value that the written file will hold where a data binding leads to.
++    /// Word fills a bound content control from there when it opens the file, so a control may keep
++    /// its binding only when that is what the page shows.
++    BoundValue GetBoundValue(const DataBinding& rBinding);
++    /// Whether a content control may keep its data binding.
++    bool KeepsDataBinding(const SwContentControl& rControl);
++    /// The same for a control that is only remembered, with the words it shows if they are known.
++    bool KeepsDataBinding(const DataBinding& rBinding, const std::optional<OUString>& rShown,
++                          bool bShowingPlaceHolder);
+ 
+ protected:
+     /// Format-dependent part of the actual export.
+--- a/sw/source/writerfilter/dmapper/DomainMapper.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper.cxx
+@@ -1314,7 +1314,7 @@
+                 {
+                     // A non-inline SDT is already started, first convert that to a field and only
+                     // then map the inline SDT to a content control.
+-                    if (m_pImpl->m_pSdtHelper->getControlType() == SdtControlType::plainText)
++                    if (m_pImpl->m_pSdtHelper->isBlockTextControl())
+                     {
+                         m_pImpl->m_pSdtHelper->createPlainTextControl();
+                     }
+@@ -1407,7 +1407,10 @@
+             {
+                 case SdtControlType::dropDown:
+                 case SdtControlType::comboBox:
+-                    m_pImpl->m_pSdtHelper->createDropDownControl();
++                    if (m_pImpl->m_pSdtHelper->isBlockTextControl())
++                        m_pImpl->m_pSdtHelper->createPlainTextControl();
++                    else
++                        m_pImpl->m_pSdtHelper->createDropDownControl();
+                     break;
+                 case SdtControlType::plainText:
+                     m_pImpl->m_pSdtHelper->createPlainTextControl();
+@@ -4693,7 +4696,8 @@
+     bool bNewLine = len == 1 && (sText[0] == 0x0d || sText[0] == 0x07);
+     if (m_pImpl->GetSdtStarts().empty()
+         && (m_pImpl->m_pSdtHelper->getControlType() == SdtControlType::dropDown
+-            || m_pImpl->m_pSdtHelper->getControlType() == SdtControlType::comboBox))
++            || m_pImpl->m_pSdtHelper->getControlType() == SdtControlType::comboBox)
++        && !m_pImpl->m_pSdtHelper->isBlockTextControl())
+     {
+         // Block, cell or row SDT.
+         if (bNewLine)
+@@ -4719,7 +4723,7 @@
+             return;
+         }
+     }
+-    else if (m_pImpl->m_pSdtHelper->GetSdtType() != NS_ooxml::LN_CT_SdtRun_sdtContent && m_pImpl->m_pSdtHelper->getControlType() == SdtControlType::plainText)
++    else if (m_pImpl->m_pSdtHelper->GetSdtType() != NS_ooxml::LN_CT_SdtRun_sdtContent && m_pImpl->m_pSdtHelper->isBlockTextControl())
+     {
+         if (bNewLine)
+         {
+@@ -4963,7 +4967,7 @@
+ 
+             bool bInSdtBlockText
+                 = m_pImpl->m_pSdtHelper->GetSdtType() == NS_ooxml::LN_CT_SdtBlock_sdtContent
+-                  && m_pImpl->m_pSdtHelper->getControlType() == SdtControlType::plainText;
++                  && m_pImpl->m_pSdtHelper->isBlockTextControl();
+             if (pContext && pContext->GetFootnote().is())
+             {
+                 pContext->GetFootnote()->setLabel( sText );
+--- a/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper_Impl.cxx
+@@ -1123,7 +1123,21 @@
+         // drawing (w:drawing), and the bound value is raw data (e.g. base64) that
+         // Word uses internally. Replacing the drawing with that text would show
+         // the encoded data instead of the image.
+-        xCursor->setString(*oData);
++        // Quillnest: a list shows the words of the item with that value, and a check box its sign.
++        if (m_pSdtHelper->getControlType() == SdtControlType::checkBox)
++        {
++            m_pSdtHelper->SetChecked(*oData == "1" || oData->equalsIgnoreAsciiCase("true"));
++            const OUString& rState = m_pSdtHelper->GetChecked()
++                                         ? m_pSdtHelper->GetCheckedState()
++                                         : m_pSdtHelper->GetUncheckedState();
++            const OUString aSign = !rState.isEmpty() ? rState
++                                   : m_pSdtHelper->GetChecked() ? u"☒"_ustr
++                                                                : u"☐"_ustr;
++            if (xCursor->getString() != aSign)
++                xCursor->setString(aSign);
++        }
++        else
++            xCursor->setString(m_pSdtHelper->getShownWords(*oData));
+ 
+         // Such value is always a plain text string, remove the char style of the placeholder.
+         uno::Reference<beans::XPropertyState> xPropertyState(xCursor, uno::UNO_QUERY);
+@@ -1134,7 +1148,9 @@
+     }
+ 
+     rtl::Reference<SwXContentControl> xContentControl( m_xTextDocument->createContentControl());
+-    if (m_pSdtHelper->GetShowingPlcHdr())
++    // Quillnest: a value from the data binding has taken the place of the hint
++    if (m_pSdtHelper->GetShowingPlcHdr()
++        && (!oData.has_value() || m_pSdtHelper->getControlType() == SdtControlType::picture))
+     {
+         xContentControl->setPropertyValue(u"ShowingPlaceHolder"_ustr,
+                                                uno::Any(m_pSdtHelper->GetShowingPlcHdr()));
+--- a/sw/source/writerfilter/dmapper/SdtHelper.cxx
++++ b/sw/source/writerfilter/dmapper/SdtHelper.cxx
+@@ -20,6 +20,7 @@
+ #include <vcl/outdev.hxx>
+ #include <comphelper/diagnose_ex.hxx>
+ #include <comphelper/string.hxx>
++#include <comphelper/propertyvalue.hxx>
+ #include <comphelper/sequence.hxx>
+ #include <xmloff/odffields.hxx>
+ #include <com/sun/star/text/XTextField.hpp>
+@@ -327,9 +328,44 @@
+     clear();
+ }
+ 
++bool SdtHelper::isBlockTextControl() const
++{
++    if (m_aControlType == SdtControlType::dropDown || m_aControlType == SdtControlType::comboBox)
++        return officecfg::Office::Writer::Filter::Import::DOCX::ImportComboBoxAsDropDown::get();
++    return m_aControlType == SdtControlType::plainText;
++}
++
++OUString SdtHelper::getShownWords(const OUString& rValue) const
++{
++    if (m_aControlType == SdtControlType::dropDown || m_aControlType == SdtControlType::comboBox)
++    {
++        const size_t nItems = std::min(m_aDropDownItems.size(), m_aDropDownDisplayTexts.size());
++        for (size_t i = 0; i < nItems; ++i)
++        {
++            if (m_aDropDownItems[i] == rValue && !m_aDropDownDisplayTexts[i].isEmpty())
++                return m_aDropDownDisplayTexts[i];
++        }
++    }
++    return rValue;
++}
++
++uno::Sequence<beans::PropertyValues> SdtHelper::getListItems() const
++{
++    if (m_aDropDownDisplayTexts.size() != m_aDropDownItems.size())
++        return {};
++    uno::Sequence<beans::PropertyValues> aItems(m_aDropDownItems.size());
++    beans::PropertyValues* pItems = aItems.getArray();
++    for (size_t i = 0; i < m_aDropDownItems.size(); ++i)
++    {
++        pItems[i] = { comphelper::makePropertyValue(u"DisplayText"_ustr, m_aDropDownDisplayTexts[i]),
++                      comphelper::makePropertyValue(u"Value"_ustr, m_aDropDownItems[i]) };
++    }
++    return aItems;
++}
++
+ void SdtHelper::createPlainTextControl()
+ {
+-    assert(getControlType() == SdtControlType::plainText);
++    assert(isBlockTextControl());
+ 
+     if (!m_xFieldStartRange.is())
+         return;
+@@ -361,7 +397,7 @@
+ 
+     std::optional<OUString> oData = getValueFromDataBinding();
+     if (oData.has_value())
+-        xCrsr->setString(*oData);
++        xCrsr->setString(getShownWords(*oData));
+ 
+     rtl::Reference<SwXContentControl> xContentControl(
+         m_rDM_Impl.GetTextDocument()->createContentControl());
+@@ -370,7 +406,12 @@
+     {
+         OUString sPropertyName;
+         if (prop.Name == "ooxml:CT_SdtPr_showingPlcHdr")
++        {
++            // Quillnest: a value has taken the place of the hint
++            if (oData.has_value())
++                continue;
+             sPropertyName = "ShowingPlaceHolder";
++        }
+         else if (prop.Name == "ooxml:CT_SdtPr_alias")
+             sPropertyName = "Alias";
+         else if (prop.Name == "ooxml:CT_SdtPr_tag")
+@@ -417,7 +458,16 @@
+         }
+     }
+ 
+-    xContentControl->setPropertyValue(u"PlainText"_ustr, uno::Any(true));
++    if (getControlType() == SdtControlType::plainText)
++        xContentControl->setPropertyValue(u"PlainText"_ustr, uno::Any(true));
++    else
++    {
++        xContentControl->setPropertyValue(u"ListItems"_ustr, uno::Any(getListItems()));
++        xContentControl->setPropertyValue(getControlType() == SdtControlType::dropDown
++                                              ? u"DropDown"_ustr
++                                              : u"ComboBox"_ustr,
++                                          uno::Any(true));
++    }
+ 
+     xText->insertTextContent(xCrsr, xContentControl, /*bAbsorb=*/true);
+ 
+@@ -547,7 +597,7 @@
+ 
+ bool SdtHelper::GetShowingPlcHdr() const { return m_bShowingPlcHdr; }
+ 
+-void SdtHelper::SetChecked() { m_bChecked = true; }
++void SdtHelper::SetChecked(bool bChecked) { m_bChecked = bChecked; }
+ 
+ bool SdtHelper::GetChecked() const { return m_bChecked; }
+ 
+--- a/sw/source/writerfilter/dmapper/SdtHelper.hxx
++++ b/sw/source/writerfilter/dmapper/SdtHelper.hxx
+@@ -207,6 +207,17 @@
+ 
+     void createPlainTextControl();
+ 
++    /// Quillnest: whether the control is one that createPlainTextControl() makes of a paragraph:
++    /// plain text, or a list with the words of its items.
++    bool isBlockTextControl() const;
++
++    /// Quillnest: the words for a value that a data binding gives: a list shows the words of the
++    /// item with that value, not the value.
++    OUString getShownWords(const OUString& rValue) const;
++
++    /// Quillnest: the items of a list as a content control takes them. Empty if it is no list.
++    css::uno::Sequence<css::uno::Sequence<css::beans::PropertyValue>> getListItems() const;
++
+     void appendToInteropGrabBag(const css::beans::PropertyValue& rValue);
+     css::uno::Sequence<css::beans::PropertyValue> getInteropGrabBagAndClear();
+     bool isInteropGrabBagEmpty() const;
+@@ -219,7 +230,7 @@
+     void SetShowingPlcHdr();
+     bool GetShowingPlcHdr() const;
+ 
+-    void SetChecked();
++    void SetChecked(bool bChecked = true);
+     bool GetChecked() const;
+     void SetCheckedState(const OUString& rCheckedState);
+     const OUString& GetCheckedState() const;

@@ -1,0 +1,25 @@
+FREQUENCY gave another result at every start when a class is there more than once, as in FREQUENCY(A1:A40;A1:A40), which is the usual way
+to count different values: the classes are sorted with a random step, and any of the equal ones got the numbers. Excel counts them at
+the first of them, and so does this. Only the order of equal classes is changed.
+
+--- a/sc/source/core/tool/interpr3.cxx
++++ b/sc/source/core/tool/interpr3.cxx
+@@ -4712,6 +4712,18 @@
+     }
+ 
+     lcl_QuickSort(0, n-1, rSortArray, pIndexOrder);
++
++    if (!pIndexOrder)
++        return;
++    // Quillnest: values that are equal come in a random order out of this. They stay in the order they had.
++    for (size_t nFrom = 0; nFrom < nValCount;)
++    {
++        size_t nTo = nFrom + 1;
++        while (nTo < nValCount && rSortArray[nTo] == rSortArray[nFrom])
++            ++nTo;
++        std::sort(pIndexOrder->begin() + nFrom, pIndexOrder->begin() + nTo);
++        nFrom = nTo;
++    }
+ }
+ 
+ void ScInterpreter::ScRank( bool bAverage )

@@ -1,0 +1,26 @@
+A workbook whose sheets or whose order of sheets were locked with a password by Excel 2013 or newer could not be saved as ODS or XLS. Those
+kinds have no room for such a password, so a window asked for it once more, which nobody sees in Quillnest. Now it is saved, and the sheet
+stays locked without the password. The app says so before.
+
+--- a/sc/source/ui/docshell/docsh.cxx
++++ b/sc/source/ui/docshell/docsh.cxx
+@@ -1918,7 +1918,8 @@
+         bNeedsRehash = ScPassHashHelper::needsPassHashRegen(*m_pDocument, PASSHASH_SHA256);
+     }
+ 
+-    if (pViewShell && bNeedsRehash)
++    // The app that shows the pages has no window that asks for the password again.
++    if (pViewShell && bNeedsRehash && !comphelper::LibreOfficeKit::isActive())
+     {
+         if (rMedium.GetArgs().getValue(utl::MediaDescriptor::PROP_AUTOSAVEEVENT) == true)
+         {
+@@ -2506,7 +2507,8 @@
+ 
+             if( bDoSave )
+             {
+-                bool bNeedRetypePassDlg = ScPassHashHelper::needsPassHashRegen( *m_pDocument, PASSHASH_XL );
++                bool bNeedRetypePassDlg = !comphelper::LibreOfficeKit::isActive()
++                    && ScPassHashHelper::needsPassHashRegen( *m_pDocument, PASSHASH_XL );
+                 bDoSave = !bNeedRetypePassDlg || pViewShell->ExecuteRetypePassDlg( PASSHASH_XL );
+             }
+         }

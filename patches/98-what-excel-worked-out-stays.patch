@@ -1,0 +1,725 @@
+A workbook with macros, or with functions of an add-in that is not there, showed errors in place of the numbers that Excel had stored in
+it, as soon as everything was worked out anew, and at once where the formula had been filled down or fills several cells. Such a
+function can't run here, so what came with the file stays, as patch 40 does for functions that ask a server. This holds only as long as
+nothing that the cell depends on has changed. After a change the cell shows the error, as Excel does without macros, and no old number.
+A formula that never comes to such a function is worked out anew as before. The numbers also go when nobody has worked them out: a
+program that writes 0 into every formula asks for that, or is none that is known to do it. When a sheet comes, goes or moves they stay,
+unless a formula of the workbook can see which sheets there are. A copied sheet has the errors.
+
+--- a/sc/inc/formulacell.hxx
++++ b/sc/inc/formulacell.hxx
+@@ -137,6 +137,7 @@
+     bool            mbIsExtRef       : 1; // has references in ScExternalRefManager; never cleared after set
+     bool            mbSeenInPath     : 1; // For detecting cycle involving formula groups and singleton formulacells
+     bool            mbLogicalResult  : 1; // the result is TRUE or FALSE, whatever number format the cell has
++    bool            mbOnlyAnew       : 1; // is worked out anew although nothing it depends on has changed
+     bool            mbFreeFlying     : 1; // Cell is out of sheets interpreted, like in conditional format
+     // Matrix master that recomputes its range at interpret time. False on a
+     // static array master, which keeps its declared range frozen.
+@@ -238,6 +239,8 @@
+ 
+     SC_DLLPUBLIC void SetDirty( bool bDirtyFlag=true );
+     void            SetDirtyVar();
++    /// Everything is worked out anew, and not because something changed.
++    void            SetDirtyAnew();
+     // If setting entire document dirty after load, no broadcasts but still append to FormulaTree.
+     void            SetDirtyAfterLoad();
+     void ResetTableOpDirtyVar();
+--- a/sc/source/core/data/column.cxx
++++ b/sc/source/core/data/column.cxx
+@@ -2673,7 +2673,7 @@
+ {
+     void operator() (size_t /*nRow*/, ScFormulaCell* p)
+     {
+-        p->SetDirtyVar();
++        p->SetDirtyAnew();
+     }
+ };
+ 
+@@ -2697,7 +2697,10 @@
+             }
+         }
+ 
+-        p->SetDirtyVar();
++        if (mrCxt.mbOnlySheets)
++            p->SetDirtyAnew();
++        else
++            p->SetDirtyVar();
+         if (!mrDoc.IsInFormulaTree(p))
+             mrDoc.PutInFormulaTree(p);
+     }
+--- a/sc/source/core/data/formulacell.cxx
++++ b/sc/source/core/data/formulacell.cxx
+@@ -610,6 +610,7 @@
+     mbIsExtRef(false),
+     mbSeenInPath(false),
+     mbLogicalResult(false),
++    mbOnlyAnew(false),
+     mbFreeFlying(false),
+     cMatrixFlag(ScMatrixMode::NONE),
+     nSeenInIteration(0),
+@@ -644,6 +645,7 @@
+     mbIsExtRef(false),
+     mbSeenInPath(false),
+     mbLogicalResult(false),
++    mbOnlyAnew(false),
+     mbFreeFlying(false),
+     cMatrixFlag ( cMatInd ),
+     nSeenInIteration(0),
+@@ -681,6 +683,7 @@
+     mbIsExtRef(false),
+     mbSeenInPath(false),
+     mbLogicalResult(false),
++    mbOnlyAnew(false),
+     mbFreeFlying(false),
+     cMatrixFlag ( cMatInd ),
+     nSeenInIteration(0),
+@@ -735,6 +738,7 @@
+     mbIsExtRef(false),
+     mbSeenInPath(false),
+     mbLogicalResult(false),
++    mbOnlyAnew(false),
+     mbFreeFlying(false),
+     cMatrixFlag ( cMatInd ),
+     nSeenInIteration(0),
+@@ -786,6 +790,7 @@
+     mbIsExtRef(false),
+     mbSeenInPath(false),
+     mbLogicalResult(false),
++    mbOnlyAnew(false),
+     mbFreeFlying(false),
+     cMatrixFlag ( cInd ),
+     nSeenInIteration(0),
+@@ -819,6 +824,7 @@
+     mbIsExtRef(false),
+     mbSeenInPath(false),
+     mbLogicalResult(rCell.mbLogicalResult),
++    mbOnlyAnew(false),
+     mbFreeFlying(false),
+     mbDynamicArrayMaster(rCell.mbDynamicArrayMaster),
+     cMatrixFlag ( rCell.cMatrixFlag ),
+@@ -1128,7 +1134,7 @@
+     rRows = 0;
+ }
+ 
+-void ScFormulaCell::ResetDirty() { bDirty = bTableOpDirty = mbPostponedDirty = false; }
++void ScFormulaCell::ResetDirty() { bDirty = bTableOpDirty = mbPostponedDirty = mbOnlyAnew = false; }
+ void ScFormulaCell::SetNeedsListening( bool bVar ) { bNeedListening = bVar; }
+ 
+ void ScFormulaCell::SetNeedsDirty( bool bVar )
+@@ -2022,7 +2028,9 @@
+             return;
+ 
+         // CUBEVALUE and the like: without their server the value that came with the file is the best there is.
+-        if (pInterpreter->KeepsStoredResult() && aResult.GetCellResultType() != formula::svUnknown)
++        // A function that can't run here, such as a macro, keeps its value only as long as nothing it depends on changed.
++        if ((pInterpreter->KeepsStoredResult() || (mbOnlyAnew && pInterpreter->CannotRun()))
++            && aResult.GetCellResultType() != formula::svUnknown)
+         {
+             aResult.SetResultError( nOldErrCode);
+             ResetDirty();
+@@ -2664,7 +2672,8 @@
+     }
+     else
+     {
+-        bForceTrack = !bDirty;
++        // One that is only worked out anew has not told the others yet that something changed.
++        bForceTrack = !bDirty || mbOnlyAnew;
+         SetDirtyVar();
+     }
+     // Don't remove from FormulaTree to put in FormulaTrack to
+@@ -2714,7 +2723,7 @@
+     // after CopyScenario() and CopyBlockFromClip().
+     // If unconditional formula tracking is needed, set bDirty=false
+     // before calling SetDirty(), for example in CompileTokenArray().
+-    if ( !bDirty || mbPostponedDirty || !rDocument.IsInFormulaTree( this ) )
++    if ( !bDirty || mbPostponedDirty || mbOnlyAnew || !rDocument.IsInFormulaTree( this ) )
+     {
+         if( bDirtyFlag )
+             SetDirtyVar();
+@@ -2732,10 +2741,20 @@
+     rDocument.SetStreamValid(aPos.Tab(), false);
+ }
+ 
++void ScFormulaCell::SetDirtyAnew()
++{
++    // A document with too many listeners doesn't tell its cells that something changed.
++    const bool bUnchanged = (!bDirty || mbOnlyAnew) && !mbPostponedDirty
++        && rDocument.GetHardRecalcState() != ScDocument::HardRecalcState::ETERNAL;
++    SetDirtyVar();
++    mbOnlyAnew = bUnchanged;
++}
++
+ void ScFormulaCell::SetDirtyVar()
+ {
+     bDirty = true;
+     mbPostponedDirty = false;
++    mbOnlyAnew = false;
+     if (mxGroup && mxGroup->meCalcState == sc::GroupCalcRunning)
+     {
+         mxGroup->meCalcState = sc::GroupCalcEnabled;
+--- a/sc/source/core/inc/interpre.hxx
++++ b/sc/source/core/inc/interpre.hxx
+@@ -238,6 +238,9 @@
+     /// True if only a server knows the result, so that the one in the file has to stay.
+     bool KeepsStoredResult() const { return mbKeepStoredResult; }
+ 
++    /// True if the formula came to a function that can't run here: a macro, or one that nobody knows.
++    bool CannotRun() const { return mbCannotRun; }
++
+ private:
+     static ScCalcConfig& GetOrCreateGlobalConfig();
+     static ScCalcConfig *mpGlobalConfig;
+@@ -280,6 +283,7 @@
+     std::vector<std::shared_ptr<ScLambdaNames>> maKeptNames; // hold functions that hold these names: freed at the end
+     ScInterpreter* mpAsker = nullptr;           // the interpreter that runs this one for a part of its code
+     sal_uInt16 mnDepth = 0;                     // how many of these are at work
++    bool mbCannotRun = false;                   // came to a macro or an unknown function
+     bool mbKeepStoredResult = false;            // needs a server: the result that came with the file stays
+ 
+     // sort parameters
+--- a/sc/source/core/tool/interpr3.cxx
++++ b/sc/source/core/tool/interpr3.cxx
+@@ -185,6 +185,7 @@
+ 
+ void ScInterpreter::ScBadName()
+ {
++    mbCannotRun = true;
+     short nParamCount = GetByte();
+     while (nParamCount-- > 0)
+     {
+--- a/sc/source/core/tool/interpr4.cxx
++++ b/sc/source/core/tool/interpr4.cxx
+@@ -3526,6 +3526,7 @@
+ {
+ 
+ #if !HAVE_FEATURE_SCRIPTING
++    mbCannotRun = true;
+     PushNoValue();      // without DocShell no CallBasic
+     return;
+ #else
+@@ -3537,6 +3538,7 @@
+     ScDocShell* pDocSh = mrDoc.GetDocumentShell();
+     if ( !pDocSh )
+     {
++        mbCannotRun = true;
+         PushNoValue();      // without DocShell no CallBasic
+         return;
+     }
+@@ -3544,6 +3546,7 @@
+     // The macro mode is decided before the document's Basic is loaded.
+     if (!pDocSh->AdjustMacroMode())
+     {
++        mbCannotRun = true;
+         PushError( FormulaError::NoMacro );
+         return;
+     }
+@@ -3569,12 +3572,14 @@
+     SbxVariable* pVar = pRoot ? pRoot->Find(aMacro, SbxClassType::Method) : nullptr;
+     if( !pVar || pVar->GetType() == SbxVOID )
+     {
++        mbCannotRun = true;
+         PushError( FormulaError::NoMacro );
+         return;
+     }
+     SbMethod* pMethod = dynamic_cast<SbMethod*>(pVar);
+     if( !pMethod )
+     {
++        mbCannotRun = true;
+         PushError( FormulaError::NoMacro );
+         return;
+     }
+@@ -4185,6 +4190,7 @@
+     mpAsker = nullptr;
+     mnDepth = 0;
+     mbKeepStoredResult = false;
++    mbCannotRun = false;
+ }
+ 
+ void ScInterpreter::DropTokenCaches()
+--- a/sc/source/core/tool/interpr9.cxx
++++ b/sc/source/core/tool/interpr9.cxx
+@@ -168,6 +168,7 @@
+     if (rRun.meVolatileType != NOT_VOLATILE && meVolatileType == NOT_VOLATILE)
+         meVolatileType = rRun.meVolatileType;
+     mbKeepStoredResult |= rRun.mbKeepStoredResult;
++    mbCannotRun |= rRun.mbCannotRun;
+     for (auto& r : rRun.maKeptNames)
+         maKeptNames.push_back(std::move(r));
+     rRun.maKeptNames.clear();
+--- a/sc/source/filter/inc/formulabuffer.hxx
++++ b/sc/source/filter/inc/formulabuffer.hxx
+@@ -66,13 +66,18 @@
+         bool mbCachedSpill;
+         /// The result decides how many cells it fills.
+         bool mbDynamic;
++        /// What the file says that the first cell shows.
++        OUString maValueStr;
++        sal_Int32 mnValueType;
+ 
+         TokenRangeAddressItem(TokenAddressItem aTokenAndAddress, const ScRange& rRange,
+-                              bool bCachedSpill = false, bool bDynamic = false)
++                              bool bCachedSpill, bool bDynamic, OUString aValueStr, sal_Int32 nValueType)
+             : maTokenAndAddress(std::move(aTokenAndAddress))
+             , maRange(rRange)
+             , mbCachedSpill(bCachedSpill)
+             , mbDynamic(bDynamic)
++            , maValueStr(std::move(aValueStr))
++            , mnValueType(nValueType)
+         {}
+     };
+ 
+@@ -123,7 +128,8 @@
+     void setCellArrayFormula(const ScRange& rRangeAddress,
+                              const ScAddress& rTokenAddress,
+                              const OUString&,
+-                             bool bCachedSpill = false, bool bDynamic = false);
++                             bool bCachedSpill, bool bDynamic,
++                             const OUString& rValueStr, sal_Int32 nValueType);
+ 
+     void                createSharedFormulaMapEntry( const ScAddress& rAddress,
+                                                      sal_Int32 nSharedId, const OUString& rTokens );
+--- a/sc/source/filter/inc/worksheethelper.hxx
++++ b/sc/source/filter/inc/worksheethelper.hxx
+@@ -290,7 +290,7 @@
+         const ScAddress& rAddr, sal_Int32 nSharedId,
+         const OUString& rCellValue, sal_Int32 nValueType );
+ 
+-    void setCellArrayFormula(const ScRange& rRangeAddress, const ScAddress& rTokenAddress, const OUString& rTokenStr, bool bCachedSpill = false, bool bDynamic = false);
++    void setCellArrayFormula(const ScRange& rRangeAddress, const ScAddress& rTokenAddress, const OUString& rTokenStr, bool bCachedSpill, bool bDynamic, const OUString& rValueStr, sal_Int32 nValueType);
+ 
+     void createSharedFormulaMapEntry(
+         const ScAddress& rAddress,
+--- a/sc/source/filter/oox/formulabuffer.cxx
++++ b/sc/source/filter/oox/formulabuffer.cxx
+@@ -17,6 +17,8 @@
+ #include <tokenarray.hxx>
+ #include <sharedformulagroups.hxx>
+ #include <externalrefmgr.hxx>
++#include <scmatrix.hxx>
++#include <cellvalue.hxx>
+ #include <tokenstringcontext.hxx>
+ #include <o3tl/safeint.hxx>
+ #include <oox/token/tokens.hxx>
+@@ -101,6 +103,12 @@
+     sc::TokenStringContext maCxt;
+ };
+ 
++/// Without its macro what came with the file is the best there is.
++bool cannotRun( const ScTokenArray& rCode )
++{
++    return rCode.HasOpCode(ocMacro) || rCode.HasOpCode(ocBad);
++}
++
+ void applySharedFormulas(
+     ScDocumentImport& rDoc,
+     std::vector<FormulaBuffer::SharedFormulaEntry>& rSharedFormulas,
+@@ -170,6 +178,8 @@
+                 continue;
+             }
+ 
++            const bool bCannotRun = cannotRun(*pArray);
++
+             // Set cached formula results. For now, we only use boolean,
+             // numeric and string-formula results. Find out how to utilize
+             // cached results of other types.
+@@ -186,6 +196,11 @@
+                     {
+                         pCell->SetResultDouble(rDesc.maCellValue == "1" ? 1.0 : 0.0);
+                         pCell->SetLogicalResult();
++                        if (bCannotRun)
++                        {
++                            pCell->ResetDirty();
++                            pCell->SetChanged(false);
++                        }
+                     }
+                     else
+                     {
+@@ -203,6 +218,11 @@
+                             bHasCalculatedFormulaCells = true;
+                         }
+                         pCell->SetResultDouble(fVal);
++                        if (bCannotRun)
++                        {
++                            pCell->ResetDirty();
++                            pCell->SetChanged(false);
++                        }
+                         /* TODO: is it on purpose that we never reset dirty here
+                          * and thus recalculate anyway if cell was dirty? Or is it
+                          * never dirty and therefore set dirty below otherwise? This
+@@ -292,6 +312,53 @@
+     }
+ }
+ 
++/// What the file says that the cells of an array formula show, or nothing if it doesn't say it.
++ScMatrixRef getStoredMatrix( ScDocument& rDoc, const FormulaBuffer::TokenRangeAddressItem& rItem )
++{
++    const ScRange& rRange = rItem.maRange;
++    const SCSIZE nCols = rRange.aEnd.Col() - rRange.aStart.Col() + 1;
++    const SCSIZE nRows = rRange.aEnd.Row() - rRange.aStart.Row() + 1;
++    if (rItem.mbCachedSpill || rItem.maValueStr.isEmpty() || nRows > 100000 / nCols)
++        return nullptr;
++
++    ScMatrixRef pMat(new ScMatrix(nCols, nRows, 0.0));
++    for (SCSIZE nCol = 0; nCol < nCols; ++nCol)
++    {
++        for (SCSIZE nRow = 0; nRow < nRows; ++nRow)
++        {
++            ScRefCellValue aCell(rDoc, ScAddress(rRange.aStart.Col() + nCol, rRange.aStart.Row() + nRow, rRange.aStart.Tab()));
++            if (aCell.getType() == CELLTYPE_VALUE)
++                pMat->PutDouble(aCell.getDouble(), nCol, nRow);
++            else if (aCell.isEmpty())
++                pMat->PutEmpty(nCol, nRow);
++            else if (aCell.getType() == CELLTYPE_FORMULA)
++            {
++                // An error is one, anything else is another formula in a damaged file.
++                const formula::FormulaToken* pToken = aCell.getFormula()->GetCode()->FirstToken();
++                if (!pToken || pToken->GetType() != formula::svError)
++                    return nullptr;
++                pMat->PutError(static_cast<const formula::FormulaErrorToken*>(pToken)->GetError(), nCol, nRow);
++            }
++            else
++                pMat->PutString(rDoc.GetSharedStringPool().intern(aCell.getString(rDoc)), nCol, nRow);
++        }
++    }
++
++    // The first cell has no value of its own yet.
++    switch (rItem.mnValueType)
++    {
++        case XML_n:
++        case XML_b:
++            pMat->PutDouble(rItem.maValueStr.toDouble(), 0, 0);
++            return pMat;
++        case XML_str:
++            pMat->PutString(rDoc.GetSharedStringPool().intern(rItem.maValueStr), 0, 0);
++            return pMat;
++        default:
++            return nullptr;
++    }
++}
++
+ void applyArrayFormulas(
+     ScDocumentImport& rDoc,
+     const Sequence<ExternalLinkInfo>& rExternalLinks,
+@@ -306,9 +373,30 @@
+         std::unique_ptr<ScTokenArray> pArray(aComp.CompileString(rAddressItem.maTokenAndAddress.maTokenStr));
+         if (pArray)
+         {
++            ScMatrixRef pStored;
++            if (cannotRun(*pArray))
++                pStored = getStoredMatrix(rDoc.getDoc(), rAddressItem);
++
+             rDoc.setMatrixCells(rAddressItem.maRange, *pArray,
+                                 formula::FormulaGrammar::GRAM_OOXML,
+                                 rAddressItem.mbCachedSpill, rAddressItem.mbDynamic);
++
++            ScFormulaCell* pCell = pStored ? rDoc.getDoc().GetFormulaCell(rAddressItem.maRange.aStart) : nullptr;
++            if (pCell)
++            {
++                SCSIZE nCols, nRows;
++                pStored->GetDimensions(nCols, nRows);
++                formula::FormulaConstTokenRef xFirst;
++                if (rAddressItem.mnValueType == XML_str)
++                    xFirst = new formula::FormulaStringToken(rDoc.getDoc().GetSharedStringPool().intern(rAddressItem.maValueStr));
++                else
++                    xFirst = new formula::FormulaDoubleToken(rAddressItem.maValueStr.toDouble());
++                pCell->SetResultMatrix(nCols, nRows, pStored, xFirst.get());
++                if (rAddressItem.mnValueType == XML_b)
++                    pCell->SetLogicalResult();
++                pCell->ResetDirty();
++                pCell->SetChanged(false);
++            }
+         }
+     }
+ }
+@@ -539,12 +627,12 @@
+     maSharedFormulaIds[rAddress.Tab()].emplace_back(rAddress, nSharedId, rCellValue, nValueType);
+ }
+ 
+-void FormulaBuffer::setCellArrayFormula( const ScRange& rRangeAddress, const ScAddress& rTokenAddress, const OUString& rTokenStr, bool bCachedSpill, bool bDynamic)
++void FormulaBuffer::setCellArrayFormula( const ScRange& rRangeAddress, const ScAddress& rTokenAddress, const OUString& rTokenStr, bool bCachedSpill, bool bDynamic, const OUString& rValueStr, sal_Int32 nValueType)
+ {
+ 
+     TokenAddressItem tokenPair( rTokenStr, rTokenAddress );
+     assert( rRangeAddress.aStart.Tab() >= 0 && o3tl::make_unsigned(rRangeAddress.aStart.Tab()) < maCellArrayFormulas.size() );
+-    maCellArrayFormulas[rRangeAddress.aStart.Tab()].emplace_back(tokenPair, rRangeAddress, bCachedSpill, bDynamic);
++    maCellArrayFormulas[rRangeAddress.aStart.Tab()].emplace_back(tokenPair, rRangeAddress, bCachedSpill, bDynamic, rValueStr, nValueType);
+ }
+ 
+ void FormulaBuffer::setCellFormulaValue(
+--- a/sc/source/filter/oox/sheetdatacontext.cxx
++++ b/sc/source/filter/oox/sheetdatacontext.cxx
+@@ -182,7 +182,7 @@
+                     = maCellData.mnCellType == XML_e
+                       && mbCellMetadata
+                       && maCellValue == u"#VALUE!";
+-                setCellArrayFormula(maFmlaData.maFormulaRef, maCellData.maCellAddr, maFormulaStr, bCachedSpill, mbCellMetadata);
++                setCellArrayFormula(maFmlaData.maFormulaRef, maCellData.maCellAddr, maFormulaStr, bCachedSpill, mbCellMetadata, maCellValue, maCellData.mnCellType);
+             }
+             // set cell formatting, but do not set result as cell value
+             mrSheetData.setBlankCell( maCellData );
+--- a/sc/source/filter/oox/worksheethelper.cxx
++++ b/sc/source/filter/oox/worksheethelper.cxx
+@@ -1683,9 +1683,9 @@
+     getFormulaBuffer().setCellFormula(rAddr, nSharedId, rCellValue, nValueType);
+ }
+ 
+-void WorksheetHelper::setCellArrayFormula(const ScRange& rRangeAddress, const ScAddress& rTokenAddress, const OUString& rTokenStr, bool bCachedSpill, bool bDynamic)
++void WorksheetHelper::setCellArrayFormula(const ScRange& rRangeAddress, const ScAddress& rTokenAddress, const OUString& rTokenStr, bool bCachedSpill, bool bDynamic, const OUString& rValueStr, sal_Int32 nValueType)
+ {
+-    getFormulaBuffer().setCellArrayFormula(rRangeAddress,  rTokenAddress, rTokenStr, bCachedSpill, bDynamic);
++    getFormulaBuffer().setCellArrayFormula(rRangeAddress,  rTokenAddress, rTokenStr, bCachedSpill, bDynamic, rValueStr, nValueType);
+ }
+ 
+ void WorksheetHelper::createSharedFormulaMapEntry(
+--- a/sc/source/filter/oox/workbookfragment.cxx
++++ b/sc/source/filter/oox/workbookfragment.cxx
+@@ -649,6 +649,7 @@
+     ScRecalcOptions nRecalcMode =
+         static_cast<ScRecalcOptions>(officecfg::Office::Calc::Formula::Load::OOXMLRecalcMode::get());
+     bool bHardRecalc = false;
++    bool bNoResults = false;
+     if (nRecalcMode == RECALC_ASK)
+     {
+         if (rDoc.IsUserInteractionEnabled())
+@@ -687,16 +688,18 @@
+         // formula cells at all, in which case recalculation is almost a no-op)
+         // in a non-known-good-generator document.
+         bHardRecalc = true;
++        bNoResults = true;
+     }
+     else if (getWorkbookSettings().isFullCalcOnLoad())
+     {
+         // The writer of the file did not calculate it, or not all of it, and
+         // asks for that here. Excel does so too.
+         bHardRecalc = true;
++        bNoResults = true;
+     }
+ 
+     if (bHardRecalc)
+-        rDocSh.DoHardRecalc();
++        rDocSh.DoHardRecalc(bNoResults);
+     else
+     {
+         getDocImport().broadcastRecalcAfterImport();
+--- a/sc/inc/refupdatecontext.hxx
++++ b/sc/inc/refupdatecontext.hxx
+@@ -183,8 +183,19 @@
+      */
+     bool mbClearTabDeletedFlag;
+ 
++    /**
++     * When true, a sheet came, went or moved, and no cell of the others
++     * changed. A formula that can't run here keeps its result then, unless
++     * a formula of the document can see which sheets there are. When a sheet
++     * goes or moves, ask seesSheets() before it as well.
++     */
++    bool mbOnlySheets;
++
+     SetFormulaDirtyContext();
+ };
++
++/// Whether a formula of the document can have another result because a sheet came, went or moved.
++bool seesSheets( ScDocument& rDoc );
+ }
+ 
+ /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/sc/source/core/data/refupdatecontext.cxx
++++ b/sc/source/core/data/refupdatecontext.cxx
+@@ -133,7 +133,7 @@
+ }
+ 
+ SetFormulaDirtyContext::SetFormulaDirtyContext() :
+-    mnTabDeletedStart(-1), mnTabDeletedEnd(-1), mbClearTabDeletedFlag(false) {}
++    mnTabDeletedStart(-1), mnTabDeletedEnd(-1), mbClearTabDeletedFlag(false), mbOnlySheets(false) {}
+ 
+ }
+ 
+--- a/sc/source/core/data/document.cxx
++++ b/sc/source/core/data/document.cxx
+@@ -571,6 +571,7 @@
+     if (bValid)
+     {
+         sc::SetFormulaDirtyContext aCxt;
++        aCxt.mbOnlySheets = true;
+         aCxt.mbClearTabDeletedFlag = bUndoDeleteTab;
+         aCxt.mnTabDeletedStart = nPos;
+         aCxt.mnTabDeletedEnd = nPos;
+@@ -663,6 +664,7 @@
+     if (bValid)
+     {
+         sc::SetFormulaDirtyContext aCxt;
++        aCxt.mbOnlySheets = true;
+         SetAllFormulasDirty(aCxt);
+     }
+ 
+@@ -679,6 +681,8 @@
+         {
+             sc::AutoCalcSwitch aACSwitch(*this, false);
+             sc::RefUpdateDeleteTabContext aCxt( *this, nTab, 1);
++            // A range over several sheets shrinks when one of them goes, and can be on a single one afterwards.
++            const bool bOnlySheets = !bInsertingFromOtherDoc && !sc::seesSheets(*this);
+             sc::DelayDeletingBroadcasters delayDeletingBroadcasters(*this);
+ 
+             ScRange aRange( 0, 0, nTab, MaxCol(), MaxRow(), nTab );
+@@ -773,6 +777,7 @@
+                 StartAllListeners();
+ 
+                 sc::SetFormulaDirtyContext aFormulaDirtyCxt;
++                aFormulaDirtyCxt.mbOnlySheets = bOnlySheets;
+                 SetAllFormulasDirty(aFormulaDirtyCxt);
+             }
+ 
+@@ -799,6 +804,7 @@
+         {
+             sc::AutoCalcSwitch aACSwitch(*this, false);
+             sc::RefUpdateDeleteTabContext aCxt( *this, nTab, nSheets);
++            const bool bOnlySheets = !bInsertingFromOtherDoc && !sc::seesSheets(*this);
+             sc::DelayDeletingBroadcasters delayDeletingBroadcasters(*this);
+ 
+             for (SCTAB aTab = 0; aTab < nSheets; ++aTab)
+@@ -867,6 +873,7 @@
+                 StartAllListeners();
+ 
+                 sc::SetFormulaDirtyContext aFormulaDirtyCxt;
++                aFormulaDirtyCxt.mbOnlySheets = bOnlySheets;
+                 SetAllFormulasDirty(aFormulaDirtyCxt);
+             }
+ 
+@@ -3961,8 +3968,62 @@
+     SetAutoCalc(bOldAutoCalc);
+ }
+ 
+-void ScDocument::SetAllFormulasDirty( const sc::SetFormulaDirtyContext& rCxt )
++bool sc::seesSheets( ScDocument& rDoc )
+ {
++    auto aSees = [&rDoc]( const formula::FormulaToken* pToken, const ScAddress& rPos )
++    {
++        switch (pToken->GetOpCode())
++        {
++            case ocSheet:
++            case ocSheets:
++            case ocCell:
++            case ocInfo:
++            case ocIndirect:
++            case ocNoName:
++                return true;
++            default:
++                break;
++        }
++        switch (pToken->GetType())
++        {
++            case formula::svSingleRef:
++                return static_cast<const ScSingleRefToken*>(pToken)->GetSingleRef().IsTabDeleted();
++            case formula::svDoubleRef:
++            {
++                const ScComplexRefData& rRef = static_cast<const ScDoubleRefToken*>(pToken)->GetDoubleRef();
++                return rRef.Ref1.IsTabDeleted() || rRef.Ref2.IsTabDeleted()
++                    || rRef.Ref1.toAbs(rDoc, rPos).Tab() != rRef.Ref2.toAbs(rDoc, rPos).Tab();
++            }
++            default:
++                return false;
++        }
++    };
++
++    ScCellIterator aIter( rDoc, ScRange( 0, 0, 0, rDoc.MaxCol(), rDoc.MaxRow(), rDoc.GetTableCount() - 1 ) );
++    for (bool bHas = aIter.first(); bHas; bHas = aIter.next())
++    {
++        if (aIter.getType() != CELLTYPE_FORMULA)
++            continue;
++        ScFormulaCell* pCell = aIter.getFormulaCell();
++        if (pCell->IsShared() && !pCell->IsSharedTop())
++            continue;
++        const ScTokenArray& rCode = *pCell->GetCode();
++        for (const formula::FormulaToken* p : rCode.Tokens())
++            if (aSees(p, pCell->aPos))
++                return true;
++        // The names stand here with what they mean.
++        for (const formula::FormulaToken* p : rCode.RPNTokens())
++            if (aSees(p, pCell->aPos))
++                return true;
++    }
++    return false;
++}
++
++void ScDocument::SetAllFormulasDirty( const sc::SetFormulaDirtyContext& rContext )
++{
++    sc::SetFormulaDirtyContext rCxt( rContext );
++    rCxt.mbOnlySheets = rCxt.mbOnlySheets && !sc::seesSheets( *this );
++
+     bool bOldAutoCalc = GetAutoCalc();
+     bAutoCalc = false;      // no multiple calculations
+     {   // scope for bulk broadcast
+--- a/sc/source/core/data/documen2.cxx
++++ b/sc/source/core/data/documen2.cxx
+@@ -794,6 +794,8 @@
+             // TODO: combine with UpdateReference!
+ 
+             sc::RefUpdateMoveTabContext aCxt( *this, nOldPos, nNewPos);
++            // A range over several sheets can hold others after the move, or be on a single one.
++            const bool bOnlySheets = !sc::seesSheets(*this);
+ 
+             SCTAB nDz = nNewPos - nOldPos;
+             ScRange aSourceRange( 0,0,nOldPos, MaxCol(),MaxRow(),nOldPos );
+@@ -831,6 +833,7 @@
+             StartAllListeners();
+ 
+             sc::SetFormulaDirtyContext aFormulaDirtyCxt;
++            aFormulaDirtyCxt.mbOnlySheets = bOnlySheets;
+             SetAllFormulasDirty(aFormulaDirtyCxt);
+ 
+             if (mpDrawLayer)
+--- a/sc/source/core/data/TableContentCopier.cxx
++++ b/sc/source/core/data/TableContentCopier.cxx
+@@ -59,6 +59,7 @@
+     mpTargetTab->UpdateReference(aRefContext);
+ 
+     sc::SetFormulaDirtyContext aFormulaDirtyCxt;
++    aFormulaDirtyCxt.mbOnlySheets = !pOnlyMarked;
+     mrDoc.SetAllFormulasDirty(aFormulaDirtyCxt);
+ 
+     if (mrDoc.mpDrawLayer) //  Skip cloning Note caption object
+--- a/sc/source/ui/inc/docsh.hxx
++++ b/sc/source/ui/inc/docsh.hxx
+@@ -292,7 +292,8 @@
+     bool            MoveTable( SCTAB nSrcTab, SCTAB nDestTab, bool bCopy, bool bRecord );
+ 
+     SC_DLLPUBLIC void DoRecalc( bool bApi );
+-    SC_DLLPUBLIC void DoHardRecalc();
++    /// @param bNoResults  nobody has worked out what the cells hold
++    SC_DLLPUBLIC void DoHardRecalc( bool bNoResults = false );
+     /// Whether all formulas were calculated here, so that nothing is left of the results that the file had stored.
+     bool            IsCalculatedAnew() const { return m_bCalculatedAnew; }
+ 
+--- a/sc/source/ui/docshell/docsh4.cxx
++++ b/sc/source/ui/docshell/docsh4.cxx
+@@ -90,6 +90,7 @@
+ #include <scmod.hxx>
+ #include <chgviset.hxx>
+ #include <reffact.hxx>
++#include <refupdatecontext.hxx>
+ #include <chartlis.hxx>
+ #include <chartpos.hxx>
+ #include <tablink.hxx>
+@@ -1865,7 +1866,7 @@
+         PostDataChanged();
+ }
+ 
+-void ScDocShell::DoHardRecalc()
++void ScDocShell::DoHardRecalc( bool bNoResults )
+ {
+     if (m_pDocument->IsInDocShellRecalc())
+     {
+@@ -1881,6 +1882,12 @@
+         ScTabView::UpdateInputLine();     // InputEnterHandler
+         pSh->UpdateInputHandler();
+     }
++    if (bNoResults)
++    {
++        // Nothing of what the cells hold may stay where a function can't run.
++        sc::SetFormulaDirtyContext aCxt;
++        m_pDocument->SetAllFormulasDirty(aCxt);
++    }
+     m_pDocument->CalcAll();
+     m_bCalculatedAnew = m_pDocument->GetCodeCount() > 0;
+     GetDocFunc().DetectiveRefresh();    // creates own Undo

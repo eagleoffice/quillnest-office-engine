@@ -1,0 +1,345 @@
+Numbers and words that a chart in a workbook holds itself were written as a formula, such as "1","2","3" or label 0, which Excel can't
+read and may take for damage. They are now written the way Excel writes them, as c:numLit, c:strLit and c:v. The numbers 1, 2, 3 that
+the import makes up for a chart without names of its own stay out of the file. A file that has such a formula from LibreOffice shows
+the numbers beside it. In a chart's own numbers a point that is missing keeps its place.
+A chart of a single cell whose column has a name of its own, or none, keeps its cell and shows the name.
+
+The size of a growing or shrinking effect in a presentation, and the shares of a change of colour, were written with a fraction, where
+only whole numbers are allowed.
+
+--- a/oox/source/export/chartexport.cxx
++++ b/oox/source/export/chartexport.cxx
+@@ -943,6 +943,26 @@
+     return Sequence< Sequence< OUString>>(0);
+ }
+ 
++/** Quillnest: whether these are texts or numbers that the chart holds itself. Written as a formula, such as "1","2" or
++    label 0, they are none that Excel can read. In DOCX and PPTX such names point into the chart's own table. */
++static bool lcl_isOwnData( const OUString& rRange, bool bWorkbook, const uno::Reference< css::frame::XModel >& rxModel )
++{
++    if( !bWorkbook )
++        return false;
++    const uno::Reference< chart2::XChartDocument > xChartDoc( rxModel, uno::UNO_QUERY );
++    return ( xChartDoc.is() && xChartDoc->hasInternalDataProvider() )
++        || rRange.isEmpty() || rRange[0] == '"' || rRange[0] == '-' || ( rRange[0] >= '0' && rRange[0] <= '9' );
++}
++
++/** Quillnest: 1, 2, 3 and so on is what a chart without names shows anyway. The import makes them up. */
++static bool lcl_isCounting( const std::vector< OUString >& rTexts )
++{
++    for( size_t i = 0; i < rTexts.size(); ++i )
++        if( rTexts[i] != OUString::number( i + 1 ) )
++            return false;
++    return true;
++}
++
+ OUString ChartExport::parseFormula( const OUString& rRange )
+ {
+     OUString aResult;
+@@ -4509,9 +4529,21 @@
+     if (bIsChartex) {
+         lcl_writeChartexString(pFS, aLabelString);
+     } else {
+-        pFS->startElement(FSNS(XML_c, XML_tx));
+-
+         OUString aCellRange =  xValueSeq->getSourceRangeRepresentation();
++        const bool bOwn = lcl_isOwnData( aCellRange, GetDocumentType() == DOCUMENT_XLSX, getModel() );
++        // Quillnest: the import makes this name up for a series without one, and Excel does so in its own language
++        if( bOwn && aLabelString == "Series" + OUString::number( mnSeriesCount ) )
++            return;
++
++        pFS->startElement(FSNS(XML_c, XML_tx));
++        if( bOwn )
++        {
++            pFS->startElement(FSNS(XML_c, XML_v));
++            pFS->writeEscaped( aLabelString );
++            pFS->endElement( FSNS( XML_c, XML_v ) );
++            pFS->endElement( FSNS( XML_c, XML_tx ) );
++            return;
++        }
+         aCellRange = parseFormula( aCellRange );
+         pFS->startElement(FSNS(XML_c, XML_strRef));
+ 
+@@ -4535,11 +4567,21 @@
+ void ChartExport::exportSeriesCategory( const Reference< chart2::data::XDataSequence > & xValueSeq, sal_Int32 nValueType )
+ {
+     FSHelperPtr pFS = GetFS();
+-    pFS->startElement(FSNS(XML_c, nValueType));
+ 
+     OUString aCellRange = xValueSeq.is() ? xValueSeq->getSourceRangeRepresentation() : OUString();
+-    const Sequence< Sequence< OUString >> aFinalSplitSource = (nValueType == XML_cat) ? getSplitCategoriesList(aCellRange) : Sequence< Sequence< OUString>>(0);
+-    aCellRange = parseFormula( aCellRange );
++    const bool bOwn = lcl_isOwnData( aCellRange, GetDocumentType() == DOCUMENT_XLSX, getModel() );
++    if( bOwn )
++    {
++        std::vector<OUString> aTexts;
++        lcl_fillCategoriesIntoStringVector(xValueSeq, aTexts);
++        if( lcl_isCounting(aTexts) )
++            return;
++    }
++
++    pFS->startElement(FSNS(XML_c, nValueType));
++    const Sequence< Sequence< OUString >> aFinalSplitSource = (nValueType == XML_cat && !bOwn) ? getSplitCategoriesList(aCellRange) : Sequence< Sequence< OUString>>(0);
++    if( !bOwn )
++        aCellRange = parseFormula( aCellRange );
+ 
+     if(aFinalSplitSource.getLength() > 1)
+     {
+@@ -4594,13 +4636,18 @@
+                 bWriteDateCategories = false;
+         }
+ 
+-        pFS->startElement(FSNS(XML_c, bWriteDateCategories ? XML_numRef : XML_strRef));
++        if (bOwn)
++            pFS->startElement(FSNS(XML_c, bWriteDateCategories ? XML_numLit : XML_strLit));
++        else
++        {
++            pFS->startElement(FSNS(XML_c, bWriteDateCategories ? XML_numRef : XML_strRef));
+ 
+-        pFS->startElement(FSNS(XML_c, XML_f));
+-        pFS->writeEscaped(aCellRange);
+-        pFS->endElement(FSNS(XML_c, XML_f));
++            pFS->startElement(FSNS(XML_c, XML_f));
++            pFS->writeEscaped(aCellRange);
++            pFS->endElement(FSNS(XML_c, XML_f));
+ 
+-        pFS->startElement(FSNS(XML_c, bWriteDateCategories ? XML_numCache : XML_strCache));
++            pFS->startElement(FSNS(XML_c, bWriteDateCategories ? XML_numCache : XML_strCache));
++        }
+         if (bWriteDateCategories)
+         {
+             pFS->startElement(FSNS(XML_c, XML_formatCode));
+@@ -4630,6 +4677,8 @@
+             pFS->singleElement(FSNS(XML_c, XML_ptCount), XML_val, OString::number(ptCount));
+             for (sal_Int32 i = 0; i < ptCount; i++)
+             {
++                if (bOwn && aCategories[i].isEmpty())
++                    continue;
+                 pFS->startElement(FSNS(XML_c, XML_pt), XML_idx, OString::number(i));
+                 pFS->startElement(FSNS(XML_c, XML_v));
+                 pFS->writeEscaped(aCategories[i]);
+@@ -4638,8 +4687,13 @@
+             }
+         }
+ 
+-        pFS->endElement(FSNS(XML_c, bWriteDateCategories ? XML_numCache : XML_strCache));
+-        pFS->endElement(FSNS(XML_c, bWriteDateCategories ? XML_numRef : XML_strRef));
++        if (bOwn)
++            pFS->endElement(FSNS(XML_c, bWriteDateCategories ? XML_numLit : XML_strLit));
++        else
++        {
++            pFS->endElement(FSNS(XML_c, bWriteDateCategories ? XML_numCache : XML_strCache));
++            pFS->endElement(FSNS(XML_c, bWriteDateCategories ? XML_numRef : XML_strRef));
++        }
+     }
+ 
+     pFS->endElement( FSNS( XML_c, nValueType ) );
+@@ -4651,17 +4705,21 @@
+     pFS->startElement(FSNS(XML_c, nValueType));
+ 
+     OUString aCellRange = xValueSeq.is() ? xValueSeq->getSourceRangeRepresentation() : OUString();
+-    aCellRange = parseFormula( aCellRange );
+-    // TODO: need to handle XML_multiLvlStrRef according to aCellRange
+-    pFS->startElement(FSNS(XML_c, XML_numRef));
+-
+-    pFS->startElement(FSNS(XML_c, XML_f));
+-    pFS->writeEscaped( aCellRange );
+-    pFS->endElement( FSNS( XML_c, XML_f ) );
++    const bool bOwn = lcl_isOwnData( aCellRange, GetDocumentType() == DOCUMENT_XLSX, getModel() );
++    if( !bOwn )
++    {
++        aCellRange = parseFormula( aCellRange );
++        // TODO: need to handle XML_multiLvlStrRef according to aCellRange
++        pFS->startElement(FSNS(XML_c, XML_numRef));
++
++        pFS->startElement(FSNS(XML_c, XML_f));
++        pFS->writeEscaped( aCellRange );
++        pFS->endElement( FSNS( XML_c, XML_f ) );
++    }
+ 
+     ::std::vector< double > aValues = lcl_getAllValuesFromSequence( xValueSeq );
+     sal_Int32 ptCount = aValues.size();
+-    pFS->startElement(FSNS(XML_c, XML_numCache));
++    pFS->startElement(FSNS(XML_c, bOwn ? XML_numLit : XML_numCache));
+     pFS->startElement(FSNS(XML_c, XML_formatCode));
+     OUString sNumberFormatString(u"General"_ustr);
+     const sal_Int32 nKey = xValueSeq.is() ? xValueSeq->getNumberFormatKeyByIndex(-1) : 0;
+@@ -4683,8 +4741,9 @@
+         }
+     }
+ 
+-    pFS->endElement( FSNS( XML_c, XML_numCache ) );
+-    pFS->endElement( FSNS( XML_c, XML_numRef ) );
++    pFS->endElement( FSNS( XML_c, bOwn ? XML_numLit : XML_numCache ) );
++    if( !bOwn )
++        pFS->endElement( FSNS( XML_c, XML_numRef ) );
+     pFS->endElement( FSNS( XML_c, nValueType ) );
+ }
+ 
+--- a/oox/source/drawingml/shape.cxx
++++ b/oox/source/drawingml/shape.cxx
+@@ -17,6 +17,7 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#include <algorithm>
+ #include <config_wasm_strip.h>
+ 
+ #include <oox/drawingml/shape.hxx>
+@@ -2732,8 +2733,11 @@
+                     {
+                         Reference< chart2::data::XDataReceiver > xDataRec( xChartDoc, UNO_QUERY );
+                         Reference< chart2::data::XDataSource > xData = xDataRec->getUsedData();
+-                        if( !xData->getDataSequences().hasElements() || !xData->getDataSequences()[0]->getValues().is() ||
+-                                !xData->getDataSequences()[0]->getValues()->getData().hasElements() )
++                        // Quillnest: any sequence with data will do. One name of its own for a single
++                        // column counts as a label and has none, and the chart lost its cells for it.
++                        const uno::Sequence< Reference< chart2::data::XLabeledDataSequence > > aSequences = xData->getDataSequences();
++                        if( std::none_of( aSequences.begin(), aSequences.end(), []( const auto& xSequence )
++                                { return xSequence->getValues().is() && xSequence->getValues()->getData().hasElements(); } ) )
+                         {
+                             rFilter.useInternalChartDataTable( true );
+                             rFilter.getChartConverter()->convertFromModel( rFilter, aModel, xChartDoc, xExternalPage, mxShape->getPosition(), mxShape->getSize() );
+--- a/sc/source/filter/oox/excelchartconverter.cxx
++++ b/sc/source/filter/oox/excelchartconverter.cxx
+@@ -19,6 +19,9 @@
+ 
+ #include <excelchartconverter.hxx>
+ 
++#include <algorithm>
++#include <limits>
++
+ #include <com/sun/star/lang/XMultiServiceFactory.hpp>
+ #include <com/sun/star/chart2/XChartDocument.hpp>
+ #include <com/sun/star/chart2/data/XDataProvider.hpp>
+@@ -94,15 +97,18 @@
+     return aParts.size() == 1 ? aFormula.makeStringAndClear() : "(" + aFormula + ")";
+ }
+ 
+-/** The name, and behind it the numbers or texts that the file keeps for it. A point without one keeps its place. */
+-ApiTokenSequence lclAddValues( const ApiToken& rName, const DataSequenceModel& rDataSeq, const ApiOpCodes& rOpCodes )
+-{
+-    std::vector< ApiToken > aTokens{ rName };
+-    // a formula of the engine holds no more than 8192 tokens
+-    if( !rDataSeq.maData.empty() && rDataSeq.mnPointCount > rDataSeq.maData.rbegin()->first && rDataSeq.mnPointCount <= 8000 )
++/** The numbers or texts that the file keeps for a name, behind it, or those that the chart holds itself. A point without
++    one keeps its place. Empty when there are none, or more than a formula of the engine can hold, which are 8192 tokens. */
++ApiTokenSequence lclGetValues( const DataSequenceModel& rDataSeq, const ApiOpCodes& rOpCodes, const ApiToken* pName = nullptr )
++{
++    std::vector< ApiToken > aTokens;
++    if( pName )
++        aTokens.push_back( *pName );
++    const sal_Int32 nPoints = rDataSeq.maData.empty() ? 0 : std::max( rDataSeq.mnPointCount, rDataSeq.maData.rbegin()->first + 1 );
++    if( nPoints <= 8000 )
+     {
+-        const bool bTexts = rDataSeq.maData.begin()->second.has< OUString >();
+-        for( sal_Int32 nPoint = 0; nPoint < rDataSeq.mnPointCount; ++nPoint )
++        const bool bTexts = nPoints > 0 && rDataSeq.maData.begin()->second.has< OUString >();
++        for( sal_Int32 nPoint = 0; nPoint < nPoints; ++nPoint )
+         {
+             const auto aIt = rDataSeq.maData.find( nPoint );
+             if( aIt != rDataSeq.maData.end() )
+@@ -114,6 +120,14 @@
+     return comphelper::containerToSequence( aTokens );
+ }
+ 
++/** Whether the formula of a chart is a number, a text or a word that nobody knows. LibreOffice writes such for what a
++    chart holds itself. */
++bool lclIsNoReference( const ApiTokenSequence& rTokens, const ApiOpCodes& rOpCodes )
++{
++    return !rTokens.hasElements() || rTokens[0].OpCode == rOpCodes.OPCODE_BAD
++        || ( rTokens[0].OpCode == rOpCodes.OPCODE_PUSH && ( rTokens[0].Data.has< double >() || rTokens[0].Data.has< OUString >() ) );
++}
++
+ } // namespace
+ 
+ ExcelChartConverter::ExcelChartConverter( const WorkbookHelper& rHelper ) :
+@@ -164,7 +178,9 @@
+         // cells. Then the chart shows what Excel kept in the file and keeps the
+         // name. The provider leaves the values out when the name has cells.
+         if (aTokens.getLength() == 1 && aTokens[0].OpCode == rParser.getOpCodes().OPCODE_NAME)
+-            aTokens = lclAddValues(aTokens[0], rDataSeq, rParser.getOpCodes());
++            aTokens = lclGetValues(rDataSeq, rParser.getOpCodes(), &aTokens[0]);
++        else if (!rDataSeq.maData.empty() && lclIsNoReference(aTokens, rParser.getOpCodes()))
++            aTokens = lclGetValues(rDataSeq, rParser.getOpCodes());
+ 
+         try
+         {
+@@ -181,22 +197,10 @@
+         // Quillnest: texts and numbers that the chart holds itself (c:strLit,
+         // c:numLit) go to the data provider as tokens. It takes no arrays, so
+         // the names of the categories were lost.
+-        const ApiOpCodes& rOpCodes = getFormulaParser().getOpCodes();
+-        std::vector<ApiToken> aLiterals;
+-        for (const auto& rEntry : rDataSeq.maData)
+-        {
+-            OUString aText;
+-            double fValue = 0.0;
+-            if (!(rEntry.second >>= aText) && !(rEntry.second >>= fValue))
+-                continue;
+-            if (!aLiterals.empty())
+-                aLiterals.emplace_back(rOpCodes.OPCODE_SEP, Any());
+-            aLiterals.emplace_back(rOpCodes.OPCODE_PUSH, rEntry.second);
+-        }
+-        if (!aLiterals.empty()) try
++        const ApiTokenSequence aLiterals = lclGetValues(rDataSeq, getFormulaParser().getOpCodes());
++        if (aLiterals.hasElements()) try
+         {
+-            xDataSeq = xSheetProvider->createDataSequenceByFormulaTokens(
+-                ApiTokenSequence(aLiterals.data(), aLiterals.size()));
++            xDataSeq = xSheetProvider->createDataSequenceByFormulaTokens(aLiterals);
+         }
+         catch (Exception&)
+         {
+--- a/sc/source/ui/unoobj/chart2uno.cxx
++++ b/sc/source/ui/unoobj/chart2uno.cxx
+@@ -845,7 +845,10 @@
+     {
+         ScCompiler aCompiler(*mpDoc, ScAddress(0,0,0), meGrammar);
+         OUString aStr;
+-        aCompiler.CreateStringFromToken(aStr, rToken.get());
++        if (rToken->GetType() == svDouble && std::isnan(static_cast<const FormulaDoubleToken*>(rToken.get())->GetDouble()))
++            aStr = "\"\""; // Quillnest: a point without a number
++        else
++            aCompiler.CreateStringFromToken(aStr, rToken.get());
+         if (mbFirst)
+             mbFirst = false;
+         else
+@@ -2671,9 +2674,9 @@
+             nDataCount += FillCacheFromExternalRef(rxToken);
+         }
+         // Quillnest: a chart's own texts and numbers. One text alone is a label
+-        // and stays with getTextualData().
++        // and stays with getTextualData(), unless it names the only column.
+         else if (rxToken->GetType() == svDouble
+-                 || (rxToken->GetType() == svString && m_aTokens.size() > 1))
++                 || (rxToken->GetType() == svString && (m_aTokens.size() > 1 || m_aRole == u"categories")))
+         {
+             Item aItem;
+             aItem.mAddress.SetInvalid();
+--- a/sd/source/filter/eppt/pptx-animations.cxx
++++ b/sd/source/filter/eppt/pptx-animations.cxx
+@@ -104,8 +104,10 @@
+                 x += 1.0;
+                 y += 1.0;
+             }
+-            pFS->singleElementNS(XML_p, nToken, XML_x, OString::number(x * 100000), XML_y,
+-                                 OString::number(y * 100000));
++            // Quillnest: only whole numbers are allowed here
++            pFS->singleElementNS(
++                XML_p, nToken, XML_x, OString::number(static_cast<sal_Int32>(std::round(x * 100000))),
++                XML_y, OString::number(static_cast<sal_Int32>(std::round(y * 100000))));
+         }
+         return;
+     }
+@@ -186,7 +188,9 @@
+         // CT_TLByHslColorTransform
+         pFS->singleElementNS(
+             XML_p, XML_hsl, XML_h, OString::number(std::round(aHSL[0] * 60000)), // ST_Angel
+-            XML_s, OString::number(aHSL[1] * 100000), XML_l, OString::number(aHSL[2] * 100000));
++            // Quillnest: only whole numbers are allowed here
++            XML_s, OString::number(static_cast<sal_Int32>(std::round(aHSL[1] * 100000))), XML_l,
++            OString::number(static_cast<sal_Int32>(std::round(aHSL[2] * 100000))));
+     }
+     else
+     {

@@ -1,0 +1,64 @@
+Three things that a letter with followed changes was saved with, and that the rules of DOCX forbid. A change of looks at the end of a
+paragraph, as in old DOC files, stood behind the words of a run and not in its properties. A change without a date had the date
+0-00-00. A change of looks whose old look was plain had no old properties at all.
+
+--- a/sw/source/filter/ww8/wrtw8nds.cxx
++++ b/sw/source/filter/ww8/wrtw8nds.cxx
+@@ -2893,7 +2893,10 @@
+ 
+                     if (bIncludeEndOfParaCRInRedlineProperties)
+                     {
+-                        AttrOutput().Redline( aAttrIter.GetRunLevelRedline( nEnd ) );
++                        // Quillnest: the properties of a run in DOCX are closed by now, and a change
++                        // of them behind its text breaks the rules of the format
++                        if (GetExportFormat() != ExportFormat::DOCX)
++                            AttrOutput().Redline( aAttrIter.GetRunLevelRedline( nEnd ) );
+                         //If there was no redline property emitted, force adding
+                         //another entry for the CR so that in the case that this
+                         //has no redline, but the next para does, then this one is
+--- a/sw/source/filter/ww8/docxattributeoutput.cxx
++++ b/sw/source/filter/ww8/docxattributeoutput.cxx
+@@ -2338,7 +2338,9 @@
+     const OUString& rAuthor(SwModule::get()->GetRedlineAuthor(pRedlineData->GetAuthor()));
+     const DateTime& aDateTime = pRedlineData->GetTimeStamp();
+     bool bNoDate = bRemovePersonalInfo ||
+-        ( aDateTime.GetYear() == 1970 && aDateTime.GetMonth() == 1 && aDateTime.GetDay() == 1 );
++        ( aDateTime.GetYear() == 1970 && aDateTime.GetMonth() == 1 && aDateTime.GetDay() == 1 ) ||
++        // Quillnest: a year 0 is no date for Word
++        ( aDateTime.GetYear() == 0 && aDateTime.GetMonth() == 0 && aDateTime.GetDay() == 0 );
+ 
+     rtl::Reference<sax_fastparser::FastAttributeList> pAttributeList
+         = sax_fastparser::FastSerializerHelper::createAttrList();
+@@ -4417,7 +4419,9 @@
+     const OUString& rAuthor(SwModule::get()->GetRedlineAuthor(pRedlineData->GetAuthor()));
+     const DateTime& aDateTime = pRedlineData->GetTimeStamp();
+     bool bNoDate = bRemovePersonalInfo ||
+-        ( aDateTime.GetYear() == 1970 && aDateTime.GetMonth() == 1 && aDateTime.GetDay() == 1 );
++        ( aDateTime.GetYear() == 1970 && aDateTime.GetMonth() == 1 && aDateTime.GetDay() == 1 ) ||
++        // Quillnest: a year 0 is no date for Word
++        ( aDateTime.GetYear() == 0 && aDateTime.GetMonth() == 0 && aDateTime.GetDay() == 0 );
+ 
+     switch( pRedlineData->GetType() )
+     {
+@@ -4440,6 +4444,7 @@
+             pAttributeList->add(FSNS( XML_w, XML_date ), DateTimeToOString( aDateTime ));
+         m_pSerializer->startElementNS( XML_w, XML_rPrChange, pAttributeList );
+ 
++        bool bWritten = false;
+         // Check if there is any extra data stored in the redline object
+         if (pRedlineData->GetExtraData())
+         {
+@@ -4463,9 +4468,13 @@
+                     m_pSerializer->endElementNS( XML_w, XML_rPr );
+ 
+                     m_pSerializer->mergeTopMarks(Tag_Redline_1, sax_fastparser::MergeMarks::PREPEND);
++                    bWritten = true;
+                 }
+             }
+         }
++        // Quillnest: the format wants the old properties also when there were none
++        if (!bWritten)
++            m_pSerializer->singleElementNS(XML_w, XML_rPr);
+ 
+         m_pSerializer->endElementNS( XML_w, XML_rPrChange );
+         break;

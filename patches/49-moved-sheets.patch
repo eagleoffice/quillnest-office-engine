@@ -1,0 +1,17 @@
+Moving a sheet with the door's "sheet" call put it one place too far when it went to the right, and undo did nothing at all for a sheet
+that had been moved to the end. The call names the sheet that the moved one goes in front of, but MoveTable wants the place where it
+ends up, and undo starts from there.
+
+--- a/sc/source/ui/quillnest/cells.cxx
++++ b/sc/source/ui/quillnest/cells.cxx
+@@ -830,8 +830,9 @@
+     {
+         const SCTAB nTo = static_cast<SCTAB>(std::clamp<sal_Int32>(rAsk.whole("to", nTab + 1), 0, rDoc.GetTableCount()));
+         const OneStep aStep(rDesk, aAct == "copy" ? u"Copy sheet"_ustr : u"Move sheet"_ustr);
+-        bDone = rDesk.rShell.MoveTable(nTab, nTo, aAct == "copy", true);
++        // The place where the sheet ends up: one that moves on leaves its own behind it.
+         const SCTAB nNow = aAct == "move" && nTo > nTab ? nTo - 1 : nTo;
++        bDone = rDesk.rShell.MoveTable(nTab, nNow, aAct == "copy", true);
+         if (bDone && aAct == "copy" && !aName.isEmpty())
+             rFunc.RenameTable(nNow, aName, true, true);
+         rAnswer.put("sheet", static_cast<sal_Int32>(nNow));

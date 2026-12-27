@@ -1,0 +1,333 @@
+A chart can stand on a name that is no range of cells but a formula, such as OFFSET for a range that grows with its table, or a
+calculation. LibreOffice drew nothing for it when another part of the chart stands on cells, and otherwise put the numbers into a table
+of the chart's own and lost the name on a save. Now the chart shows the numbers that Excel keeps in the file, and keeps the name. In an
+ODF file it stands on the cells that the name means at that moment.
+
+A name that is gone ended the program when a chart stood on it. An ODF file was cut off in the middle of a chart without cells.
+
+Numbers and words that belong to a chart itself were taken for cell A1 when rows or columns were moved, and could become cells.
+
+A binary workbook (XLSB) and a sheet that is only a chart did not get the paper that the file names, but Letter, and a chart sheet
+always lay on its side. A page on its side stood upright when the file names no paper or one that is not known.
+
+--- a/sc/source/ui/unoobj/chart2uno.cxx
++++ b/sc/source/ui/unoobj/chart2uno.cxx
+@@ -36,6 +36,7 @@
+ #include <hints.hxx>
+ #include <unoreflist.hxx>
+ #include <compiler.hxx>
++#include <simpleformulacalc.hxx>
+ #include <reftokenhelper.hxx>
+ #include <chartlis.hxx>
+ #include <tokenuno.hxx>
+@@ -819,6 +820,12 @@
+             bFillRowHeader, bFillColumnHeader, aCols, mpDoc));
+ }
+ 
++// Quillnest: a name can be gone, and one with a formula has cells in it that are not what it stands for.
++bool lcl_isNameOfCells(ScRangeData* pName)
++{
++    return pName && pName->HasReferences() && pName->GetCode()->GetLen() == 1;
++}
++
+ /**
+  * Function object to create a range string from a token list.
+  */
+@@ -891,7 +898,7 @@
+         {
+             auto pIndexToken = static_cast<FormulaIndexToken*>(rToken.get());
+             ScRangeData* pNameRange = mpDoc->FindRangeNameBySheetAndIndex(pIndexToken->GetSheet(), pIndexToken->GetIndex());
+-            if (pNameRange->HasReferences())
++            if (lcl_isNameOfCells(pNameRange))
+             {
+                 const ScTokenRef aTempToken = pNameRange->GetCode()->FirstToken();
+                 bValidToken = splitRangeToken(*mpDoc, aTempToken, aStart, aEnd);
+@@ -972,8 +979,61 @@
+     bool                        mbFirst;
+ };
+ 
++// Quillnest: a name that stands for no cells but for a formula, and behind it
++// the numbers or texts that the file keeps for it.
++bool lcl_isNameWithValues(const std::vector<ScTokenRef>& rTokens)
++{
++    return rTokens.size() > 1 && rTokens.front()->GetType() == svIndex
++           && std::all_of(rTokens.begin() + 1, rTokens.end(), [](const ScTokenRef& rToken)
++                          { return rToken->GetType() == svDouble || rToken->GetType() == svString; });
++}
++
++// Quillnest: the cells that a name with a formula, such as OFFSET, stands for now.
++bool lcl_getCellsOfName(ScDocument& rDoc, const OUString& rName, ScRange& rRange)
++{
++    ScCompiler aCompiler(rDoc, ScAddress(), rDoc.GetGrammar());
++    std::unique_ptr<ScTokenArray> pName(aCompiler.CompileString(rName));
++    if (!pName || pName->GetLen() != 1 || pName->FirstToken()->GetOpCode() != ocName)
++        return false;
++
++    const auto ask = [&](OpCode eOp)
++    {
++        auto pCode = std::make_unique<ScTokenArray>(rDoc);
++        pCode->AddOpCode(eOp);
++        pCode->AddOpCode(ocOpen);
++        pCode->AddToken(*pName->FirstToken());
++        pCode->AddOpCode(ocClose);
++        ScCompiler(rDoc, ScAddress(), *pCode, rDoc.GetGrammar()).CompileTokenArray();
++        ScSimpleFormulaCalculator aFormula(rDoc, ScAddress(), std::move(pCode), false);
++        aFormula.Calculate();
++        return aFormula.GetErrCode() == FormulaError::NONE ? static_cast<sal_Int32>(aFormula.GetValue()) : 0;
++    };
++    const sal_Int32 nTab = ask(ocSheet), nCol = ask(ocColumn), nRow = ask(ocRow), nCols = ask(ocColumns), nRows = ask(ocRows);
++    if (nTab < 1 || nCol < 1 || nRow < 1 || nCols < 1 || nRows < 1)
++        return false;
++    rRange = ScRange(nCol - 1, nRow - 1, nTab - 1, nCol + nCols - 2, nRow + nRows - 2, nTab - 1);
++    return rDoc.ValidRange(rRange);
++}
++
+ void lcl_convertTokensToString(OUString& rStr, const std::vector<ScTokenRef>& rTokens, ScDocument& rDoc)
+ {
++    if (!rTokens.empty() && rTokens.front()->GetType() == svIndex && rTokens.front()->GetOpCode() == ocName)
++    {
++        const auto pName = static_cast<const FormulaIndexToken*>(rTokens.front().get());
++        if (!rDoc.FindRangeNameBySheetAndIndex(pName->GetSheet(), pName->GetIndex()))
++        {
++            // Quillnest: somebody deleted the name
++            rStr = ScCompiler::GetNativeSymbol(ocErrRef);
++            return;
++        }
++    }
++    if (lcl_isNameWithValues(rTokens))
++    {
++        // the name is what the chart stands on
++        lcl_convertTokensToString(rStr, { rTokens.front() }, rDoc);
++        return;
++    }
++
+     const sal_Unicode cRangeSep = ScCompiler::GetNativeSymbolChar(ocSep);
+     FormulaGrammar::Grammar eGrammar = rDoc.GetGrammar();
+     Tokens2RangeString func(rDoc, eGrammar, cRangeSep);
+@@ -1727,7 +1787,7 @@
+             auto pIndexToken = static_cast<FormulaIndexToken*>(aRefToken.get());
+             ScRangeData* pNameRange = pDoc->FindRangeNameBySheetAndIndex(pIndexToken->GetSheet(), pIndexToken->GetIndex());
+             ScRange aRange;
+-            if (pNameRange->IsReference(aRange))
++            if (pNameRange && pNameRange->IsReference(aRange))
+             {
+                 mnColumnCount = std::max<SCCOL>(mnColumnCount, static_cast<SCCOL>(abs(aRange.aEnd.Col() - aRange.aStart.Col()) + 1));
+                 mnRowCount = std::max<SCROW>(mnRowCount, static_cast<SCROW>(abs(aRange.aEnd.Row() - aRange.aStart.Row()) + 1));
+@@ -1854,7 +1914,7 @@
+                         {
+                             auto pIndexToken = static_cast<FormulaIndexToken*>(rxToken.get());
+                             ScRangeData* pNameRange = m_pDocument->FindRangeNameBySheetAndIndex(pIndexToken->GetSheet(), pIndexToken->GetIndex());
+-                            if (pNameRange->HasReferences())
++                            if (lcl_isNameOfCells(pNameRange))
+                             {
+                                 const ScTokenRef aTempToken = pNameRange->GetCode()->FirstToken();
+                                 ScRefTokenHelper::join(m_pDocument, aAllTokens, aTempToken, ScAddress());
+@@ -1885,7 +1945,7 @@
+                         {
+                             auto pIndexToken = static_cast<FormulaIndexToken*>(rxToken.get());
+                             ScRangeData* pNameRange = m_pDocument->FindRangeNameBySheetAndIndex(pIndexToken->GetSheet(), pIndexToken->GetIndex());
+-                            if (pNameRange->HasReferences())
++                            if (lcl_isNameOfCells(pNameRange))
+                             {
+                                 const ScTokenRef aTempToken = pNameRange->GetCode()->FirstToken();
+                                 ScRefTokenHelper::join(m_pDocument, aAllTokens, aTempToken, ScAddress());
+@@ -2244,6 +2304,11 @@
+     if (aRefTokens.empty())
+         return xResult;
+ 
++    ScRange aNamed;
++    if (lcl_isNameWithValues(aRefTokens)
++        && ScRefTokenHelper::getRangeFromToken(m_pDocument, aNamed, aRefTokens.front(), ScAddress()))
++        aRefTokens.resize(1); // the cells are there, nothing else is needed
++
+     shrinkToDataRange(m_pDocument, aRefTokens);
+ 
+     xResult.set(new ScChart2DataSequence(m_pDocument, std::move(aRefTokens), m_bIncludeHiddenCells));
+@@ -2266,11 +2331,19 @@
+     const sal_Unicode cSep = ScCompiler::GetNativeSymbolChar(ocSep);
+     ScRefTokenHelper::compileRangeRepresentation(
+         aRefTokens, sRangeRepresentation, *m_pDocument, cSep, m_pDocument->GetGrammar(), true);
+-    if (aRefTokens.empty())
+-    {
+-        SAL_WARN("sc", "convertRangeToXML throw IllegalArgumentException from input of: " << sRangeRepresentation);
+-        throw lang::IllegalArgumentException();
++    // Quillnest: a name with a formula goes into the file as the cells it stands for now. A name that is
++    // gone or without cells, and numbers of the chart's own, have none. An exception here would cut the
++    // chart off in the middle of the file.
++    ScRange aCells;
++    if (lcl_getCellsOfName(*m_pDocument, sRangeRepresentation, aCells))
++    {
++        ScTokenRef pCells;
++        ScRefTokenHelper::getTokenFromRange(m_pDocument, pCells, aCells);
++        aRefTokens.assign(1, pCells);
+     }
++    else if (std::none_of(aRefTokens.begin(), aRefTokens.end(), [&](const ScTokenRef& rToken)
++                          { return ScRefTokenHelper::getRangeFromToken(m_pDocument, aCells, rToken, ScAddress(), ScRefTokenHelper::isExternalRef(rToken)); }))
++        return aRet;
+ 
+     Tokens2RangeStringXML converter(*m_pDocument);
+     converter = ::std::for_each(aRefTokens.begin(), aRefTokens.end(), converter);
+@@ -2608,7 +2681,8 @@
+             {
+                 aItem.mfValue = static_cast<const FormulaDoubleToken*>(rxToken.get())->GetDouble();
+                 aItem.mbIsValue = true;
+-                aItem.maString = OUString::number(aItem.mfValue);
++                if (!std::isnan(aItem.mfValue)) // a point without a number
++                    aItem.maString = OUString::number(aItem.mfValue);
+             }
+             else
+                 aItem.maString = static_cast<const FormulaStringToken*>(rxToken.get())->GetString().getString();
+@@ -2875,7 +2949,9 @@
+             if (!ScRefTokenHelper::isExternalRef(*itr))
+             {
+                 ScRange aRange;
+-                ScRefTokenHelper::getRangeFromToken(m_pDocument, aRange, *itr, ScAddress());
++                // Quillnest: a number or text of the chart's own is no cell and moves with none.
++                if (!ScRefTokenHelper::getRangeFromToken(m_pDocument, aRange, *itr, ScAddress()))
++                    continue;
+                 aRanges.push_back(aRange);
+                 sal_uInt32 nPos = std::distance(itrBeg, itr);
+                 m_oRangeIndices->push_back(nPos);
+--- a/sc/source/core/tool/reftokenhelper.cxx
++++ b/sc/source/core/tool/reftokenhelper.cxx
+@@ -112,7 +112,7 @@
+                     {
+                         auto pIndexToken = static_cast<const FormulaIndexToken*>(p);
+                         ScRangeData* pNameRange = rDoc.FindRangeNameBySheetAndIndex(pIndexToken->GetSheet(), pIndexToken->GetIndex());
+-                        if (!pNameRange->HasReferences())
++                        if (!pNameRange || !pNameRange->HasReferences())
+                             bFailure = true;
+                     }
+                 }
+@@ -179,7 +179,7 @@
+             {
+                 auto pIndexToken = static_cast<FormulaIndexToken*>(pToken.get());
+                 ScRangeData* pNameRange = pDoc->FindRangeNameBySheetAndIndex(pIndexToken->GetSheet(), pIndexToken->GetIndex());
+-                if (pNameRange->IsReference(rRange, rPos))
++                if (pNameRange && pNameRange->IsReference(rRange, rPos))
+                     return true;
+             }
+             return false;
+--- a/sc/source/filter/oox/excelchartconverter.cxx
++++ b/sc/source/filter/oox/excelchartconverter.cxx
+@@ -26,6 +26,7 @@
+ #include <com/sun/star/chart2/data/XSheetDataProvider.hpp>
+ 
+ #include <comphelper/diagnose_ex.hxx>
++#include <comphelper/sequence.hxx>
+ #include <osl/diagnose.h>
+ #include <oox/core/filterbase.hxx>
+ #include <oox/drawingml/chart/datasourcemodel.hxx>
+@@ -93,6 +94,26 @@
+     return aParts.size() == 1 ? aFormula.makeStringAndClear() : "(" + aFormula + ")";
+ }
+ 
++/** The name, and behind it the numbers or texts that the file keeps for it. A point without one keeps its place. */
++ApiTokenSequence lclAddValues( const ApiToken& rName, const DataSequenceModel& rDataSeq, const ApiOpCodes& rOpCodes )
++{
++    std::vector< ApiToken > aTokens{ rName };
++    // a formula of the engine holds no more than 8192 tokens
++    if( !rDataSeq.maData.empty() && rDataSeq.mnPointCount > rDataSeq.maData.rbegin()->first && rDataSeq.mnPointCount <= 8000 )
++    {
++        const bool bTexts = rDataSeq.maData.begin()->second.has< OUString >();
++        for( sal_Int32 nPoint = 0; nPoint < rDataSeq.mnPointCount; ++nPoint )
++        {
++            const auto aIt = rDataSeq.maData.find( nPoint );
++            if( aIt != rDataSeq.maData.end() )
++                aTokens.emplace_back( rOpCodes.OPCODE_PUSH, aIt->second );
++            else
++                aTokens.emplace_back( rOpCodes.OPCODE_PUSH, bTexts ? Any( OUString() ) : Any( std::numeric_limits< double >::quiet_NaN() ) );
++        }
++    }
++    return comphelper::containerToSequence( aTokens );
++}
++
+ } // namespace
+ 
+ ExcelChartConverter::ExcelChartConverter( const WorkbookHelper& rHelper ) :
+@@ -139,6 +160,12 @@
+         ApiTokenSequence aTokens = rParser.importFormula( aBaseAddr,
+             isPivotChart() ? lclGetPivotCells( getScDocument(), rDataSeq ) : rDataSeq.maFormula );
+ 
++        // Quillnest: a name can stand for a formula, such as OFFSET, and not for
++        // cells. Then the chart shows what Excel kept in the file and keeps the
++        // name. The provider leaves the values out when the name has cells.
++        if (aTokens.getLength() == 1 && aTokens[0].OpCode == rParser.getOpCodes().OPCODE_NAME)
++            aTokens = lclAddValues(aTokens[0], rDataSeq, rParser.getOpCodes());
++
+         try
+         {
+             // create the data sequence
+--- a/sc/source/filter/oox/pagesettings.cxx
++++ b/sc/source/filter/oox/pagesettings.cxx
+@@ -202,7 +202,7 @@
+     maModel.mnHorPrintRes   = rAttribs.getInteger( XML_horizontalDpi, 600 );
+     maModel.mnVerPrintRes   = rAttribs.getInteger( XML_verticalDpi, 600 );
+     maModel.mnOrientation   = rAttribs.getToken( XML_orientation, XML_default );
+-    maModel.mbValidSettings = rAttribs.getBool( XML_usePrinterDefaults, false );
++    maModel.mbValidSettings = rAttribs.getBool( XML_usePrinterDefaults, false ) && !rAttribs.hasAttribute( XML_paperSize );
+     maModel.mbUseFirstPage  = rAttribs.getBool( XML_useFirstPageNumber, false );
+     maModel.mbBlackWhite    = rAttribs.getBool( XML_blackAndWhite, false );
+     maModel.mbDraftQuality  = rAttribs.getBool( XML_draft, false );
+@@ -271,7 +271,10 @@
+     maModel.mnOrientation   = getFlagValue( nFlags, BIFF12_PAGESETUP_DEFAULTORIENT, XML_default, getFlagValue( nFlags, BIFF12_PAGESETUP_LANDSCAPE, XML_landscape, XML_portrait ) );
+     maModel.mnPageOrder     = getFlagValue( nFlags, BIFF12_PAGESETUP_INROWS, XML_overThenDown, XML_downThenOver );
+     maModel.mnCellComments  = getFlagValue( nFlags, BIFF12_PAGESETUP_PRINTNOTES, getFlagValue( nFlags, BIFF12_PAGESETUP_NOTES_END, XML_atEnd, XML_asDisplayed ), XML_none );
+-    maModel.mbValidSettings = !getFlag( nFlags, BIFF12_PAGESETUP_INVALID );
++    // Quillnest: the flag says the same as usePrinterDefaults, without it the paper in the file counts
++    maModel.mbValidSettings = getFlag( nFlags, BIFF12_PAGESETUP_INVALID );
++    if( maModel.mbValidSettings )
++        maModel.mnOrientation = XML_default;
+     maModel.mbUseFirstPage  = getFlag( nFlags, BIFF12_PAGESETUP_USEFIRSTPAGE );
+     maModel.mbBlackWhite    = getFlag( nFlags, BIFF12_PAGESETUP_BLACKWHITE );
+     maModel.mbDraftQuality  = getFlag( nFlags, BIFF12_PAGESETUP_DRAFTQUALITY );
+@@ -291,7 +294,9 @@
+     maModel.maBinSettPath   = rRelations.getFragmentPathFromRelId( aRelId );
+     maModel.mnFirstPage     = nFirstPage; // 16-bit in CHARTPAGESETUP
+     maModel.mnOrientation   = getFlagValue( nFlags, BIFF12_CHARTPAGESETUP_DEFAULTORIENT, XML_default, getFlagValue( nFlags, BIFF12_CHARTPAGESETUP_LANDSCAPE, XML_landscape, XML_portrait ) );
+-    maModel.mbValidSettings = !getFlag( nFlags, BIFF12_CHARTPAGESETUP_INVALID );
++    maModel.mbValidSettings = getFlag( nFlags, BIFF12_CHARTPAGESETUP_INVALID );
++    if( maModel.mbValidSettings )
++        maModel.mnOrientation = XML_default;
+     maModel.mbUseFirstPage  = getFlag( nFlags, BIFF12_CHARTPAGESETUP_USEFIRSTPAGE );
+     maModel.mbBlackWhite    = getFlag( nFlags, BIFF12_CHARTPAGESETUP_BLACKWHITE );
+     maModel.mbDraftQuality  = getFlag( nFlags, BIFF12_CHARTPAGESETUP_DRAFTQUALITY );
+@@ -931,15 +936,14 @@
+     // paper orientation
+     bool bLandscape = rModel.mnOrientation == XML_landscape;
+     // default orientation for current sheet type (chart sheets default to landscape)
+-    if( bChartSheet && ( !rModel.mbValidSettings || (rModel.mnOrientation == XML_default) ) )
++    if( bChartSheet && rModel.mnOrientation == XML_default )
+         bLandscape = true;
+ 
+     // paper size
++    awt::Size aSize;
++    bool bValid = false;
+     if( !rModel.mbValidSettings )
+     {
+-        awt::Size aSize;
+-        bool bValid = false;
+-
+         if( 0 < rModel.mnPaperSize )
+         {
+             aSize = msfilter::util::PaperSizeConv::getApiSizeForMSPaperSizeIndex(rModel.mnPaperSize);
+@@ -958,15 +962,11 @@
+             rPropSet.setProperty( PROP_Size, aSize );
+         }
+     }
+-    else if( bLandscape )
++    // no paper that we know: only the size makes the page lie down
++    if( bLandscape && !bValid && rPropSet.getProperty( aSize, PROP_Size ) && aSize.Width < aSize.Height )
+     {
+-        // a chart sheet that says nothing about its page: only the size makes the page lie down
+-        awt::Size aSize;
+-        if( rPropSet.getProperty( aSize, PROP_Size ) && aSize.Width < aSize.Height )
+-        {
+-            ::std::swap( aSize.Width, aSize.Height );
+-            rPropSet.setProperty( PROP_Size, aSize );
+-        }
++        ::std::swap( aSize.Width, aSize.Height );
++        rPropSet.setProperty( PROP_Size, aSize );
+     }
+ 
+     // On paper Excel draws the cells four dots of 600 dpi to the right of the margin and below it.

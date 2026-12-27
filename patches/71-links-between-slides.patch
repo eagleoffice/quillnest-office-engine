@@ -1,0 +1,447 @@
+A link to a slide is kept as a number, "#Slide 5". Such links were wrong or broke the file after slides were moved or deleted:
+- A slide that was moved left its links behind. They follow it now, and so do the links to the slides in between, and undo brings them back.
+- A link to a deleted slide led to the slide before it, without a word. It waits now under a number that no slide has, and comes back when
+  the deletion is undone.
+- Links in tables, in layouts, and with a name that only starts like a number are treated right.
+- A link that leads nowhere was saved as a relation to a slide that is not in the file, which PowerPoint calls damaged. It is saved without one.
+- An animation whose only parts end with another one was saved with an empty list, which is not allowed.
+
+- The import took the number in the name of a slide's part for its place, "slide5.xml" for the fifth slide. After a slide was moved the
+  parts are in another order, and links and custom shows led to another slide. They go by the row of the slides now. A target with its
+  whole path, "/ppt/slides/slide5.xml", wasn't known as a slide at all, so the link became a dead one to a web address at the next save.
+--- a/include/oox/ppt/pptimport.hxx
++++ b/include/oox/ppt/pptimport.hxx
+@@ -66,6 +66,11 @@
+     std::vector< SlidePersistPtr >&                         getMasterPages(){ return maMasterPages; };
+     std::vector< SlidePersistPtr >&                         getNotesPages(){ return maNotesPages; };
+ 
++    /// Quillnest: the place of a slide in the row, from 1 on, by the path of its part. The number in the name of the part
++    /// says nothing, "slide5.xml" can be the eighth slide. 0 when no slide has this part.
++    sal_Int32                                               getSlideNumber(const OUString& rFragmentPath) const;
++    void                                                    setSlideNumbers(std::map<OUString, sal_Int32>&& rNumbers) { maSlideNumbers = std::move(rNumbers); };
++
+     virtual sal_Bool SAL_CALL filter( const css::uno::Sequence<   css::beans::PropertyValue >& rDescriptor ) override;
+ 
+     void getSchemeColorToken(sal_Int32& nToken) const;
+@@ -91,6 +96,7 @@
+     std::vector< SlidePersistPtr > maDrawPages;
+     std::vector< SlidePersistPtr > maMasterPages;
+     std::vector< SlidePersistPtr > maNotesPages;
++    std::map<OUString, sal_Int32> maSlideNumbers;
+ 
+     std::shared_ptr< ::oox::drawingml::chart::ChartConverter > mxChartConv;
+ };
+--- a/oox/source/drawingml/hyperlinkcontext.cxx
++++ b/oox/source/drawingml/hyperlinkcontext.cxx
+@@ -25,6 +25,7 @@
+ #include <oox/helper/propertymap.hxx>
+ #include <oox/core/relations.hxx>
+ #include <oox/core/xmlfilterbase.hxx>
++#include <oox/ppt/pptimport.hxx>
+ #include <oox/token/namespaces.hxx>
+ #include <oox/token/properties.hxx>
+ #include <oox/token/tokens.hxx>
+@@ -101,15 +102,21 @@
+             {
+                 sHref = sURL;
+ 
++                // Quillnest: the place of the slide in the row. The number in the name of its part can be another one.
++                const auto pPowerPoint = dynamic_cast<const oox::ppt::PowerPointImport*>( &getFilter() );
++                const sal_Int32 nSlide = pPowerPoint ? pPowerPoint->getSlideNumber( getFragmentPathFromRelId( aRelId ) ) : 0;
++                if ( nSlide )
++                    sURL = "#" + URLResId(STR_SLIDE_NAME) + " " + OUString::number( nSlide );
++
+                 sal_Int32 nIndex2 = 0;
+-                while ( nIndex2 < sHref.getLength() )
++                while ( !nSlide && nIndex2 < sHref.getLength() )
+                 {
+                     sal_Unicode nChar = sHref[ nIndex2 ];
+                     if ( ( nChar >= '0' ) && ( nChar <= '9' ) )
+                         break;
+                     nIndex2++;
+                 }
+-                if ( nIndex2 && ( nIndex2 != sHref.getLength() ) )
++                if ( !nSlide && nIndex2 && ( nIndex2 != sHref.getLength() ) )
+                 {
+                     sal_Int32 nLength = 1;
+                     while( ( nIndex2 + nLength ) < sHref.getLength() )
+--- a/oox/source/export/drawingml.cxx
++++ b/oox/source/export/drawingml.cxx
+@@ -119,6 +119,8 @@
+ #include <o3tl/any.hxx>
+ #include <o3tl/safeint.hxx>
+ #include <o3tl/string_view.hxx>
++#include <ooxresid.hxx>
++#include <strings.hrc>
+ #include <tools/stream.hxx>
+ #include <tools/UnitConversion.hxx>
+ #include <unotools/fontdefs.hxx>
+@@ -2526,13 +2528,21 @@
+             }
+         }
+     }
+-    if (sTarget.isEmpty())
+-    {
+-        size_t nSplit = rURL.rfind(' ');
+-        if (nSplit != std::u16string_view::npos)
+-            sTarget = OUString::Concat("slide") + rURL.substr(nSplit + 1) + ".xml";
++    // Quillnest: a slide without a name of its own goes by its number here, "Slide 9", and its API name is "page9".
++    // Nothing else is guessed: a relation to a slide that isn't there makes the file a damaged one.
++    std::u16string_view aNumber;
++    if (sTarget.isEmpty()
++        && o3tl::starts_with(rURL, Concat2View("#" + URLResId(STR_SLIDE_NAME) + " "), &aNumber))
++    {
++        const sal_Int32 nPage = o3tl::toInt32(aNumber);
++        if (nPage >= 1 && o3tl::make_unsigned(nPage) <= nPageCount
++            && aNumber == OUString::number(nPage))
++        {
++            Reference<container::XNamed> xNamed(xDrawPages->getByIndex(nPage - 1), UNO_QUERY);
++            if (xNamed && xNamed->getName() == "page" + OUString::number(nPage))
++                sTarget = "slide" + OUString::number(nPage) + ".xml";
++        }
+     }
+-
+     return sTarget;
+ }
+ 
+--- a/oox/source/ppt/customshowlistcontext.cxx
++++ b/oox/source/ppt/customshowlistcontext.cxx
+@@ -64,9 +64,7 @@
+     {
+         case PPT_TOKEN( sld ) :
+             mrCustomShowList.back().maSldLst.push_back(
+-                getRelations()
+-                    .getRelationFromRelId(rAttribs.getStringDefaulted(R_TOKEN(id)))
+-                    ->maTarget);
++                getFragmentPathFromRelId(rAttribs.getStringDefaulted(R_TOKEN(id))));
+             return this;
+         default:
+         break;
+--- a/oox/source/ppt/pptimport.cxx
++++ b/oox/source/ppt/pptimport.cxx
+@@ -211,6 +211,12 @@
+     return mpActualSlidePersist ? mpActualSlidePersist->getTheme() : std::shared_ptr<::oox::drawingml::Theme>();
+ }
+ 
++sal_Int32 PowerPointImport::getSlideNumber(const OUString& rFragmentPath) const
++{
++    const auto aFound = maSlideNumbers.find(rFragmentPath);
++    return aFound == maSlideNumbers.end() ? 0 : aFound->second;
++}
++
+ sal_Bool SAL_CALL PowerPointImport::filter( const Sequence< PropertyValue >& rDescriptor )
+ {
+     if( XmlFilterBase::filter( rDescriptor ) )
+--- a/oox/source/ppt/presentationfragmenthandler.cxx
++++ b/oox/source/ppt/presentationfragmenthandler.cxx
+@@ -198,13 +198,12 @@
+                                                                     UNO_QUERY);
+         if (xShow.is())
+         {
+-            static constexpr OUString sSlide = u"slides/slide"_ustr;
+             for (size_t j = 0; j < rCustomShowList[i].maSldLst.size(); ++j)
+             {
+-                OUString sCustomSlide = rCustomShowList[i].maSldLst[j];
+-                sal_Int32 nPageNumber = 0;
+-                if (sCustomSlide.match(sSlide))
+-                    nPageNumber = o3tl::toInt32(sCustomSlide.subView(sSlide.getLength()));
++                // Quillnest: by the row of the slides, not by the number in the name of the part
++                const sal_Int32 nPageNumber = rFilter.getSlideNumber(rCustomShowList[i].maSldLst[j]);
++                if (nPageNumber < 1 || nPageNumber > xDrawPages->getCount())
++                    continue;
+ 
+                 Reference<XDrawPage> xPage;
+                 xDrawPages->getByIndex(nPageNumber - 1) >>= xPage;
+@@ -754,6 +753,13 @@
+     // writing back the original PageCount of this document, it can be accessed from the XModel
+     // via getArgs after the import.
+     rFilterData[u"OriginalPageCount"_ustr] <<= nPageCount;
++
++    // Quillnest: links and custom shows name the part of a slide
++    std::map<OUString, sal_Int32> aNumbers;
++    for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
++        aNumbers.emplace(getFragmentPathFromRelId(maSlidesVector[nPage]), nPage + 1);
++    rFilter.setSlideNumbers(std::move(aNumbers));
++
+     bool bImportNotesPages = rFilterData.getUnpackedValueOrDefault(u"ImportNotesPages"_ustr, true);
+     OUString aPageRange = rFilterData.getUnpackedValueOrDefault(u"PageRange"_ustr, OUString());
+ 
+--- a/sd/inc/drawdoc.hxx
++++ b/sd/inc/drawdoc.hxx
+@@ -375,6 +375,9 @@
+     bool                mbNewOrLoadCompleted;
+ 
+     bool                mbDestroying = false;
++    bool                mbMovingPage = false;
++    /// Quillnest: the numbers under which links wait for removed slides and notes, by the ID of the page.
++    std::map<sal_uInt64, sal_Int32> maGonePages;
+ 
+     /// true when the document may hold an animation effect sound whose source
+     /// is a file outside the document package
+@@ -400,7 +403,7 @@
+     static SdDrawDocument* s_pLast;
+ 
+     SAL_DLLPRIVATE void                UpdatePageObjectsInNotes(sal_uInt16 nStartPos);
+-    SAL_DLLPRIVATE void                UpdatePageRelativeURLs(SdPage const * pPage, sal_uInt16 nPos, sal_Int32 nIncrement);
++    SAL_DLLPRIVATE void                RenumberPageURLs(PageKind eKind, const std::function<sal_Int32(sal_Int32)>& rNewNumber, const SdrPage* pExcept = nullptr);
+     SAL_DLLPRIVATE void                FillOnlineSpellingList(SdPage const * pPage);
+     SAL_DLLPRIVATE void                SpellObject(SdrTextObj* pObj);
+ 
+@@ -1113,7 +1116,7 @@
+ 
+ private:
+ 
+-    void UpdatePageRelativeURLsImpl(const std::function<void(const SvxFieldItem & rFieldItem, editeng::SvxFieldItemUpdater& rFieldItemUpdater)>& rItemCallback);
++    void UpdatePageRelativeURLsImpl(const std::function<void(const SvxFieldItem & rFieldItem, editeng::SvxFieldItemUpdater& rFieldItemUpdater)>& rItemCallback, const SdrPage* pExcept = nullptr);
+ 
+     /** This member stores the printer independent layout mode.  Please
+         refer to <member>SetPrinterIndependentLayout()</member> for its
+--- a/sd/source/core/drawdoc2.cxx
++++ b/sd/source/core/drawdoc2.cxx
+@@ -42,7 +42,10 @@
+ #include <svx/svdlayer.hxx>
+ 
+ #include <svx/svditer.hxx>
++#include <comphelper/flagguard.hxx>
+ #include <comphelper/lok.hxx>
++#include <comphelper/random.hxx>
++#include <o3tl/safeint.hxx>
+ #include <xmloff/autolayout.hxx>
+ 
+ #include <sdresid.hxx>
+@@ -315,18 +318,32 @@
+     SdrTextObj* pTxtObj = DynCastSdrTextObj(&rObj);
+     if (!pTxtObj)
+         return;
+-    OutlinerParaObject* pOutlinerParagraphObject = pTxtObj->GetOutlinerParaObject();
+-    if (!pOutlinerParagraphObject)
+-        return;
+-    EditTextObject& aEdit = const_cast<EditTextObject&>(pOutlinerParagraphObject->GetTextObject());
+-    aEdit.GetFieldUpdater().UpdatePageRelativeURLs(rItemCallback);
++    // Quillnest: a table has a text for each of its cells
++    for (sal_Int32 i = 0; i < pTxtObj->getTextCount(); ++i)
++    {
++        SdrText* pText = pTxtObj->getText(i);
++        OutlinerParaObject* pOutlinerParagraphObject = pText ? pText->GetOutlinerParaObject() : nullptr;
++        if (!pOutlinerParagraphObject)
++            continue;
++        EditTextObject& aEdit = const_cast<EditTextObject&>(pOutlinerParagraphObject->GetTextObject());
++        aEdit.GetFieldUpdater().UpdatePageRelativeURLs(rItemCallback);
++    }
+ };
+ 
+-void SdDrawDocument::UpdatePageRelativeURLsImpl(const std::function<void(const SvxFieldItem & rFieldItem, editeng::SvxFieldItemUpdater& rFieldItemUpdater)>& rItemCallback)
++void SdDrawDocument::UpdatePageRelativeURLsImpl(const std::function<void(const SvxFieldItem & rFieldItem, editeng::SvxFieldItemUpdater& rFieldItemUpdater)>& rItemCallback, const SdrPage* pExcept)
+ {
++    // Quillnest: a layout can have links to slides as well
++    for (sal_uInt16 nPage = 0, nPageCount = GetMasterPageCount(); nPage < nPageCount; ++nPage)
++    {
++        SdrPage* pPage = GetMasterPage(nPage);
++        for (size_t nObj = 0, nObjCount = pPage->GetObjCount(); nObj < nObjCount; ++nObj)
++            ::UpdatePageRelativeURLs(*pPage->GetObj(nObj), rItemCallback);
++    }
+     for (sal_uInt16 nPage = 0, nPageCount = GetPageCount(); nPage < nPageCount; ++nPage)
+     {
+         SdrPage* pPage = GetPage(nPage);
++        if (pPage == pExcept)
++            continue;
+         for(size_t nObj = 0, nObjCount = pPage->GetObjCount(); nObj < nObjCount; ++nObj)
+             ::UpdatePageRelativeURLs(*pPage->GetObj(nObj), rItemCallback);
+     }
+@@ -378,66 +395,37 @@
+     UpdatePageRelativeURLsImpl(aItemCallback);
+ }
+ 
+-void SdDrawDocument::UpdatePageRelativeURLs(SdPage const * pPage, sal_uInt16 nPos, sal_Int32 nIncrement)
++// Quillnest: the links that name a slide by its number, "#Slide 5" or "#Slide 5 Notes", get the number that rNewNumber gives.
++void SdDrawDocument::RenumberPageURLs(PageKind eKind, const std::function<sal_Int32(sal_Int32)>& rNewNumber, const SdrPage* pExcept)
+ {
+-    bool bNotes = (pPage->GetPageKind() == PageKind::Notes);
++    if (eKind != PageKind::Standard && eKind != PageKind::Notes)
++        return;
+ 
+-    auto aItemCallback = [this, nPos, bNotes, nIncrement](const SvxFieldItem & rFieldItem, editeng::SvxFieldItemUpdater& rFieldItemUpdater) -> void
+-    {
+-        const SvxURLField* pURLField(dynamic_cast<const SvxURLField*>(rFieldItem.GetField()));
++    const OUString aStart = "#" + SdResId(meDocType == DocumentType::Draw ? STR_PAGE_NAME : STR_PAGE) + " ";
++    const OUString aEnd = eKind == PageKind::Notes ? " " + SdResId(STR_NOTES) : OUString();
+ 
+-        if (nullptr == pURLField)
++    auto aItemCallback = [&](const SvxFieldItem& rFieldItem, editeng::SvxFieldItemUpdater& rFieldItemUpdater) -> void
++    {
++        const SvxURLField* pURLField = dynamic_cast<const SvxURLField*>(rFieldItem.GetField());
++        if (!pURLField || !pURLField->GetURL().startsWith(aStart))
+             return;
+ 
+-        OUString aURL(pURLField->GetURL());
+-
+-        if (aURL.isEmpty() || (aURL[0] != 35))
++        // The whole of it, a slide can have a name such as "Slide 5 as it was"
++        const OUString& rURL = pURLField->GetURL();
++        const sal_Int32 nOld = rURL.copy(aStart.getLength()).toInt32();
++        if (nOld == 0 || rURL != aStart + OUString::number(nOld) + aEnd)
+             return;
+ 
+-        OUString aHashSlide;
+-        if (meDocType == DocumentType::Draw)
+-            aHashSlide = "#" + SdResId(STR_PAGE_NAME);
+-        else
+-            aHashSlide = "#" + SdResId(STR_PAGE);
+-
+-        if (!aURL.startsWith(aHashSlide))
++        const sal_Int32 nNew = rNewNumber(nOld);
++        if (nNew == nOld)
+             return;
+ 
+-        OUString aURLCopy = aURL;
+-        const OUString sNotes(SdResId(STR_NOTES));
+-
+-        aURLCopy = aURLCopy.replaceAt(0, aHashSlide.getLength(), u"");
+-
+-        bool bNotesLink = ( aURLCopy.getLength() >= sNotes.getLength() + 3
+-            && aURLCopy.endsWith(sNotes) );
+-
+-        if (bNotesLink != bNotes)
+-            return; // no compatible link and page
+-
+-        if (bNotes)
+-            aURLCopy = aURLCopy.replaceAt(aURLCopy.getLength() - sNotes.getLength(), sNotes.getLength(), u"");
+-
+-        sal_Int32 number = aURLCopy.toInt32();
+-        sal_uInt16 realPageNumber = (nPos + 1)/ 2;
+-
+-        if ( number < realPageNumber )
+-            return;
+-
+-        // update link page number
+-        number += nIncrement;
+-        aURL = aURL.replaceAt(aHashSlide.getLength() + 1, aURL.getLength() - aHashSlide.getLength() - 1, u"") +
+-            OUString::number(number);
+-        if (bNotes)
+-        {
+-            aURL += " " + sNotes;
+-        }
+-
+         SvxFieldItem aNewFieldItem(rFieldItem);
+-        const_cast<SvxURLField*>(static_cast<const SvxURLField*>(aNewFieldItem.GetField()))->SetURL(aURL);
++        const_cast<SvxURLField*>(static_cast<const SvxURLField*>(aNewFieldItem.GetField()))->SetURL(aStart + OUString::number(nNew) + aEnd);
+         rFieldItemUpdater.SetItem(aNewFieldItem);
+     };
+ 
+-    UpdatePageRelativeURLsImpl(aItemCallback);
++    UpdatePageRelativeURLsImpl(aItemCallback, pExcept);
+ }
+ 
+ // Move page
+@@ -450,11 +438,35 @@
+         if (nNewPos == 1)
+             nNewPos = 3;
+     }
+-    FmFormModel::MovePage(nPgNum, nNewPos);
++
++    // Quillnest: a link follows its slide. The numbers count the slides, or their notes, alone.
++    const SdPage* pMoved = static_cast<const SdPage*>(GetPage(nPgNum));
++    const PageKind eKind = pMoved ? pMoved->GetPageKind() : PageKind::Handout;
++    auto aNumbered = [this, eKind] {
++        std::vector<const SdrPage*> aPages;
++        for (sal_uInt16 i = 0; i < GetPageCount(); ++i)
++            if (const SdPage* pPage = static_cast<const SdPage*>(GetPage(i)); pPage && pPage->GetPageKind() == eKind)
++                aPages.push_back(pPage);
++        return aPages;
++    };
++    const std::vector<const SdrPage*> aBefore = aNumbered();
++    {
++        comphelper::FlagRestorationGuard aGuard(mbMovingPage, true);
++        FmFormModel::MovePage(nPgNum, nNewPos);
++    }
++    const std::vector<const SdrPage*> aAfter = aNumbered();
+ 
+     sal_uInt16 nMin = std::min(nPgNum, nNewPos);
+ 
+     UpdatePageObjectsInNotes(nMin);
++
++    if (aBefore != aAfter)
++        RenumberPageURLs(eKind, [&aBefore, &aAfter](sal_Int32 nOld) -> sal_Int32 {
++            if (nOld < 1 || o3tl::make_unsigned(nOld) > aBefore.size())
++                return nOld;
++            const auto aFound = std::find(aAfter.begin(), aAfter.end(), aBefore[nOld - 1]);
++            return aFound == aAfter.end() ? nOld : static_cast<sal_Int32>(aFound - aAfter.begin()) + 1;
++        });
+ }
+ 
+ // Insert page
+@@ -469,8 +481,19 @@
+ 
+     UpdatePageObjectsInNotes(nPos);
+ 
+-    if (!bLast)
+-        UpdatePageRelativeURLs(pSdPage, nPos, 1);
++    if (!mbMovingPage)
++    {
++        // Quillnest: a slide that comes back, because its deletion is undone, gets its links back. Its own have waited with it.
++        const sal_Int32 nNumber = (nPos + 1) / 2;
++        const auto aGone = maGonePages.find(pSdPage->GetUniqueID());
++        const sal_Int32 nGone = aGone == maGonePages.end() ? 0 : aGone->second;
++        if (nGone)
++            maGonePages.erase(aGone);
++        if (!bLast || nGone)
++            RenumberPageURLs(pSdPage->GetPageKind(), [=](sal_Int32 nOld) {
++                return nGone && nOld == nGone ? nNumber : !bLast && nOld >= nNumber ? nOld + 1 : nOld;
++            }, nGone ? pSdPage : nullptr);
++    }
+ 
+     if (comphelper::LibreOfficeKit::isActive() && pSdPage->GetPageKind() == PageKind::Standard)
+     {
+@@ -511,8 +534,6 @@
+         return nullptr;
+     rtl::Reference<SdrPage> pPage = FmFormModel::RemovePage(nPgNum);
+ 
+-    bool bLast = ((nPgNum+1)/2 == (GetPageCount()+1)/2);
+-
+     auto pSdPage = static_cast<SdPage*>(pPage.get());
+     if (pSdPage->IsCanvasPage())
+     {
+@@ -528,8 +549,16 @@
+     ReplacePageInCustomShows( pSdPage, nullptr );
+     UpdatePageObjectsInNotes(nPgNum);
+ 
+-    if (!bLast)
+-        UpdatePageRelativeURLs(pSdPage, nPgNum, -1);
++    if (!mbDestroying && (pSdPage->GetPageKind() == PageKind::Standard || pSdPage->GetPageKind() == PageKind::Notes))
++    {
++        // Quillnest: a link to this slide must not lead to the one before it. It waits under a number that no slide has.
++        const sal_Int32 nNumber = (nPgNum + 1) / 2;
++        const sal_Int32 nGone = -comphelper::rng::uniform_int_distribution(1, SAL_MAX_INT32);
++        maGonePages[pSdPage->GetUniqueID()] = nGone;
++        RenumberPageURLs(pSdPage->GetPageKind(), [=](sal_Int32 nOld) {
++            return nOld == nNumber ? nGone : nOld > nNumber ? nOld - 1 : nOld;
++        });
++    }
+ 
+     if (comphelper::LibreOfficeKit::isActive() && pSdPage->GetPageKind() == PageKind::Standard)
+     {
+--- a/sd/source/filter/eppt/pptx-animations.cxx
++++ b/sd/source/filter/eppt/pptx-animations.cxx
+@@ -963,7 +963,11 @@
+     if (!aChildNodes.empty())
+     {
+         bool bSubTnLst = false;
+-        mpFS->startElementNS(XML_p, XML_childTnLst);
++        // Quillnest: an empty list breaks the rules of the format
++        const bool bChildTnLst = std::any_of(aChildNodes.begin(), aChildNodes.end(), [](const NodeContextPtr& pChildContext)
++            { return pChildContext->isValid() && !pChildContext->isOnSubTnLst(); });
++        if (bChildTnLst)
++            mpFS->startElementNS(XML_p, XML_childTnLst);
+         for (const NodeContextPtr& pChildContext : aChildNodes)
+         {
+             if (pChildContext->isValid())
+@@ -974,7 +978,8 @@
+                     WriteAnimationNode(pChildContext);
+             }
+         }
+-        mpFS->endElementNS(XML_p, XML_childTnLst);
++        if (bChildTnLst)
++            mpFS->endElementNS(XML_p, XML_childTnLst);
+ 
+         if (bSubTnLst)
+         {
