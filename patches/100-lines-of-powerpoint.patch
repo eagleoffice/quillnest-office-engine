@@ -1,0 +1,94 @@
+The lines of a slide stand where PowerPoint puts them, measured in PowerPoint's own pages of the same files.
+
+A line of PowerPoint is 1.2 times as high as its letters, whatever the font. The base line shares that height as the font
+shares its own: 0.936 of the size under the top of the line for Calibri, 0.972 for Arial. LibreOffice put it a whole size
+under the top for every font, so the first line of every box stood too low, by 6.4% of the size in Calibri.
+
+Lines that are narrower than 100%: PowerPoint takes all of that from above the base line and leaves the room below as it is.
+LibreOffice took a fifth of it from below.
+
+Space before and after a paragraph in percent is a share of the line, 1.2 times the size. LibreOffice took a share of the size.
+
+The sign of a list stands on the base line of its words. LibreOffice put a sign of a symbol font into the middle of the
+line, a twentieth of the size higher.
+
+The height of a line, the narrower lines and the sign of a list are only for text that the import marks with its own
+line spacing ("font independent"), which it does for PowerPoint's. The space in percent is changed where the file is read
+(the text of DrawingML), so it holds for the text of a shape in an Excel file too. That was measured in PowerPoint's pages
+only; in Excel's it is taken to be the same and not measured.
+
+--- a/editeng/source/editeng/impedit3.cxx
++++ b/editeng/source/editeng/impedit3.cxx
+@@ -1507,7 +1507,16 @@
+                 double fProportionalScale = double(nPropLineSpace) / 100.0;
+                 constexpr const double f80Percent = 8.0 / 10.0;
+                 double fSpacingFactor = maScalingParameters.fSpacingY;
+-                if (nPropLineSpace && nPropLineSpace < 100)
++                if (nPropLineSpace && nPropLineSpace < 100 && IsFixedCellHeight())
++                {
++                    // Quillnest: PowerPoint takes all of a narrower line from above its base line
++                    // and leaves the room below as it is.
++                    const sal_uInt16 nBelow = pLine->GetHeight() > pLine->GetMaxAscent() ? pLine->GetHeight() - pLine->GetMaxAscent() : 0;
++                    sal_uInt16 nHeight = basegfx::fround(pLine->GetHeight() * fProportionalScale * fSpacingFactor);
++                    pLine->SetMaxAscent(nHeight > nBelow ? nHeight - nBelow : 0);
++                    pLine->SetHeight(nHeight, pLine->GetTxtHeight());
++                }
++                else if (nPropLineSpace && nPropLineSpace < 100)
+                 {
+                     // Adapted code from sw/source/core/text/itrform2.cxx
+                     sal_uInt16 nAscent = pLine->GetMaxAscent();
+@@ -3116,8 +3125,17 @@
+ 
+     if ( IsFixedCellHeight() )
+     {
+-        nAscent = sal::static_int_cast< sal_uInt16 >( rFont.GetFontHeight() );
+-        nDescent= sal::static_int_cast< sal_uInt16 >( ImplCalculateFontIndependentLineSpacing( rFont.GetFontHeight() ) - nAscent );
++        // Quillnest: a line of PowerPoint is 1.2 times as high as its letters, whatever the font. The base line
++        // shares that height as the font shares its own: 0.936 of the size above it for Calibri, 0.972 for Arial.
++        // It was the whole size, so the first line of every box stood too low.
++        const sal_Int32 nLine = ImplCalculateFontIndependentLineSpacing( rFont.GetFontHeight() );
++        const tools::Long nAbove = aMetric.GetAscent();
++        const tools::Long nBelow = aMetric.GetDescent();
++        if ( nAbove > 0 && nBelow > 0 )
++            nAscent = sal::static_int_cast< sal_uInt16 >( basegfx::fround( double(nLine) * nAbove / ( nAbove + nBelow ) ) );
++        else
++            nAscent = sal::static_int_cast< sal_uInt16 >( rFont.GetFontHeight() );
++        nDescent= sal::static_int_cast< sal_uInt16 >( nLine - nAscent );
+     }
+     else
+     {
+--- a/editeng/source/outliner/outliner.cxx
++++ b/editeng/source/outliner/outliner.cxx
+@@ -30,6 +30,7 @@
+ #include "paralist.hxx"
+ #include <editeng/outlobj.hxx>
+ #include <outleeng.hxx>
++#include <impedit.hxx>
+ #include "outlundo.hxx"
+ #include <editeng/eeitem.hxx>
+ #include <editeng/editstat.hxx>
+@@ -906,7 +907,9 @@
+         {
+             vcl::Font aBulletFont( ImpCalcBulletFont( nPara ) );
+             // Use baseline
+-            bool bSymbol = pFmt->GetNumberingType() == SVX_NUM_CHAR_SPECIAL;
++            // Quillnest: in PowerPoint a bullet stands on the base line of its text. Here it stood in the middle
++            // of the line, a twentieth of its size too high. Text of PowerPoint is known by its lines of one height.
++            bool bSymbol = pFmt->GetNumberingType() == SVX_NUM_CHAR_SPECIAL && !pEditEngine->getImpl().IsFixedCellHeight();
+             aBulletFont.SetAlignment( bSymbol ? ALIGN_BOTTOM : ALIGN_BASELINE );
+             vcl::Font aOldFont = rOutDev.GetFont();
+             rOutDev.SetFont( aBulletFont );
+--- a/oox/inc/drawingml/textspacing.hxx
++++ b/oox/inc/drawingml/textspacing.hxx
+@@ -54,8 +54,10 @@
+             }
+         sal_Int32 toMargin( float fFontSize ) const
+             {
++                // Quillnest: space before and after a paragraph in percent is a share of the height of
++                // a line in Office, 1.2 times the size of the letters, not of that size.
+                 if ( nUnit == Unit::Percent )
+-                    return GetTextSpacingPoint(static_cast<sal_Int32>((fFontSize*nValue)/1000));
++                    return GetTextSpacingPoint(static_cast<sal_Int32>((fFontSize*1.2*nValue)/1000));
+                 else
+                     return nValue;
+             }

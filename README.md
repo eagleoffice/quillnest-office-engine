@@ -7,10 +7,10 @@ To get the source of the engine, put LibreOffice's own source together from its 
 ```
 cat sources/libreoffice-26.8.4.1.tar.xz.part-* | tar -xJ
 cd libreoffice-26.8.4.1
-for p in ../patches/*.patch; do patch -p1 < $p; done
+for p in $(ls -v ../patches/*.patch); do patch -p1 < $p; done
 ```
 
-Each patch says at its top what it changes and why.
+`ls -v` keeps the order of the numbers, so 100 comes after 99. Each patch says at its top what it changes and why.
 
 To build it, copy `android.input` or `desktop.input` to `autogen.input`, then run `./autogen.sh` and `make build`. LibreOffice's own guide has what a computer needs for that.
 

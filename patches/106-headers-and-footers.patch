@@ -1,0 +1,45 @@
+The header and the footer of a sheet stand as in Excel, and name the workbook as Excel does.
+
+Measured in Excel's own pages of ten workbooks of the test files: the line of a header stands a point below the place
+that the header margin and the height of its font give it (0.9 to 1.2 points), and the line of a footer 1.8 points
+above its place (1.7 to 2.0), whatever the size of the letters and the scale of the sheet. In Calibri 11 with margins
+of 0.3 inches that is 33.1 points from the top and 26.4 from the bottom of the page (WithVariousData.xlsx), where
+ours stood at 32.0 and 24.6.
+
+The name of the workbook (&F): Excel prints it as Windows shows it, and Windows hides the ending of a known kind of
+file unless its user changed that. All of Excel's pages here say "45544", not "45544.xlsx". 23 sheets in 5 workbooks
+of the test files name their file, 36 pages in one of them.
+
+Only for files that are opened for their pages on paper (patch 12).
+
+--- a/sc/source/ui/view/printfun.cxx
++++ b/sc/source/ui/view/printfun.cxx
+@@ -1108,6 +1108,15 @@
+     else
+         aFieldData.aShortDocName = aFieldData.aLongDocName = aFieldData.aTitle;
+ 
++    // Quillnest: Excel prints the name of a workbook as Windows shows it, and Windows hides the ending of a known kind of
++    // file unless its user changed that: "Budget", not "Budget.xlsx", in every header of the test pages.
++    if ( rDoc.IsExcelPages() )
++    {
++        const sal_Int32 nDot = aFieldData.aShortDocName.lastIndexOf( '.' );
++        if ( nDot > 0 && aFieldData.aShortDocName.getLength() - nDot <= 5 )
++            aFieldData.aShortDocName = aFieldData.aShortDocName.copy( 0, nDot );
++    }
++
+     //  Printer settings (Orientation, Paper) at DoPrint
+ }
+ 
+@@ -1821,6 +1830,12 @@
+ 
+     const ScPrintHFParam& rParam = bHeader ? aHdr : aFtr;
+ 
++    // Quillnest: the line of a header stands a point below the place that its margin and its font give it in Excel's own
++    // pages, and the line of a footer 1.8 points above it, at every size of letters and every scale of the sheet
++    // (0.9 to 1.2 and 1.7 to 2.0 points in ten workbooks).
++    if ( rDoc.IsExcelPages() && nZoom > 0 )
++        nStartY += bHeader ? tools::Long( 20.0 * 100.0 / nZoom + 0.5 ) : -tools::Long( 36.0 * 100.0 / nZoom + 0.5 );
++
+     pDev->SetMapMode( aTwipMode );          // Head-/Footlines in Twips
+ 
+     bool bFirst = 0 == nPageNo && !rParam.bSharedFirst;

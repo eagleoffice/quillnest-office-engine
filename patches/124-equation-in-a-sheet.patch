@@ -1,0 +1,304 @@
+An equation in a text box of a workbook was not shown: the box was empty, and a save wrote it empty, after a question of
+the app. Now the equation is read, shown and kept.
+
+Reading: the equation stands in the paragraph as a choice for programs that know "a14" (mc:AlternateContent inside a:p,
+with a14:m and the Office MathML in it). The import refused every choice but its known ones, so it took the other branch,
+which is often empty. It now takes "a14" where the choice stands inside a paragraph, which is where the equation import
+already waits for it. This is the import of drawings, so it holds for a text box of a presentation in the same way.
+
+An equation can only be shown when it is all that its box holds: it becomes an object in place of the box. Everywhere
+else LibreOffice drops an equation without a trace: in a box that holds other words too or more than one paragraph, and
+in a cell of a table. So the other branch of the choice, the words that the file gives in place of the equation, is read
+as well, as it was when the choice was not taken, and its runs are marked. Only the box that shows the equation itself
+takes them out again. Everything else shows the words as it did before this change, and they are not lost.
+
+Writing: an equation of a sheet was written as a picture of itself and nothing else. It is now written as a text box
+with the equation in its paragraph, in the same form, with an empty fallback. Excel was seen to show an equation in this
+form: its own PDF of a file that carries one shows it (the file was written by another program, not by this code).
+
+Not done and not proven: a file written by this code was not opened in Excel. Excel's own files put the choice round
+the whole shape, with plain words as the fallback: those are still shown as the plain words and saved so, and the app
+asks before that save because the equation is counted before and after. The box round an equation is written without
+fill and line. An equation beside other words in one box is still not shown as an equation.
+
+--- a/oox/inc/drawingml/textparagraph.hxx
++++ b/oox/inc/drawingml/textparagraph.hxx
+@@ -85,6 +85,14 @@
+     }
+     formulaimport::XmlStreamBuilder & GetMathXml();
+ 
++    /// Quillnest (G-223): a run that the file gives in place of the equation of this paragraph. It is a run like the
++    /// others, so everything that can't show an equation shows these words, as it always did.
++    void addMathFallbackRun(const TextRunPtr& pRun) { maRuns.push_back(pRun); maMathFallbackRuns.push_back(pRun); }
++    /// Whether the paragraph holds nothing beside its equation and the words for it.
++    bool isEmptyBesideMath() const;
++    /// Takes the words for the equation out again: for the one box that shows the equation itself.
++    void dropMathFallback();
++
+     /** Returns whether textparagraph had a rPr tag in it that alters it visually
+      *
+      *  For instance _lang_ doesn't have a visual effect.
+@@ -98,6 +106,7 @@
+     TextRunVector               maRuns;
+     // temporarily store this here
+     std::unique_ptr<formulaimport::XmlStreamBuilder> m_pMathXml;
++    TextRunVector               maMathFallbackRuns;
+ };
+ 
+ }
+--- a/oox/source/core/contexthandler2.cxx
++++ b/oox/source/core/contexthandler2.cxx
+@@ -248,11 +248,17 @@
+                     u"cx4"
+                 };
+ 
++                // Quillnest (G-223): a choice that stands inside a paragraph of a drawing can only hold an equation
++                // (a14:m), and that is read. So it is taken there; its other branch is often empty, as in files of
++                // OnlyOffice, and the equation was then an empty box. Around a whole shape a14 is still not taken.
++                const bool bInParagraph = getCurrentElement() == A_TOKEN(p);
++
+                 for (size_t pos = 0; pos != std::u16string_view::npos;)
+                 {
+                     // 'Requires' is a space-separated list
+                     auto ns = o3tl::getToken(aRequires, u' ', pos);
+-                    if (!ns.empty() && std::find(std::begin(aSupportedNS), std::end(aSupportedNS), ns) == std::end(aSupportedNS))
++                    if (!ns.empty() && !(bInParagraph && ns == u"a14")
++                        && std::find(std::begin(aSupportedNS), std::end(aSupportedNS), ns) == std::end(aSupportedNS))
+                         return false;
+                 }
+ 
+@@ -264,6 +270,10 @@
+         case MCE_TOKEN( Fallback ):
+             if( !isMCEStateEmpty() && getMCEState() == MCE_STATE::Started )
+                 break;
++            // Quillnest (G-223): inside a paragraph the other branch is read as well, after a choice that was taken. The
++            // paragraph keeps its words aside, for a box that can't show the equation: see TextParagraphContext.
++            if (!isMCEStateEmpty() && getMCEState() == MCE_STATE::FoundChoice && getCurrentElement() == A_TOKEN(p))
++                break;
+             return false;
+         default:
+             {
+--- a/oox/source/drawingml/shape.cxx
++++ b/oox/source/drawingml/shape.cxx
+@@ -987,13 +987,17 @@
+         {
+             if (it->HasMathXml())
+             {
+-                if (!mpTextBody->isEmpty() || pMathXml != nullptr)
++                // Quillnest (G-223): an equation can only be shown when it is all that the box holds. The words that the
++                // file gives in its place don't count, and go when the equation is shown. Beside other words the
++                // equation is dropped as before, and those words stay.
++                if (mpTextBody->getParagraphs().size() != 1 || !it->isEmptyBesideMath() || pMathXml != nullptr)
+                 {
+                     SAL_WARN("oox.drawingml", "losing a Math object...");
+                 }
+                 else
+                 {
+                     pMathXml = &it->GetMathXml();
++                    it->dropMathFallback();
+                 }
+             }
+         }
+--- a/oox/source/drawingml/textbodycontext.cxx
++++ b/oox/source/drawingml/textbodycontext.cxx
+@@ -57,6 +57,8 @@
+ protected:
+     TextParagraph& mrParagraph;
+     ListNumberingState& mrListNumberingState;
++    /// Quillnest (G-223): the choice that was read last held an equation
++    bool mbMathOfChoice = false;
+ };
+ 
+ }
+@@ -80,6 +82,24 @@
+ 
+ ContextHandlerRef TextParagraphContext::onCreateContext( sal_Int32 aElementToken, const AttributeList& rAttribs )
+ {
++    // Quillnest (G-223): what a file gives in place of an equation that was read from the same choice is read as well,
++    // as it was when the choice was not taken, and its runs are marked. Only a box that shows the equation itself takes
++    // these words out again (Shape::createAndInsert). After any other choice that was taken its other branch is not read.
++    const bool bSpare = getCurrentElementWithMce() == MCE_TOKEN(Fallback) && !isMCEStateEmpty()
++                        && getMCEState() == MCE_STATE::FoundChoice;
++    if (aElementToken == OOX_TOKEN(a14, m))
++        mbMathOfChoice = getCurrentElementWithMce() == MCE_TOKEN(Choice);
++    else if (!bSpare)
++        mbMathOfChoice = false;
++    if (bSpare && (!mbMathOfChoice || aElementToken == OOX_TOKEN(a14, m)))
++        return nullptr;
++    auto addRun = [this, bSpare](const TextRunPtr& pRun) {
++        if (bSpare)
++            mrParagraph.addMathFallbackRun(pRun);
++        else
++            mrParagraph.addRun(pRun);
++    };
++
+     // EG_TextRun
+     switch( aElementToken )
+     {
+@@ -87,20 +107,20 @@
+         case W_TOKEN( r ):
+         {
+             TextRunPtr pRun = std::make_shared<TextRun>();
+-            mrParagraph.addRun( pRun );
++            addRun( pRun );
+             return new RegularTextRunContext( *this, std::move(pRun) );
+         }
+         case A_TOKEN( br ): // "CT_TextLineBreak" Soft return line break (vertical tab).
+         {
+             TextRunPtr pRun = std::make_shared<TextRun>();
+             pRun->setLineBreak();
+-            mrParagraph.addRun( pRun );
++            addRun( pRun );
+             return new RegularTextRunContext( *this, std::move(pRun) );
+         }
+         case A_TOKEN( fld ):    // "CT_TextField" Text Field.
+         {
+             auto pField = std::make_shared<TextField>();
+-            mrParagraph.addRun( pField );
++            addRun( pField );
+             return new TextFieldContext( *this, rAttribs, *pField );
+         }
+         case A_TOKEN( pPr ):
+--- a/oox/source/drawingml/textparagraph.cxx
++++ b/oox/source/drawingml/textparagraph.cxx
+@@ -19,6 +19,7 @@
+ 
+ #include <com/sun/star/text/WritingMode2.hpp>
+ #include <drawingml/textparagraph.hxx>
++#include <algorithm>
+ #include <oox/drawingml/drawingmltypes.hxx>
+ #include <drawingml/textcharacterproperties.hxx>
+ #include <svtools/unitconv.hxx>
+@@ -207,6 +208,29 @@
+     }
+ }
+ 
++bool TextParagraph::isEmptyBesideMath() const
++{
++    // as TextBody::isEmpty(): at most one run, and that one without text
++    const TextRun* pOwn = nullptr;
++    for (const TextRunPtr& pRun : maRuns)
++    {
++        if (std::find(maMathFallbackRuns.begin(), maMathFallbackRuns.end(), pRun) != maMathFallbackRuns.end())
++            continue;
++        if (pOwn)
++            return false;
++        pOwn = pRun.get();
++    }
++    return !pOwn || pOwn->getText().isEmpty();
++}
++
++void TextParagraph::dropMathFallback()
++{
++    std::erase_if(maRuns, [this](const TextRunPtr& pRun) {
++        return std::find(maMathFallbackRuns.begin(), maMathFallbackRuns.end(), pRun) != maMathFallbackRuns.end();
++    });
++    maMathFallbackRuns.clear();
++}
++
+ formulaimport::XmlStreamBuilder & TextParagraph::GetMathXml()
+ {
+     if (!m_pMathXml)
+--- a/oox/source/export/shapes.cxx
++++ b/oox/source/export/shapes.cxx
+@@ -2798,10 +2798,51 @@
+     xPropSet->getPropertyValue(u"Model"_ustr) >>= xMathModel;
+     assert(xMathModel.is());
+     assert(GetDocumentType() != DOCUMENT_DOCX); // should be written in DocxAttributeOutput
+-    SAL_WARN_IF(GetDocumentType() == DOCUMENT_XLSX, "oox.shape", "Math export to XLSX isn't tested, should it happen here?");
+     const OString cNvPr_id = OString::number(GetNewShapeID(xShape));
+     const OUString shapeName = GetShapeName(xShape);
+ 
++    // Quillnest (G-223): on a sheet the equation is written inside the paragraph of a text box, with no other way to
++    // show it beside it. Excel reads that (seen in a page that Excel printed of such a file), and so do we, while a
++    // choice around the whole shape is one that we would not take when the file is opened again. A sheet's drawing
++    // has no nvPr, and each of its shapes names its macro and its linked cell.
++    if (GetDocumentType() == DOCUMENT_XLSX)
++    {
++        mpFS->startElementNS(mnXmlNamespace, XML_sp, XML_macro, "", XML_textlink, "");
++        mpFS->startElementNS(mnXmlNamespace, XML_nvSpPr);
++        mpFS->startElementNS(mnXmlNamespace, XML_cNvPr, XML_id, cNvPr_id, XML_name, shapeName);
++        AddExtLst(mpFS, xPropSet);
++        mpFS->endElementNS(mnXmlNamespace, XML_cNvPr);
++        mpFS->singleElementNS(mnXmlNamespace, XML_cNvSpPr, XML_txBox, "1");
++        mpFS->endElementNS(mnXmlNamespace, XML_nvSpPr);
++        mpFS->startElementNS(mnXmlNamespace, XML_spPr);
++        WriteShapeTransformation(xShape, XML_a);
++        WritePresetShape("rect"_ostr);
++        mpFS->singleElementNS(XML_a, XML_noFill);
++        mpFS->endElementNS(mnXmlNamespace, XML_spPr);
++        mpFS->startElementNS(mnXmlNamespace, XML_txBody);
++        mpFS->startElementNS(XML_a, XML_bodyPr, XML_wrap, "square", XML_lIns, "0", XML_tIns, "0", XML_rIns, "0",
++                             XML_bIns, "0", XML_rtlCol, "0", XML_anchor, "t");
++        mpFS->singleElementNS(XML_a, XML_noAutofit);
++        mpFS->endElementNS(XML_a, XML_bodyPr);
++        mpFS->singleElementNS(XML_a, XML_lstStyle);
++        mpFS->startElementNS(XML_a, XML_p);
++        mpFS->startElementNS(XML_mc, XML_AlternateContent, FSNS(XML_xmlns, XML_mc), mpFB->getNamespaceURL(OOX_NS(mce)));
++        mpFS->startElementNS(XML_mc, XML_Choice, FSNS(XML_xmlns, XML_a14), mpFB->getNamespaceURL(OOX_NS(a14)),
++                             XML_Requires, "a14");
++        mpFS->startElementNS(XML_a14, XML_m);
++        if (oox::FormulaImExportBase* const pFormula = dynamic_cast<oox::FormulaImExportBase*>(xMathModel.get()))
++            pFormula->writeFormulaOoxml(GetFS(), GetFB()->getVersion(), GetDocumentType(),
++                                        FormulaImExportBase::eFormulaAlign::INLINE);
++        mpFS->endElementNS(XML_a14, XML_m);
++        mpFS->endElementNS(XML_mc, XML_Choice);
++        mpFS->singleElementNS(XML_mc, XML_Fallback);
++        mpFS->endElementNS(XML_mc, XML_AlternateContent);
++        mpFS->endElementNS(XML_a, XML_p);
++        mpFS->endElementNS(mnXmlNamespace, XML_txBody);
++        mpFS->endElementNS(mnXmlNamespace, XML_sp);
++        return;
++    }
++
+     // ECMA standard does not actually allow oMath outside of
+     // WordProcessingML so write a MCE like PPT 2010 does
+     mpFS->startElementNS(XML_mc, XML_AlternateContent);
+--- a/sc/source/filter/xcl97/xcl97rec.cxx
++++ b/sc/source/filter/xcl97/xcl97rec.cxx
+@@ -77,6 +77,7 @@
+ #include <com/sun/star/chart2/XChartTypeContainer.hpp>
+ #include <com/sun/star/chart2/XChartDocument.hpp>
+ 
++#include <comphelper/classids.hxx>
+ #include <comphelper/diagnose_ex.hxx>
+ #include <comphelper/seqstream.hxx>
+ #include <comphelper/sequenceashashmap.hxx>
+@@ -1362,10 +1363,36 @@
+ void XclObjOle::SaveXml( XclExpXmlStream& rStrm )
+ {
+     const Graphic* pGraphic = rOleObj.GetGraphic();
+-    if( HasData() || !pGraphic || !mxShape.is() )
++    if( HasData() || !mxShape.is() )
+         return;
+ 
+     const sax_fastparser::FSHelperPtr pDrawing = rStrm.GetCurrentStream();
++
++    // Quillnest (G-223): an equation is written as an equation, in a text box as Excel keeps it. It was written as
++    // a picture alone, so a workbook lost every equation with its first save.
++    bool bMath = false;
++    try
++    {
++        const Reference<embed::XEmbeddedObject>& xObj = rOleObj.GetObjRef();
++        bMath = xObj.is() && SvGlobalName(xObj->getClassID()) == SvGlobalName(SO3_SM_CLASSID);
++    }
++    catch (const uno::Exception&)
++    {
++    }
++    if (bMath)
++    {
++        ShapeExport aMath(XML_xdr, pDrawing, nullptr, &rStrm, drawingml::DOCUMENT_XLSX);
++        pDrawing->startElement(FSNS(XML_xdr, XML_twoCellAnchor), XML_editAs, "oneCell");
++        XclObjAny::WriteFromTo(rStrm, mxShape, GetTab());
++        aMath.WriteMathShape(mxShape);
++        pDrawing->singleElement(FSNS(XML_xdr, XML_clientData));
++        pDrawing->endElement(FSNS(XML_xdr, XML_twoCellAnchor));
++        return;
++    }
++
++    if (!pGraphic)
++        return;
++
+     PictureExport aDML( XML_xdr, pDrawing, nullptr, &rStrm, drawingml::DOCUMENT_XLSX );
+     pDrawing->startElement( FSNS( XML_xdr, XML_twoCellAnchor ), XML_editAs, "oneCell" );
+     XclObjAny::WriteFromTo( rStrm, mxShape, GetTab() );

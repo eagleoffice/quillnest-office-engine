@@ -1,0 +1,185 @@
+A presentation can say that its first slide has another number than 1 (firstSlideNum in a PPTX, the first page number of
+the document atom in a PPT). Nothing read it: the slide numbers on the slides began at 1, and a save wrote the file
+without it, so that PowerPoint counted from 1 too.
+
+The document now keeps the number (0 to 9999, as PowerPoint allows), the field "slide number" counts from it, the settings
+of the document have it as "FirstSlideNumber", and both formats read and write it. It is written into a PPTX only when it
+is not 1, as PowerPoint does.
+
+ODP has no place of its own for it: there it is kept in the settings of the document, which this engine reads again and
+other programs do not.
+
+--- a/oox/source/ppt/presentationfragmenthandler.cxx
++++ b/oox/source/ppt/presentationfragmenthandler.cxx
+@@ -822,6 +822,19 @@ void PresentationFragmentHandler::finalizeImport()
+     {
+     case PPT_TOKEN( presentation ):
+         mbEmbedTrueTypeFonts = rAttribs.getBool(XML_embedTrueTypeFonts, false);
++        // Quillnest: the number of the first slide. It was not read, so a deck that begins at 5 showed its numbers from 1.
++        if (const sal_Int32 nFirst = rAttribs.getInteger(XML_firstSlideNum, 1); nFirst != 1 && nFirst >= 0 && nFirst <= 9999)
++        {
++            try
++            {
++                uno::Reference<beans::XPropertySet> xDocSettings(getFilter().getModelFactory()->createInstance(u"com.sun.star.document.Settings"_ustr), uno::UNO_QUERY);
++                if (xDocSettings.is())
++                    xDocSettings->setPropertyValue(u"FirstSlideNumber"_ustr, uno::Any(nFirst));
++            }
++            catch (const uno::Exception&)
++            {
++            }
++        }
+         return this;
+     case PPT_TOKEN( sldMasterIdLst ):
+     case PPT_TOKEN( notesMasterIdLst ):
+--- a/sd/inc/drawdoc.hxx
++++ b/sd/inc/drawdoc.hxx
+@@ -26,6 +26,7 @@
+ #include <vcl/prntypes.hxx>
+ #include <xmloff/autolayout.hxx>
+ 
++#include <algorithm>
+ #include <vector>
+ #include <memory>
+ #include <optional>
+@@ -391,6 +392,7 @@ private:
+     LanguageType        meLanguageCJK;
+     LanguageType        meLanguageCTL;
+     SvxNumType          mePageNumType;
++    sal_Int32           mnFirstSlideNumber = 1; ///< Quillnest: the number that the first slide shows, as PowerPoint keeps it
+     ::sd::DrawDocShellRef   mxAllocedDocShRef;   // => AllocModel()
+     bool                mbAllocDocSh;       // => AllocModel()
+     DocumentType        meDocType;
+@@ -611,6 +613,9 @@ public:
+ 
+     SAL_DLLPRIVATE SvxNumType          GetPageNumType() const override;
+     SAL_DLLPRIVATE void                SetPageNumType(SvxNumType eType) { mePageNumType = eType; }
++    /// Quillnest: the number of the first slide, 0 to 9999; the numbers on slides and notes count from it.
++    sal_Int32 GetFirstSlideNumber() const { return mnFirstSlideNumber; }
++    void SetFirstSlideNumber(sal_Int32 nNumber) { mnFirstSlideNumber = std::clamp<sal_Int32>(nNumber, 0, 9999); }
+     OUString CreatePageNumValue(sal_uInt16 nNum) const;
+ 
+     SAL_DLLPRIVATE DocumentType        GetDocumentType() const { return meDocType; }
+--- a/sd/source/filter/eppt/eppt.cxx
++++ b/sd/source/filter/eppt/eppt.cxx
+@@ -687,6 +687,18 @@ bool PPTWriter::ImplCreateDocument()
+     else if ( ( nWidth == 0x1860 ) && ( nHeight == 0x10e0 ) )
+         nSlideType = EPP_SLIDESIZE_TYPEA4PAPER;
+ 
++    // Quillnest: the number of the first slide
++    sal_Int32 nFirstSlideNumber = 1;
++    try
++    {
++        css::uno::Reference<css::beans::XPropertySet> xSettings(mXModel->createInstance(u"com.sun.star.document.Settings"_ustr), css::uno::UNO_QUERY);
++        if (xSettings.is())
++            xSettings->getPropertyValue(u"FirstSlideNumber"_ustr) >>= nFirstSlideNumber;
++    }
++    catch (const css::uno::Exception&)
++    {
++    }
++
+     mpPptEscherEx->OpenContainer( EPP_Document );
+     // CREATE DOCUMENT ATOM
+     mpPptEscherEx->AddAtom( 40, EPP_DocumentAtom, 1 );
+@@ -698,7 +710,7 @@ bool PPTWriter::ImplCreateDocument()
+     mpPptEscherEx->InsertPersistOffset( EPP_MAINNOTESMASTER_PERSIST_KEY, mpStrm->Tell() );
+     mpStrm->WriteUInt32( 0 )                        // Reference to NotesMaster ( 0 if none );
+            .WriteUInt32( 0 )                        // Reference to HandoutMaster ( 0 if none );
+-           .WriteInt16( 1 )                         // Number of the first slide;
++           .WriteInt16( static_cast<sal_Int16>(nFirstSlideNumber) ) // Number of the first slide;
+            .WriteUInt16( nSlideType )                           // Size of the document slides ( default: EPP_SLIDESIZETYPEONSCREEN )
+            .WriteUChar( 0 )                         // bool1 indicates if document was saved with embedded true type fonts
+            .WriteUChar( 0 )                         // bool1 indicates if the placeholders on the title slide are omitted
+--- a/sd/source/filter/eppt/pptx-epptooxml.cxx
++++ b/sd/source/filter/eppt/pptx-epptooxml.cxx
+@@ -555,6 +555,17 @@ bool PowerPointExport::exportDocument()
+     auto pAttributes = presentationNamespaces(*this);
+     if (mbEmbedFonts)
+         pAttributes->add(XML_embedTrueTypeFonts, "1");
++    // Quillnest: the number of the first slide, when it is not 1
++    try
++    {
++        uno::Reference<beans::XPropertySet> xSettings(mXModel->createInstance(u"com.sun.star.document.Settings"_ustr), uno::UNO_QUERY);
++        sal_Int32 nFirst = 1;
++        if (xSettings.is() && (xSettings->getPropertyValue(u"FirstSlideNumber"_ustr) >>= nFirst) && nFirst != 1)
++            pAttributes->add(XML_firstSlideNum, OString::number(nFirst));
++    }
++    catch (const uno::Exception&)
++    {
++    }
+     mPresentationFS->startElementNS(XML_p, XML_presentation, pAttributes);
+ 
+     mXStatusIndicator = getStatusIndicator();
+--- a/sd/source/filter/ppt/pptin.cxx
++++ b/sd/source/filter/ppt/pptin.cxx
+@@ -577,6 +577,9 @@ bool ImplSdPPTImport::Import()
+         }
+     }
+ 
++    // Quillnest: the number of the first slide
++    mrDoc.SetFirstSlideNumber(aDocAtom.n1stPageNumber);
++
+     if (pDocShell)
+     {
+         Size aVisAreaSize;
+--- a/sd/source/ui/app/sdmod2.cxx
++++ b/sd/source/ui/app/sdmod2.cxx
+@@ -239,7 +239,8 @@ IMPL_LINK(SdModule, CalcFieldValueHdl, EditFieldInfo*, pInfo, void)
+             }
+             else
+             {
+-                nPgNum = (pPage->GetPageNum() - 1) / 2 + 1;
++                // Quillnest: counted from the number that the file gives its first slide
++                nPgNum = (pPage->GetPageNum() - 1) / 2 + pDoc->GetFirstSlideNumber();
+             }
+             aRepresentation = pDoc->CreatePageNumValue(static_cast<sal_uInt16>(nPgNum));
+         }
+--- a/sd/source/ui/unoidl/UnoDocumentSettings.cxx
++++ b/sd/source/ui/unoidl/UnoDocumentSettings.cxx
+@@ -147,7 +147,8 @@ enum SdDocumentSettingsPropertyHandles
+     ,HANDLE_SLIDESPERHANDOUT, HANDLE_HANDOUTHORIZONTAL,
+     HANDLE_EMBED_FONTS, HANDLE_EMBED_USED_FONTS,
+     HANDLE_EMBED_LATIN_SCRIPT_FONTS, HANDLE_EMBED_ASIAN_SCRIPT_FONTS, HANDLE_EMBED_COMPLEX_SCRIPT_FONTS,
+-    HANDLE_IMAGE_PREFERRED_DPI
++    HANDLE_IMAGE_PREFERRED_DPI,
++    HANDLE_FIRST_SLIDE_NUMBER
+ };
+ 
+ }
+@@ -217,6 +218,7 @@ enum SdDocumentSettingsPropertyHandles
+             { u"EmbedAsianScriptFonts"_ustr,   HANDLE_EMBED_ASIAN_SCRIPT_FONTS,   cppu::UnoType<bool>::get(), 0,  0 },
+             { u"EmbedComplexScriptFonts"_ustr, HANDLE_EMBED_COMPLEX_SCRIPT_FONTS, cppu::UnoType<bool>::get(), 0,  0 },
+             { u"ImagePreferredDPI"_ustr, HANDLE_IMAGE_PREFERRED_DPI, cppu::UnoType<sal_Int32>::get(), 0,  0 },
++            { u"FirstSlideNumber"_ustr, HANDLE_FIRST_SLIDE_NUMBER, cppu::UnoType<sal_Int32>::get(), 0,  0 },
+         };
+ 
+         rtl::Reference<PropertySetInfo> xInfo = new PropertySetInfo( aCommonSettingsInfoMap );
+@@ -1049,6 +1051,18 @@ DocumentSettings::_setPropertyValues(const PropertyMapEntry** ppEntries,
+             }
+             break;
+ 
++            case HANDLE_FIRST_SLIDE_NUMBER:
++            {
++                sal_Int32 nNumber = 1;
++                if ((*pValues >>= nNumber) && nNumber >= 0 && nNumber <= 9999)
++                {
++                    bChanged = pDoc->GetFirstSlideNumber() != nNumber;
++                    pDoc->SetFirstSlideNumber(nNumber);
++                    bOk = true;
++                }
++            }
++            break;
++
+             default:
+                 throw UnknownPropertyException( OUString::number((*ppEntries)->mnHandle), static_cast<cppu::OWeakObject*>(this));
+         }
+@@ -1329,6 +1343,10 @@ DocumentSettings::_getPropertyValues(
+             }
+             break;
+ 
++            case HANDLE_FIRST_SLIDE_NUMBER:
++                *pValue <<= pDoc->GetFirstSlideNumber();
++            break;
++
+             default:
+                 throw UnknownPropertyException( OUString::number((*ppEntries)->mnHandle), static_cast<cppu::OWeakObject*>(this));
+         }

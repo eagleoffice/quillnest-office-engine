@@ -1,0 +1,95 @@
+An old Word file that was written on a Macintosh keeps each picture twice: a small Windows picture that says "Use Word
+6.0c or later to view Macintosh picture", and behind it the real picture in the Macintosh's own format (PICT). For every
+such picture the import read from its start to the END OF THE WHOLE FILE and kept all of that as the picture. A file of
+3.8 MB with 318 of them became 160 MB when saved, took one to two minutes for it, and showed the note instead of each
+picture.
+
+The import now reads only the bytes that belong to the picture. In a file from a Macintosh (envr 1 in the head of the
+file) it finds the end of the Windows picture by walking its records, and reads the PICT behind it. The length in the
+head of the Windows picture is not used: Word writes a wrong one there (83 words for 133).
+
+The file of the audit, opened without a network: 336 pages as before, none of the 146 lines of that note left in the
+text of its pages, the equations of the one page that was looked at shown; saved as DOCX 1.1 MB (was 159.9 MB), as DOC
+1.5 MB (was 162.3 MB), in 3 and 8 seconds.
+
+Where no PICT can be read behind the Windows picture, because nothing is left there, or only a few odd bytes, or a broken
+one, the Windows picture is shown and kept. Some files that name the Macintosh hold whole Windows pictures only.
+
+The drawn pages of 171 other old Word files (Apache POI's test files and three odd ones) are the same as before, dot for
+dot at 40 dots an inch, for the first twelve pages of each.
+
+--- a/sw/source/filter/ww8/ww8graf2.cxx
++++ b/sw/source/filter/ww8/ww8graf2.cxx
+@@ -264,8 +264,23 @@
+             return false;
+     }
+ 
++    // Quillnest (G-740): only the bytes of this picture are read. The readers of pictures take a stream to its
++    // end, so each picture of a text from a Macintosh was the note "Use Word 6.0c or later to view Macintosh
++    // picture" with all of the file behind it: the picture itself was never shown, and a file of 3.8 MB with
++    // 318 pictures was saved as 160 MB.
++    if (!checkSeek(*pSt, nPosFc) || rPic.lcb <= rPic.cbHeader)
++        return false;
++    const sal_uInt64 nLeft = pSt->remainingSize();
++    const sal_uInt64 nPicLen = std::min<sal_uInt64>(rPic.lcb - rPic.cbHeader, nLeft);
++    if (nPicLen < 18)
++        return false;
++    std::vector<sal_uInt8> aPicBytes(nPicLen);
++    if (pSt->ReadBytes(aPicBytes.data(), nPicLen) != nPicLen)
++        return false;
++
+     GDIMetaFile aWMF;
+-    bool bOk = checkSeek(*pSt, nPosFc) && ReadWindowMetafile( *pSt, aWMF );
++    SvMemoryStream aWmfStream(aPicBytes.data(), nPicLen, StreamMode::READ);
++    bool bOk = ReadWindowMetafile(aWmfStream, aWMF);
+ 
+     if (!bOk || pSt->GetError() || !aWMF.GetActionSize())
+         return false;
+@@ -280,16 +295,41 @@
+     // The WMF only says "Please use Word 6.0c" and Mac-Pict follows but without
+     // the first 512 Bytes which are not relevant in a MAC-PICT (they are not
+     // interpreted)
++    // Where the WMF ends is found by going through its records to the last one. The length in its head is not to be
++    // trusted: Word writes 83 words there for a note of 133.
++    sal_uInt64 nWmfLen = 0;
++    {
++        sal_uInt64 nAt = 18;
++        if (aPicBytes[0] == 0xD7 && aPicBytes[1] == 0xCD && aPicBytes[2] == 0xC6 && aPicBytes[3] == 0x9A)
++            nAt += 22; // the head that says where it is placed
++        while (nAt + 6 <= nPicLen)
++        {
++            const sal_uInt64 nWords = sal_uInt64(aPicBytes[nAt]) | (sal_uInt64(aPicBytes[nAt + 1]) << 8)
++                                      | (sal_uInt64(aPicBytes[nAt + 2]) << 16) | (sal_uInt64(aPicBytes[nAt + 3]) << 24);
++            const sal_uInt16 nFunction = aPicBytes[nAt + 4] | (aPicBytes[nAt + 5] << 8);
++            if (nWords < 3 || nWords * 2 > nPicLen - nAt)
++                break;
++            nAt += nWords * 2;
++            if (nFunction == 0)
++            {
++                nWmfLen = nAt;
++                break;
++            }
++        }
++    }
+     bOk = false;
+-    tools::Long nData = rPic.lcb - ( pSt->Tell() - nPosFc );
+-    if (nData > 0)
++    if (nWmfLen >= 18 && nWmfLen < nPicLen)
+     {
++        SvMemoryStream aPictStream(aPicBytes.data() + nWmfLen, nPicLen - nWmfLen, StreamMode::READ);
+         roGraphic.emplace();
+-        bOk = SwWW8ImplReader::GetPictGrafFromStream(*roGraphic, *pSt);
+-        if (!bOk)
+-            roGraphic.reset();
++        bOk = SwWW8ImplReader::GetPictGrafFromStream(*roGraphic, aPictStream)
++              && roGraphic->GetType() != GraphicType::NONE;
+     }
+-    return bOk; // Contains graphic
++    // Not every picture has a Mac-Pict behind it: then the WMF is the picture itself. It stays too where the
++    // rest can't be read, so that a picture is never lost.
++    if (!bOk)
++        roGraphic.emplace(aWMF);
++    return true; // Contains graphic
+ }
+ 
+ struct WW8PicDesc

@@ -1,0 +1,277 @@
+Words that Word is told not to check ("Do not check spelling or grammar", w:noProof in a DOCX) got red lines, and a save
+left the mark out of the file, so that Word checked them from then on. In 2,104 odd Word files 847 have the mark, mostly on
+page numbers, names of programs and field results.
+
+The mark is now kept as it came, on the letters themselves, in a style of letters or in a paragraph style, also where it
+says "off" and so switches off what a style says. The nearest one counts: the letters, then their style and the styles it
+comes from, then the paragraph and its style. Such words get no red line, the engine's own spelling passes them, and the
+question "spelling" of the door leaves them out. The question "paragraphs" names them as "unchecked": "from,to,from,to",
+only for a paragraph that has any, so that the app's own grammar check can pass them too. A save writes the mark again.
+
+Not done: the mark of an old DOC file (sprmCFNoProof) and of an RTF file (\noproof) is still not read, and there is no
+button yet to set the mark or take it off.
+
+--- /dev/null
++++ b/sw/source/core/inc/noproof.hxx
+@@ -0,0 +1,25 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++#pragma once
++
++#include <sal/types.h>
++
++class SwTextNode;
++
++namespace sw
++{
++/**
++ * Quillnest: do the letters at nPos have Word's mark "Do not check spelling or grammar"? It can stand on the letters
++ * themselves, in the style of the letters, or in the paragraph and its style, and the nearest one that says yes or no counts.
++ */
++bool IsNoProof(const SwTextNode& rNode, sal_Int32 nPos);
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/sw/source/core/txtnode/txtedt.cxx
++++ b/sw/source/core/txtnode/txtedt.cxx
+@@ -66,6 +66,11 @@
+ #include <unotextmarkup.hxx>
+ #include <txtatr.hxx>
+ #include <fmtautofmt.hxx>
++#include <noproof.hxx>
++#include <charfmt.hxx>
++#include <fmtcol.hxx>
++#include <svl/grabbagitem.hxx>
++#include <optional>
+ #include <istyleaccess.hxx>
+ #include <unicode/uchar.h>
+ #include <DocumentSettingManager.hxx>
+@@ -999,6 +1004,65 @@ bool SwScanner::NextWord()
+ }
+ 
+ // Note: this is a clone of SwTextFrame::AutoSpell_, so keep them in sync when fixing things!
++namespace
++{
++/// What a set of attributes says about checking, in itself and not in what stands behind it.
++std::optional<bool> lcl_NoProof(const SfxItemSet& rSet)
++{
++    const SfxGrabBagItem* pItem = rSet.GetItemIfSet(RES_CHRATR_GRABBAG, false);
++    if (!pItem)
++        return {};
++    const auto aFound = pItem->GetGrabBag().find(u"CharNoProof"_ustr);
++    bool bNoProof = false;
++    if (aFound == pItem->GetGrabBag().end() || !(aFound->second >>= bNoProof))
++        return {};
++    return bNoProof;
++}
++
++/// A style and the styles that it comes from. Each keeps its own bag, so a nearer bag without the mark hides none further away.
++std::optional<bool> lcl_NoProof(const SwFormat* pFormat)
++{
++    for (int nDeep = 0; pFormat && nDeep < 100; pFormat = pFormat->DerivedFrom(), ++nDeep)
++        if (const std::optional<bool> oSaid = lcl_NoProof(pFormat->GetAttrSet()))
++            return oSaid;
++    return {};
++}
++}
++
++bool sw::IsNoProof(const SwTextNode& rNode, sal_Int32 nPos)
++{
++    std::optional<bool> oStyle;
++    if (const SwpHints* pHints = rNode.GetpSwpHints())
++    {
++        for (size_t i = 0; i < pHints->Count(); ++i)
++        {
++            const SwTextAttr* pHint = pHints->Get(i);
++            if (pHint->GetStart() > nPos)
++                break;
++            const sal_Int32* pEnd = pHint->End();
++            if (!pEnd || *pEnd <= nPos)
++                continue;
++            if (pHint->Which() == RES_TXTATR_AUTOFMT)
++            {
++                if (const std::shared_ptr<SfxItemSet>& pSet = pHint->GetAutoFormat().GetStyleHandle())
++                    if (const std::optional<bool> oSaid = lcl_NoProof(*pSet))
++                        return *oSaid;
++            }
++            else if (pHint->Which() == RES_TXTATR_CHARFMT)
++            {
++                if (const std::optional<bool> oSaid = lcl_NoProof(pHint->GetCharFormat().GetCharFormat()))
++                    oStyle = oSaid;
++            }
++        }
++    }
++    if (oStyle)
++        return *oStyle;
++    if (rNode.HasSwAttrSet())
++        if (const std::optional<bool> oSaid = lcl_NoProof(rNode.GetSwAttrSet()))
++            return *oSaid;
++    return lcl_NoProof(rNode.GetTextColl()).value_or(false);
++}
++
+ bool SwTextNode::Spell(SwSpellArgs* pArgs, bool bIsReadOnly)
+ {
+     // modify string according to redline information and hidden text
+@@ -1090,6 +1154,7 @@ bool SwTextNode::Spell(SwSpellArgs* pArgs, bool bIsReadOnly)
+             DetectAndMarkMissingDictionaries( GetTextNode()->GetDoc(), pArgs->xSpeller, eActLang );
+ 
+             if( rWord.getLength() > 0 && LANGUAGE_NONE != eActLang &&
++                !sw::IsNoProof(*this, aScanner.GetBegin()) &&
+                 !lcl_IsURL(rWord, *this, aScanner.GetBegin(), aScanner.GetLen() ) )
+             {
+                 if (pArgs->xSpeller.is())
+@@ -1429,7 +1494,7 @@ SwRect SwTextFrame::AutoSpell_(SwTextNode & rNode, sal_Int32 nActPos)
+             DetectAndMarkMissingDictionaries( rDoc, xSpell, eActLang );
+ 
+             bool bSpell = xSpell.is() && xSpell->hasLanguage( static_cast<sal_uInt16>(eActLang) );
+-            if( bSpell && !rWord.isEmpty() && !lcl_IsURL(rWord, *pNode, nBegin, nLen) )
++            if( bSpell && !rWord.isEmpty() && !sw::IsNoProof(*pNode, nBegin) && !lcl_IsURL(rWord, *pNode, nBegin, nLen) )
+             {
+                 // check for: bAlter => xHyphWord.is()
+                 OSL_ENSURE(!bSpell || xSpell.is(), "NULL pointer");
+--- a/sw/source/filter/ww8/docxattributeoutput.cxx
++++ b/sw/source/filter/ww8/docxattributeoutput.cxx
+@@ -10994,6 +10994,18 @@ void DocxAttributeOutput::CharGrabBag( const SfxGrabBagItem& rItem )
+             if (m_aRunSdt.m_bStartedSdt)
+                 m_bEndCharSdt = true;
+         }
++        else if (rGrabBagElement.first == "CharNoProof")
++        {
++            // Quillnest: Word's "Do not check spelling or grammar", as it came
++            bool bNoProof = false;
++            if (rGrabBagElement.second >>= bNoProof)
++            {
++                if (bNoProof)
++                    m_pSerializer->singleElementNS(XML_w, XML_noProof);
++                else
++                    m_pSerializer->singleElementNS(XML_w, XML_noProof, FSNS(XML_w, XML_val), "0");
++            }
++        }
+         else if (rGrabBagElement.first == "SdtPr")
+         {
+             const uno::Sequence<beans::PropertyValue> aGrabBagSdt =
+--- a/sw/source/uibase/quillnest/find.cxx
++++ b/sw/source/uibase/quillnest/find.cxx
+@@ -15,9 +15,12 @@
+ #include <doc.hxx>
+ #include <docsh.hxx>
+ #include <ndtxt.hxx>
++#include <ndhints.hxx>
++#include <noproof.hxx>
+ #include <pagefrm.hxx>
+ #include <pam.hxx>
+ #include <rootfrm.hxx>
++#include <txatbase.hxx>
+ #include <txtfrm.hxx>
+ #include <unotextrange.hxx>
+ #include <unotxdoc.hxx>
+@@ -28,6 +31,7 @@
+ #include <com/sun/star/util/SearchAlgorithms2.hpp>
+ #include <com/sun/star/util/XPropertyReplace.hpp>
+ #include <com/sun/star/util/XReplaceable.hpp>
++#include <algorithm>
+ #include <comphelper/sequence.hxx>
+ #include <rtl/ustrbuf.hxx>
+ #include <i18nlangtag/languagetag.hxx>
+@@ -310,6 +314,40 @@ void paragraphs(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
+             while (nLetter < pText->Len() - 1 && !unicode::isAlpha(pText->GetText()[nLetter]))
+                 ++nLetter;
+             rAnswer.put("language", LanguageTag::convertToBcp47(pText->GetLang(nLetter)));
++            // Where Word's mark "Do not check spelling or grammar" stands, as "from,to,from,to", only when there is any.
++            // It can change only where an attribute of the letters begins or ends.
++            {
++                std::vector<sal_Int32> aEdges{ 0, pText->Len() };
++                if (const SwpHints* pHints = pText->GetpSwpHints())
++                    for (size_t i = 0; i < pHints->Count(); ++i)
++                    {
++                        const SwTextAttr* pHint = pHints->Get(i);
++                        if (const sal_Int32* pEnd = pHint->End())
++                        {
++                            aEdges.push_back(pHint->GetStart());
++                            aEdges.push_back(*pEnd);
++                        }
++                    }
++                std::sort(aEdges.begin(), aEdges.end());
++                aEdges.erase(std::unique(aEdges.begin(), aEdges.end()), aEdges.end());
++                OUStringBuffer aNot;
++                sal_Int32 nOpen = -1;
++                for (size_t i = 0; i + 1 < aEdges.size(); ++i)
++                {
++                    const bool bNot = sw::IsNoProof(*pText, aEdges[i]);
++                    if (bNot && nOpen < 0)
++                        nOpen = aEdges[i];
++                    if (nOpen >= 0 && (!bNot || i + 2 == aEdges.size()))
++                    {
++                        if (!aNot.isEmpty())
++                            aNot.append(',');
++                        aNot.append(OUString::number(nOpen) + "," + OUString::number(bNot ? aEdges[i + 1] : aEdges[i]));
++                        nOpen = -1;
++                    }
++                }
++                if (!aNot.isEmpty())
++                    rAnswer.put("unchecked", aNot.makeStringAndClear());
++            }
+             rAnswer.put("page", pageOf(rDesk, *pText, 0));
+             if (const int nLevel = pText->GetAttrOutlineLevel())
+                 rAnswer.put("level", nLevel);
+--- a/sw/source/uibase/quillnest/words.cxx
++++ b/sw/source/uibase/quillnest/words.cxx
+@@ -17,6 +17,7 @@
+ #include <docstat.hxx>
+ #include <modeltoviewhelper.hxx>
+ #include <ndtxt.hxx>
++#include <noproof.hxx>
+ #include <pam.hxx>
+ #include <rootfrm.hxx>
+ #include <swscanner.hxx>
+@@ -92,7 +93,7 @@ void spelling(const Desk& rDesk, const Question& rAsk, Answer& rAnswer)
+             while (aWords.NextWord())
+             {
+                 const LanguageType eLanguage = pText->GetLang(aWords.GetBegin(), aWords.GetLen());
+-                if (eLanguage == LANGUAGE_NONE || !xSpell->hasLanguage(static_cast<sal_uInt16>(eLanguage))
++                if (eLanguage == LANGUAGE_NONE || sw::IsNoProof(*pText, aWords.GetBegin()) || !xSpell->hasLanguage(static_cast<sal_uInt16>(eLanguage))
+                     || xSpell->isValid(aWords.GetWord(), static_cast<sal_uInt16>(eLanguage), {}))
+                     continue;
+                 ++nFound;
+--- a/sw/source/writerfilter/dmapper/DomainMapper.cxx
++++ b/sw/source/writerfilter/dmapper/DomainMapper.cxx
+@@ -3090,7 +3090,11 @@ void DomainMapper::sprmWithProps( Sprm& rSprm, const PropertyMapPtr& rContext )
+         }
+     }
+     break;
+-    case NS_ooxml::LN_EG_RPrBase_noProof: // no grammar and spell checking, unsupported
++    case NS_ooxml::LN_EG_RPrBase_noProof:
++        // Quillnest: "Do not check spelling or grammar" stays with the letters or the style, so that such words get no red
++        // line and the mark is written again. An explicit "off" is kept too: it switches off what a style says.
++        if (rContext)
++            rContext->Insert(PROP_CHAR_NO_PROOF, uno::Any(nIntValue != 0), true, CHAR_GRAB_BAG);
+     break;
+     case NS_ooxml::LN_anchor_anchor: // at_character drawing
+     case NS_ooxml::LN_inline_inline: // as_character drawing
+--- a/sw/source/writerfilter/dmapper/PropertyIds.cxx
++++ b/sw/source/writerfilter/dmapper/PropertyIds.cxx
+@@ -361,6 +361,7 @@ const OUString & getPropertyName( PropertyIds eId )
+         { PROP_TOC_PARAGRAPH_OUTLINE_LEVEL, u"TOCParagraphOutlineLevel"_ustr},
+         { PROP_CHAR_THEME_COLOR_TINT, u"CharThemeColorTint"_ustr},
+         { PROP_CHAR_GLOW_TEXT_EFFECT, u"CharGlowTextEffect"_ustr},
++        { PROP_CHAR_NO_PROOF, u"CharNoProof"_ustr},
+         { PROP_CHAR_SHADOW_TEXT_EFFECT, u"CharShadowTextEffect"_ustr},
+         { PROP_CHAR_REFLECTION_TEXT_EFFECT, u"CharReflectionTextEffect"_ustr},
+         { PROP_CHAR_TEXTOUTLINE_TEXT_EFFECT, u"CharTextOutlineTextEffect"_ustr},
+--- a/sw/source/writerfilter/dmapper/PropertyIds.hxx
++++ b/sw/source/writerfilter/dmapper/PropertyIds.hxx
+@@ -137,6 +137,7 @@ enum PropertyIds
+         ,PROP_CHAR_WEIGHT_COMPLEX
+         ,PROP_CHAR_WORD_MODE
+         ,PROP_CHAR_GLOW_TEXT_EFFECT
++        ,PROP_CHAR_NO_PROOF
+         ,PROP_CHAR_SHADOW_TEXT_EFFECT
+         ,PROP_CHAR_REFLECTION_TEXT_EFFECT
+         ,PROP_CHAR_SCENE3D_TEXT_EFFECT

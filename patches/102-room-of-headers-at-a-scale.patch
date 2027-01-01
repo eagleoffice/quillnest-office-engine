@@ -1,0 +1,80 @@
+The body of a sheet that is printed smaller starts at the margin of the paper, as in Excel.
+
+A sheet can be printed at a scale, say 46%. Excel then keeps the room for the header and the footer as it is on the paper:
+the first row starts at the top margin, whatever the scale and however high the words of the header are. LibreOffice made
+that room smaller with the sheet, and larger when the words of the header were higher than the file had reckoned. In a workbook
+with a top margin of one inch and a header half an inch from the edge, at 46% the first row stood at 53 points from the top
+where Excel has it at 72, and each page held more rows than Excel's.
+
+Measured in Excel's own pages of ConditionalFormattingSamples.xlsx (46%) and 47737.xlsx (63% and 75%). Only for files that
+are opened for their pages on paper (patch 12), so a sheet of LibreOffice's own is laid out as before.
+
+--- a/sc/source/ui/view/printfun.cxx
++++ b/sc/source/ui/view/printfun.cxx
+@@ -2077,12 +2077,12 @@
+ 
+         if (aHdr.bEnable)
+         {
+-            tools::Long nHeaderY = aPageRect.Top()-aHdr.nHeight;
++            tools::Long nHeaderY = aPageRect.Top() - HFRoom(aHdr);
+             PrintHF( nPageNo, true, nHeaderY, bDoPrint, pLocationData );
+         }
+         if (aFtr.bEnable)
+         {
+-            tools::Long nFooterY = aPageRect.Bottom()+aFtr.nDistance;
++            tools::Long nFooterY = aPageRect.Bottom() + HFRoom(aFtr) - (aFtr.nHeight - aFtr.nDistance);
+             PrintHF( nPageNo, false, nFooterY, bDoPrint, pLocationData );
+         }
+     }
+@@ -2162,12 +2162,12 @@
+ 
+     if (aHdr.bEnable)
+     {
+-        tools::Long nHeaderY = aPageRect.Top()-aHdr.nHeight;
++        tools::Long nHeaderY = aPageRect.Top() - HFRoom(aHdr);
+         PrintHF( nPageNo, true, nHeaderY, bDoPrint, pLocationData );
+     }
+     if (aFtr.bEnable)
+     {
+-        tools::Long nFooterY = aPageRect.Bottom()+aFtr.nDistance;
++        tools::Long nFooterY = aPageRect.Bottom() + HFRoom(aFtr) - (aFtr.nHeight - aFtr.nDistance);
+         PrintHF( nPageNo, false, nFooterY, bDoPrint, pLocationData );
+     }
+ 
+@@ -3014,6 +3014,15 @@
+     }
+ }
+ 
++tools::Long ScPrintFunc::HFRoom( const ScPrintHFParam& rParam ) const
++{
++    // Quillnest: Excel keeps the body of a page at its margins whatever the scale of the sheet and however high the
++    // words of the header are, so the room for a header or footer is the one of the file, on the paper. Here it was
++    // one of the sheet, and grew with the words: at a scale of 46% the body began a quarter of an inch too high, and
++    // the page held more rows than in Excel.
++    return ( rDoc.IsExcelPages() && rParam.bEnable ) ? rParam.nManHeight * 100 / nZoom : rParam.nHeight;
++}
++
+ Size ScPrintFunc::GetDocPageSize()
+ {
+                         // Adjust height of head/foot line
+@@ -3029,8 +3038,8 @@
+     aPageRect = tools::Rectangle( Point(), aPageSize );
+     aPageRect.SetLeft( ( aPageRect.Left()   + nLeftMargin                  ) * 100 / nZoom );
+     aPageRect.SetRight( ( aPageRect.Right()  - nRightMargin                 ) * 100 / nZoom );
+-    aPageRect.SetTop( ( aPageRect.Top()    + nTopMargin    ) * 100 / nZoom + aHdr.nHeight );
+-    aPageRect.SetBottom( ( aPageRect.Bottom() - nBottomMargin ) * 100 / nZoom - aFtr.nHeight );
++    aPageRect.SetTop( ( aPageRect.Top()    + nTopMargin    ) * 100 / nZoom + HFRoom(aHdr) );
++    aPageRect.SetBottom( ( aPageRect.Bottom() - nBottomMargin ) * 100 / nZoom - HFRoom(aFtr) );
+ 
+     Size aDocPageSize = aPageRect.GetSize();
+     if (aTableParam.bHeaders)
+--- a/sc/source/ui/inc/printfun.hxx
++++ b/sc/source/ui/inc/printfun.hxx
+@@ -399,6 +399,7 @@
+     tools::Long            TextHeight( const EditTextObject* pObject );
+     void            MakeEditEngine();
+     void            UpdateHFHeight( ScPrintHFParam& rParam );
++    tools::Long     HFRoom( const ScPrintHFParam& rParam ) const;
+ 
+     void            InitModes();
+ 

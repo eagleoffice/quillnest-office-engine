@@ -1,0 +1,124 @@
+Merged cells without anything in them that lie far below the last filled row of a sheet were not written into an XLSX or
+XLS: the merge was gone after a save, and with it the lines and colours of those cells. The export stops at the last row
+that has content and never saw them.
+
+After the rows with content, the rows below are now searched for merged cells: each column that has any, by halving its
+rows as long as a half has any. An empty sheet of a million rows costs one question a column, and a sheet with 50,001
+such merged areas and content in its last column (XFD) is saved in under a second. Each found merge is written with empty cells that
+carry its look. At most 100,000 rows of such cells a sheet are written: a merged area that is higher than what is left of
+them keeps its first row and stays merged, and areas after that are left out. The app counts merged cells before and
+after, so it still asks before a save that loses any.
+
+A real workbook, 57893-many-merges.xlsx of Apache POI's test files, has 50,000 merged areas. A save kept 1,001 of them
+before and keeps all 50,000 now.
+
+--- a/sc/source/filter/excel/xetable.cxx
++++ b/sc/source/filter/excel/xetable.cxx
+@@ -19,7 +19,9 @@
+ 
+ #include <xetable.hxx>
+ 
++#include <algorithm>
+ #include <limits>
++#include <vector>
+ #include <map>
+ #include <drwlayer.hxx>
+ #include <svx/svdograf.hxx>
+@@ -2917,6 +2919,97 @@ XclExpCellTable::XclExpCellTable( const XclExpRoot& rRoot ) :
+ 
+     writePictures(std::numeric_limits<SCROW>::max(), 0);
+ 
++    // Quillnest: merged cells that begin below the rows walked above, which end 1,000 rows after the last content. They were
++    // left out, and the file lost them. Only the merged cells are looked for there, so that a column that is coloured down to
++    // the last row does not bring a million rows with it.
++    if (nLastIterScRow < nMaxScRow)
++    {
++        /// One cell of a merged area: its place, the last column that the same record covers, and the look of the first cell.
++        struct FarCell
++        {
++            SCROW mnRow;
++            SCCOL mnCol;
++            SCCOL mnLastCol;
++            const ScPatternAttr* mpPattern;
++            ScRange maMerged;
++            size_t mnMerged;    /// which merged area, counted from 0
++            bool mbBase;
++        };
++        std::vector<FarCell> aFar;
++        size_t nMergedAreas = 0;
++        // More cells than this are not worth their rows: the merged area itself is still written.
++        sal_Int64 nCellsLeft = 100000;
++        // The first cells of the merged areas there are found column by column, by halving the rows: a column that has none
++        // is answered at once, so a sheet that is coloured down to its last row costs nothing, and a sheet that is very wide
++        // is not asked column after column for each row. (The walkers of attributes are not open to this library.)
++        std::vector<ScRange> aLook;
++        for (SCCOL nLookCol = nLastIterScCol; nLookCol >= 0; --nLookCol)
++        {
++            const ScRange aColumn(nLookCol, nLastIterScRow + 1, nScTab, nLookCol, nMaxScRow, nScTab);
++            if (rDoc.HasAttrib(aColumn, HasAttrFlags::Merged))
++                aLook.push_back(aColumn);
++        }
++        while (!aLook.empty() && nCellsLeft > 0)
++        {
++            const ScRange aArea = aLook.back();
++            aLook.pop_back();
++            if (aArea.aStart != aArea.aEnd)
++            {
++                ScRange aFirst = aArea, aSecond = aArea;
++                const SCROW nMid = aArea.aStart.Row() + (aArea.aEnd.Row() - aArea.aStart.Row()) / 2;
++                aFirst.aEnd.SetRow(nMid);
++                aSecond.aStart.SetRow(nMid + 1);
++                // the upper half is looked at first
++                if (rDoc.HasAttrib(aSecond, HasAttrFlags::Merged))
++                    aLook.push_back(aSecond);
++                if (rDoc.HasAttrib(aFirst, HasAttrFlags::Merged))
++                    aLook.push_back(aFirst);
++                continue;
++            }
++            const SCCOL nAreaCol = aArea.aStart.Col();
++            const SCROW nRow = aArea.aStart.Row();
++            const ScPatternAttr* pFar = rDoc.GetPattern(nAreaCol, nRow, nScTab);
++            if (!pFar)
++                continue;
++            const ScMergeAttr& rMerge = pFar->GetItemSet().Get(ATTR_MERGE);
++            if (!rMerge.IsMerged())
++                continue;
++            ScRange aMerged(nAreaCol, nRow, nScTab,
++                            std::min<SCCOL>(nAreaCol + std::max<SCCOL>(rMerge.GetColMerge(), 1) - 1, nMaxScCol),
++                            std::min<SCROW>(nRow + std::max<SCROW>(rMerge.GetRowMerge(), 1) - 1, nMaxScRow), nScTab);
++            const sal_Int64 nRows = aMerged.aEnd.Row() - aMerged.aStart.Row() + 1;
++            const bool bAllRows = nRows <= nCellsLeft;
++            nCellsLeft -= bAllRows ? nRows : 1;
++            aFar.push_back({ nRow, nAreaCol, nAreaCol, pFar, aMerged, nMergedAreas, true });
++            if (aMerged.aStart.Col() < aMerged.aEnd.Col())
++                aFar.push_back({ nRow, static_cast<SCCOL>(nAreaCol + 1), aMerged.aEnd.Col(), nullptr, aMerged, nMergedAreas, false });
++            if (bAllRows)
++                for (SCROW nBelow = nRow + 1; nBelow <= aMerged.aEnd.Row(); ++nBelow)
++                    aFar.push_back({ nBelow, nAreaCol, aMerged.aEnd.Col(), nullptr, aMerged, nMergedAreas, false });
++            ++nMergedAreas;
++        }
++        // rows and their cells are written in their order
++        std::sort(aFar.begin(), aFar.end(), [](const FarCell& rOne, const FarCell& rOther)
++                  { return std::pair(rOne.mnRow, rOne.mnCol) < std::pair(rOther.mnRow, rOther.mnCol); });
++        // the look of the first cell of each merged area; the first cell comes before the others of its area
++        std::vector<sal_uInt32> aBaseXFIds(nMergedAreas, EXC_XFID_NOTFOUND);
++        for (const FarCell& rCell : aFar)
++        {
++            const XclAddress aXclPos(static_cast<sal_uInt16>(rCell.mnCol), static_cast<sal_uInt32>(rCell.mnRow));
++            if (rCell.mbBase)
++            {
++                XclExpCellRef xCell = new XclExpBlankCell(GetRoot(), aXclPos, static_cast<sal_uInt16>(rCell.mnLastCol), rCell.mpPattern, EXC_XFID_NOTFOUND);
++                maRowBfr.AppendCell(xCell, true);
++                aBaseXFIds[rCell.mnMerged] = xCell->GetFirstXFId();
++                mxMergedcells->AppendRange(rCell.maMerged, aBaseXFIds[rCell.mnMerged]);
++            }
++            else
++                // in Excel all cells of a merged area have the look of the first one, for the border
++                maRowBfr.AppendCell(new XclExpBlankCell(GetRoot(), aXclPos, static_cast<sal_uInt16>(rCell.mnLastCol), nullptr,
++                                                        aBaseXFIds[rCell.mnMerged]), false);
++        }
++    }
++
+     // create missing row settings for rows anyhow flagged or with outlines
+     maRowBfr.CreateRows( ::std::max( nFirstUnflaggedScRow, nFirstUngroupedScRow ) );
+ }

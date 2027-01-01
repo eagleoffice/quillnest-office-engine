@@ -1,0 +1,135 @@
+A drawing of a sheet is printed with the cells it lies on.
+
+Excel prints the drawings of a sheet as a part of its grid. On paper a column is wider than on the screen (47 dots of
+600 dpi for each 7 dots of a screen in Calibri 11, 7.4% more) and a row is lower (121 dots for each 125), and a
+picture or a shape between two cells is stretched with them. Measured in Excel's own pages of
+ConditionalFormattingSamples.xlsx: a picture from C1 to J33 that the file gives 333.75 by 482.25 points is 358.8 by
+466.9 points on the page, and the same share on four more sheets. That is so also when the file says that the
+picture keeps its size while cells are moved (editAs="oneCell", "absolute"): the two cells are written anew at each
+save. LibreOffice took the size in the file for those.
+
+The way from the corner of a cell to the drawing grows and shrinks in the same way (a box 73.5 points into column A
+starts 79 points into it on the page), and a drawing that names one cell and a size keeps that size (the same box,
+104 points wide in the file and on the page).
+
+Drawings start at the margin of the page. The cells start four dots after it (patch 12), so on a page a drawing
+stands four dots left of and above the place its cell gives it.
+
+All of this only when a file is opened for its pages. 49 workbooks of the test files have drawings, 25 of them one
+whose size was taken from the file.
+
+--- a/sc/source/filter/inc/unitconverter.hxx
++++ b/sc/source/filter/inc/unitconverter.hxx
+@@ -91,6 +91,12 @@
+         height in the file isn't the one its default font has here, as in files from a Mac or from other programs. */
+     bool                hasExcelRows( double fDefHeight, bool bCustom ) const;
+ 
++    /** What a distance across a column of the screen is multiplied with on paper, and the same down a row. Excel
++        prints a drawing with the cells it lies on: wider where the columns are wider on paper than on the screen, and
++        lower where the rows are lower. 1 when the file is not opened for its pages. */
++    double              getDrawingScaleX() const;
++    double              getDrawingScaleY() const;
++
+     /** Converts the passed value between the passed units. */
+     double              scaleValue( double fValue, Unit eFromUnit, Unit eToUnit ) const;
+ 
+--- a/sc/source/filter/oox/drawingbase.cxx
++++ b/sc/source/filter/oox/drawingbase.cxx
+@@ -23,6 +23,9 @@
+ #include <com/sun/star/awt/Rectangle.hpp>
+ #include <osl/diagnose.h>
+ #include <o3tl/string_view.hxx>
++#include <o3tl/unit_conversion.hxx>
++#include <algorithm>
++#include <cmath>
+ #include <oox/helper/attributelist.hxx>
+ #include <unitconverter.hxx>
+ #include <oox/token/namespaces.hxx>
+@@ -283,8 +286,9 @@
+     switch( meCellAnchorType )
+     {
+         case CellAnchorType::Emu:
+-            aEmuPoint.X += rModel.mnColOffset;
+-            aEmuPoint.Y += rModel.mnRowOffset;
++            // Quillnest: on paper the way into a cell grows and shrinks with the cell
++            aEmuPoint.X += std::llround( rModel.mnColOffset * rUnitConv.getDrawingScaleX() );
++            aEmuPoint.Y += std::llround( rModel.mnRowOffset * rUnitConv.getDrawingScaleY() );
+         break;
+ 
+         case CellAnchorType::Pixel:
+@@ -298,6 +302,14 @@
+     aEmuPoint.X = std::min(aEmuPoint.X, aEmuMaxOffset.X);
+     aEmuPoint.Y = std::min(aEmuPoint.Y, aEmuMaxOffset.Y);
+ 
++    // Quillnest: the cells of a page start four dots after its margins (see PageSettings), the drawings of Excel do not
++    if( rUnitConv.isForPages() && meCellAnchorType == CellAnchorType::Emu )
++    {
++        const sal_Int64 nFourDots = o3tl::convert( sal_Int64( 4 ), o3tl::Length::in, o3tl::Length::emu ) / 600;
++        aEmuPoint.X = std::max< sal_Int64 >( aEmuPoint.X - nFourDots, 0 );
++        aEmuPoint.Y = std::max< sal_Int64 >( aEmuPoint.Y - nFourDots, 0 );
++    }
++
+     return aEmuPoint;
+ }
+ 
+--- a/sc/source/filter/oox/drawingfragment.cxx
++++ b/sc/source/filter/oox/drawingfragment.cxx
+@@ -52,6 +52,7 @@
+ #include <oox/vml/vmlshapecontainer.hxx>
+ #include <osl/diagnose.h>
+ #include <o3tl/string_view.hxx>
++#include <unitconverter.hxx>
+ #include <formulaparser.hxx>
+ #include <stylesbuffer.hxx>
+ #include <themebuffer.hxx>
+@@ -289,7 +290,10 @@
+                        || (nRotation >= 225 * PER_DEGREE && nRotation < 315 * PER_DEGREE));
+ 
+                 // For twoCellAnchor we should set the size and anchor based on the `editAs` attribute (ISO-IEC-29500-1 2016 [20.5.3.2])
+-                if (mxAnchor->getAnchorType() == ShapeAnchor::ANCHOR_TWOCELL
++                // Quillnest: not on paper. Excel prints a drawing between its two cells, whatever it does with it when
++                // cells are moved: a picture of 334 points across seven columns is 359 points wide on the page.
++                const bool bOnPaper = getUnitConverter().isForPages();
++                if (!bOnPaper && mxAnchor->getAnchorType() == ShapeAnchor::ANCHOR_TWOCELL
+                     && (mxAnchor->getEditAs() == ShapeAnchor::ANCHOR_ONECELL
+                         || mxAnchor->getEditAs() == ShapeAnchor::ANCHOR_ABSOLUTE))
+                 {
+@@ -408,12 +412,12 @@
+                         convertEmuToHmm(aShapeRectEmu32.Width ), convertEmuToHmm(aShapeRectEmu32.Height ) );
+                     extendShapeBoundingBox( aShapeRectHmm );
+                     // set cell Anchoring
+-                    if ( mxAnchor->getEditAs() != ShapeAnchor::ANCHOR_ABSOLUTE )
++                    if ( mxAnchor->getEditAs() != ShapeAnchor::ANCHOR_ABSOLUTE || ( bOnPaper && mxAnchor->getAnchorType() == ShapeAnchor::ANCHOR_TWOCELL ) )
+                     {
+                         SdrObject* pObj = SdrObject::getSdrObjectFromXShape( mxShape->getXShape() );
+                         if ( pObj )
+                         {
+-                            bool bResizeWithCell = mxAnchor->getEditAs() == ShapeAnchor::ANCHOR_TWOCELL;
++                            bool bResizeWithCell = mxAnchor->getEditAs() == ShapeAnchor::ANCHOR_TWOCELL || ( bOnPaper && mxAnchor->getAnchorType() == ShapeAnchor::ANCHOR_TWOCELL );
+                             ScDrawLayer::SetCellAnchoredFromPosition( *pObj, getScDocument(), getSheetIndex(), bResizeWithCell );
+                         }
+                     }
+--- a/sc/source/filter/oox/unitconverter.cxx
++++ b/sc/source/filter/oox/unitconverter.cxx
+@@ -318,6 +318,21 @@
+     return mfScreenRow;
+ }
+ 
++double UnitConverter::getDrawingScaleX() const
++{
++    if( !mbForPages || mfScreenDigit <= 0.0 )
++        return 1.0;
++    const double fScale = getCoefficient( Unit::Digit ) / ( mfScreenDigit * o3tl::convert( 1.0, o3tl::Length::in, o3tl::Length::emu ) / 96.0 );
++    // A digit that was measured for another font than the screen's says nothing.
++    return ( fScale > 0.8 && fScale < 1.25 ) ? fScale : 1.0;
++}
++
++double UnitConverter::getDrawingScaleY() const
++{
++    const double fScale = getRowFactor( 0.0, true );
++    return ( fScale > 0.8 && fScale < 1.25 ) ? fScale : 1.0;
++}
++
+ bool UnitConverter::keepsRowHeights()
+ {
+     if( mnKeepsRowHeights < 0 )

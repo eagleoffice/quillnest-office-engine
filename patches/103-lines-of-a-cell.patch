@@ -1,0 +1,142 @@
+The lines of one cell stand a whole row apart, as in Excel.
+
+Words that break into lines in a cell, by themselves or at a line break of the user: Excel puts each line a row below
+the one before, and a row is a line of the font and eight dots of 600 to the inch. So three lines in Calibri 11 are
+121 dots apart, and their row is as high as three rows of one line. LibreOffice put them a line of the font apart, 112
+dots, and made the row lower: each line stood a point too near the next, and the rows below a point higher for each.
+
+Measured in Excel's own pages of 49273.xlsx and 54071.xlsx (Calibri 11, 121 dots) and NumberFormatTests.xlsx (Verdana 10,
+108 dots). On 26 December 2026, 92 pages in 47 workbooks of the test files had such lines. Only for files that are
+opened for their pages on paper (patch 12).
+
+--- a/sc/source/core/data/column2.cxx
++++ b/sc/source/core/data/column2.cxx
+@@ -57,6 +57,8 @@
+ #include <svx/rotmodit.hxx>
+ #include <editeng/unolingu.hxx>
+ #include <editeng/justifyitem.hxx>
++#include <editeng/ulspitem.hxx>
++#include <editeng/lspcitem.hxx>
+ #include <svl/numformat.hxx>
+ #include <svl/zforlist.hxx>
+ #include <svl/broadcast.hxx>
+@@ -436,6 +438,15 @@
+             SfxItemSet* pFontSet = rDocument.GetPreviewFont( nCol, nRow, nTab );
+             pPattern->FillEditItemSet(&aSet, pFontSet ? pFontSet : pCondSet);
+         }
++        if (rDocument.IsExcelPages())
++        {
++            // Quillnest: the lines of one cell stand a whole row apart in Excel: a line of the font and eight dots of 600
++            // to the inch (0.34 mm). The same in ScOutputData::DrawEditParam::setPatternToEngine.
++            SvxLineSpacingItem aBetween(0, EE_PARA_SBL);
++            aBetween.SetInterLineSpace(34);
++            aSet.Put(aBetween);
++            aSet.Put(SvxULSpaceItem(34, 0, EE_PARA_ULSPACE));
++        }
+ //          no longer needed, are set with the text (is faster)
+ //          pEngine->SetDefaults( pSet );
+ 
+@@ -588,6 +599,11 @@
+             }
+             else
+             {
++                if (rDocument.IsExcelPages() && !nRotate && !bAsianVertical)
++                    // Quillnest: and the eight dots of the last line (19 twips), so that a row of three lines is as
++                    // high as three rows of one line, as in Excel.
++                    nValue += conditionalScaleFunc(19, nPPT);
++                else
+                 nValue += conditionalScaleFunc(pMargin->GetTopMargin(), nPPT) +
+                           conditionalScaleFunc(pMargin->GetBottomMargin(), nPPT);
+ 
+--- a/sc/source/ui/view/output2.cxx
++++ b/sc/source/ui/view/output2.cxx
+@@ -35,6 +35,8 @@
+ #include <editeng/forbiddenruleitem.hxx>
+ #include <editeng/frmdiritem.hxx>
+ #include <editeng/justifyitem.hxx>
++#include <editeng/ulspitem.hxx>
++#include <editeng/lspcitem.hxx>
+ #include <svx/rotmodit.hxx>
+ #include <editeng/udlnitem.hxx>
+ #include <editeng/unolingu.hxx>
+@@ -2697,7 +2699,7 @@
+     return ScModule::get()->GetColorConfig().GetColorValue(svtools::DOCCOLOR).nColor;
+ }
+ 
+-void ScOutputData::DrawEditParam::setPatternToEngine(bool bUseStyleColor)
++void ScOutputData::DrawEditParam::setPatternToEngine(bool bUseStyleColor, bool bExcelPages)
+ {
+     // syntax highlighting mode is ignored here
+     // StringDiffer doesn't look at hyphenate, language items
+@@ -2729,6 +2731,15 @@
+             aSet.PutAsTargetWhich(*pItem, EE_CHAR_FONTINFO_CTL);
+         }
+     }
++    if (bExcelPages)
++    {
++        // Quillnest: Excel puts the lines of one cell a whole row apart, which is a line of the font and eight dots of
++        // 600 to the inch (0.34 mm). Here they stood a line apart, 9 dots closer in Calibri 11.
++        SvxLineSpacingItem aBetween(0, EE_PARA_SBL);
++        aBetween.SetInterLineSpace(34);
++        aSet.Put(aBetween);
++        aSet.Put(SvxULSpaceItem(34, 0, EE_PARA_ULSPACE));
++    }
+     bool bParaHyphenate = aSet.Get(EE_PARA_HYPHENATE).GetValue();
+     mpEngine->SetDefaults( std::move(aSet) );
+     mpOldPattern = mpPattern;
+@@ -3203,7 +3214,7 @@
+     if ( rParam.mbAsianVertical && rParam.meVerJust == SvxCellVerJustify::Standard )
+         rParam.meVerJust = SvxCellVerJustify::Top;
+ 
+-    rParam.setPatternToEngine(mbUseStyleColor);
++    rParam.setPatternToEngine(mbUseStyleColor, mpDoc->IsExcelPages());
+     rParam.setAlignmentToEngine();
+     // Don't format unnecessary parts if the text will be drawn from top (Standard will
+     // act that way if text doesn't fit, see below).
+@@ -3620,7 +3631,7 @@
+ 
+     //  Fill the EditEngine (cell attributes and text)
+ 
+-    rParam.setPatternToEngine(mbUseStyleColor);
++    rParam.setPatternToEngine(mbUseStyleColor, mpDoc->IsExcelPages());
+     rParam.setAlignmentToEngine();
+ 
+     //  Read content from cell
+@@ -3863,7 +3874,7 @@
+ 
+     //  Fill the EditEngine (cell attributes and text)
+ 
+-    rParam.setPatternToEngine(mbUseStyleColor);
++    rParam.setPatternToEngine(mbUseStyleColor, mpDoc->IsExcelPages());
+     rParam.setAlignmentToEngine();
+ 
+     //  Read content from cell
+@@ -4120,7 +4131,7 @@
+ 
+     //  Fill the EditEngine (cell attributes and text)
+ 
+-    rParam.setPatternToEngine(mbUseStyleColor);
++    rParam.setPatternToEngine(mbUseStyleColor, mpDoc->IsExcelPages());
+     rParam.setAlignmentToEngine();
+ 
+     //  Read content from cell
+@@ -4420,7 +4431,7 @@
+     if ( rParam.meVerJust == SvxCellVerJustify::Standard )
+         rParam.meVerJust = SvxCellVerJustify::Top;
+ 
+-    rParam.setPatternToEngine(mbUseStyleColor);
++    rParam.setPatternToEngine(mbUseStyleColor, mpDoc->IsExcelPages());
+     rParam.setAlignmentToEngine();
+ 
+     //  Read content from cell
+--- a/sc/source/ui/inc/output.hxx
++++ b/sc/source/ui/inc/output.hxx
+@@ -162,7 +162,7 @@
+         explicit DrawEditParam(const ScPatternAttr* pPattern, const SfxItemSet* pCondSet, const SfxItemSet* pTableSet, bool bCellIsValue);
+ 
+         bool readCellContent(const ScDocument* pDoc, bool bShowNullValues, bool bShowFormulas, bool bSyntaxMode, bool bUseStyleColor, bool bForceAutoColor, bool& rWrapFields);
+-        void setPatternToEngine(bool bUseStyleColor);
++        void setPatternToEngine(bool bUseStyleColor, bool bExcelPages = false);
+         void calcMargins(tools::Long& rTop, tools::Long& rLeft, tools::Long& rBottom, tools::Long& rRight, double nPPTX, double nPPTY) const;
+         void calcPaperSize(Size& rPaperSize, const tools::Rectangle& rAlignRect, double nPPTX, double nPPTY) const;
+         void getEngineSize(ScFieldEditEngine* pEngine, tools::Long& rWidth, tools::Long& rHeight) const;

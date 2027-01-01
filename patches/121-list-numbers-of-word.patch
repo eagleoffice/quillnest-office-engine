@@ -1,0 +1,846 @@
+A Word file can ask for 62 kinds of numbers for its lists, pages and footnotes. Fifteen of them were shown as 1, 2, 3, and
+a save wrote "decimal" into the file, so that Word showed 1, 2, 3 from then on as well: hex, numberInDash,
+decimalEnclosedFullstop, decimalEnclosedParen, hindiConsonants, hindiNumbers, hindiCounting, thaiNumbers, thaiCounting,
+bahtText, dollarText, vietnameseCounting, japaneseDigitalTenThousand, taiwaneseDigital and ideographZodiacTraditional.
+A sixteenth, hindiVowels, was shown with the letters of Nepali, which leave four of Word's letters out.
+
+Hindi digits are a kind that LibreOffice has (NUMBER_INDIC_DEVANAGARI). The others get numbers of their own, 200 to 214,
+far above those of com.sun.star.style.NumberingType (include/i18nutil/wordnumbering.hxx), and the provider of numbers
+makes their signs: the letters and digits of Devanagari and Thai, numbers in one sign with a full stop or in brackets
+(to 20, plain numbers after that), "- 1 -", hex, the sixty pairs of stem and branch, and words for a number in Hindi,
+Thai, Vietnamese and English ("One and 00/100"). Word names the Devanagari consonants "hindiVowels" and the vowels
+"hindiConsonants"; here each is named by what it shows.
+
+A DOCX keeps the name of its kind through a save. The old DOC format and RTF keep them by Word's own numbers for them
+(nfc 8, 17, 26, 27, 32, 36, 49 to 52 and 54 to 57), and read those. bahtText and dollarText have no number that the
+import or export knew, and are written into a DOC or RTF as 1, 2, 3.
+
+A list can begin at nought. Writer shows "0" there for every kind; the kinds that are made of digits (Hindi, Thai, the
+digits of Japan and Taiwan, "- 0 -") now show their own sign for it.
+
+Not compared with Word: the signs and words were written from the published rules of the scripts and from Word's
+documentation of the kinds, not held against pages that Word made. A wrong word in Hindi, Thai or Vietnamese counting is
+possible. The kind itself is kept either way, so that Word shows its own signs after a save.
+
+--- a/i18npool/source/defaultnumberingprovider/defaultnumberingprovider.cxx
++++ b/i18npool/source/defaultnumberingprovider/defaultnumberingprovider.cxx
+@@ -22,6 +22,7 @@
+ #include <com/sun/star/i18n/NativeNumberMode.hpp>
+ #include <com/sun/star/lang/IllegalArgumentException.hpp>
+ #include <com/sun/star/style/NumberingType.hpp>
++#include <i18nutil/wordnumbering.hxx>
+ #include <com/sun/star/beans/PropertyValue.hpp>
+ #include <com/sun/star/configuration/theDefaultProvider.hpp>
+ #include <com/sun/star/container/XHierarchicalNameAccess.hpp>
+@@ -627,6 +628,187 @@ static OUString lcl_formatArabicZero(sal_Int32 nNumber, sal_Int32 nLimit)
+     return aBuffer.makeStringAndClear();
+ }
+ 
++
++// Quillnest: the kinds of numbers that only Word has, see include/i18nutil/wordnumbering.hxx.
++
++// Word counts with every letter from KA to HA, also with those that Hindi itself does not use.
++constexpr sal_Unicode table_DevanagariConsonants[] = {
++    0x0915, 0x0916, 0x0917, 0x0918, 0x0919, 0x091A, 0x091B, 0x091C, 0x091D, 0x091E,
++    0x091F, 0x0920, 0x0921, 0x0922, 0x0923, 0x0924, 0x0925, 0x0926, 0x0927, 0x0928,
++    0x0929, 0x092A, 0x092B, 0x092C, 0x092D, 0x092E, 0x092F, 0x0930, 0x0931, 0x0932,
++    0x0933, 0x0934, 0x0935, 0x0936, 0x0937, 0x0938, 0x0939
++};
++
++constexpr sal_Unicode table_DevanagariVowels[] = {
++    0x0905, 0x0906, 0x0907, 0x0908, 0x0909, 0x090A, 0x090B, 0x090C, 0x090D, 0x090E,
++    0x090F, 0x0910, 0x0911, 0x0912, 0x0913, 0x0914, 0x0960, 0x0961
++};
++
++constexpr sal_Unicode table_Digits_th[] = { 0x0E50, 0x0E51, 0x0E52, 0x0E53, 0x0E54, 0x0E55, 0x0E56, 0x0E57, 0x0E58, 0x0E59 };
++constexpr sal_Unicode table_Digits_ja[] = { 0x3007, 0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D };
++constexpr sal_Unicode table_Digits_zh_TW[] = { 0x25CB, 0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D };
++constexpr sal_Unicode table_TianGan[] = { 0x7532, 0x4E59, 0x4E19, 0x4E01, 0x620A, 0x5DF1, 0x5E9A, 0x8F9B, 0x58EC, 0x7678 };
++constexpr sal_Unicode table_DiZi[] = { 0x5B50, 0x4E11, 0x5BC5, 0x536F, 0x8FB0, 0x5DF3, 0x5348, 0x672A, 0x7533, 0x9149, 0x620C, 0x4EA5 };
++
++/// Each digit of the number as the sign that stands for it.
++static OUString lcl_formatDigits(sal_Int32 nNumber, const sal_Unicode* pDigits)
++{
++    const OUString aPlain = OUString::number(nNumber);
++    OUStringBuffer aBuffer(aPlain.getLength());
++    for (sal_Int32 i = 0; i < aPlain.getLength(); ++i)
++        aBuffer.append(pDigits[aPlain[i] - '0']);
++    return aBuffer.makeStringAndClear();
++}
++
++/// A number from 1 on in the words of Hindi. The hundred, thousand, lakh and crore are counted too: "one hundred".
++static void lcl_formatWordsHindi(sal_Int32 nNumber, OUStringBuffer& rText)
++{
++    static constexpr std::u16string_view aTo99[] = {
++        u"",
++        u"एक", u"दो", u"तीन", u"चार", u"पाँच", u"छह", u"सात", u"आठ", u"नौ", u"दस",
++        u"ग्यारह", u"बारह", u"तेरह", u"चौदह", u"पंद्रह", u"सोलह", u"सत्रह", u"अठारह", u"उन्नीस", u"बीस",
++        u"इक्कीस", u"बाईस", u"तेईस", u"चौबीस", u"पच्चीस", u"छब्बीस", u"सत्ताईस", u"अट्ठाईस", u"उनतीस", u"तीस",
++        u"इकतीस", u"बत्तीस", u"तैंतीस", u"चौंतीस", u"पैंतीस", u"छत्तीस", u"सैंतीस", u"अड़तीस", u"उनतालीस", u"चालीस",
++        u"इकतालीस", u"बयालीस", u"तैंतालीस", u"चौवालीस", u"पैंतालीस", u"छियालीस", u"सैंतालीस", u"अड़तालीस", u"उनचास", u"पचास",
++        u"इक्यावन", u"बावन", u"तिरपन", u"चौवन", u"पचपन", u"छप्पन", u"सत्तावन", u"अट्ठावन", u"उनसठ", u"साठ",
++        u"इकसठ", u"बासठ", u"तिरसठ", u"चौंसठ", u"पैंसठ", u"छियासठ", u"सड़सठ", u"अड़सठ", u"उनहत्तर", u"सत्तर",
++        u"इकहत्तर", u"बहत्तर", u"तिहत्तर", u"चौहत्तर", u"पचहत्तर", u"छिहत्तर", u"सतहत्तर", u"अठहत्तर", u"उनासी", u"अस्सी",
++        u"इक्यासी", u"बयासी", u"तिरासी", u"चौरासी", u"पचासी", u"छियासी", u"सत्तासी", u"अट्ठासी", u"नवासी", u"नब्बे",
++        u"इक्यानवे", u"बानवे", u"तिरानवे", u"चौरानवे", u"पचानवे", u"छियानवे", u"सत्तानवे", u"अट्ठानवे", u"निन्यानवे",
++    };
++    static constexpr struct { sal_Int32 nValue; std::u16string_view aName; } aUnits[] = {
++        { 10000000, u"करोड़" }, { 100000, u"लाख" }, { 1000, u"हज़ार" }, { 100, u"सौ" }
++    };
++    for (const auto& rUnit : aUnits)
++    {
++        if (nNumber < rUnit.nValue)
++            continue;
++        lcl_formatWordsHindi(nNumber / rUnit.nValue, rText);
++        rText.append(OUString::Concat(u" ") + rUnit.aName);
++        nNumber %= rUnit.nValue;
++        if (nNumber)
++            rText.append(u' ');
++    }
++    if (nNumber)
++        rText.append(aTo99[nNumber]);
++}
++
++/// A number from 1 on in the words of Thai, as BAHTTEXT says them: "et" for a last one after tens, "yi" for two tens.
++static void lcl_formatWordsThai(sal_Int32 nNumber, OUStringBuffer& rText)
++{
++    static constexpr std::u16string_view aDigits[] = { u"", u"หนึ่ง", u"สอง", u"สาม", u"สี่", u"ห้า", u"หก", u"เจ็ด", u"แปด", u"เก้า" };
++    static constexpr std::u16string_view aPlaces[] = { u"", u"สิบ", u"ร้อย", u"พัน", u"หมื่น", u"แสน" };
++    if (nNumber >= 1000000)
++    {
++        lcl_formatWordsThai(nNumber / 1000000, rText);
++        rText.append(u"ล้าน");
++        nNumber %= 1000000;
++    }
++    sal_Int32 nPlace = 100000;
++    for (int i = 5; i >= 2; --i, nPlace /= 10)
++    {
++        if (const sal_Int32 nDigit = nNumber / nPlace % 10)
++            rText.append(OUString::Concat(aDigits[nDigit]) + aPlaces[i]);
++    }
++    const sal_Int32 nTens = nNumber / 10 % 10;
++    const sal_Int32 nOnes = nNumber % 10;
++    if (nTens >= 3)
++        rText.append(aDigits[nTens]);
++    else if (nTens == 2)
++        rText.append(u"ยี่");
++    if (nTens)
++        rText.append(aPlaces[1]);
++    if (nTens && nOnes == 1)
++        rText.append(u"เอ็ด");
++    else
++        rText.append(aDigits[nOnes]);
++}
++
++/// A number from 1 on in the words of Vietnamese, as the north says them.
++static void lcl_formatWordsVietnamese(sal_Int32 nNumber, OUStringBuffer& rText, bool bWhole = true)
++{
++    static constexpr std::u16string_view aDigits[] = { u"kh\u00F4ng", u"m\u1ED9t", u"hai", u"ba", u"b\u1ED1n", u"n\u0103m", u"s\u00E1u", u"b\u1EA3y", u"t\u00E1m", u"ch\u00EDn" };
++    static constexpr struct { sal_Int32 nValue; std::u16string_view aName; } aUnits[] = {
++        { 1000000000, u"t\u1EF7" }, { 1000000, u"tri\u1EC7u" }, { 1000, u"ngh\u00ECn" }
++    };
++    auto space = [&rText] { if (!rText.isEmpty()) rText.append(u' '); };
++    for (const auto& rUnit : aUnits)
++    {
++        if (nNumber < rUnit.nValue)
++            continue;
++        lcl_formatWordsVietnamese(nNumber / rUnit.nValue, rText, bWhole);
++        rText.append(OUString::Concat(u" ") + rUnit.aName);
++        nNumber %= rUnit.nValue;
++        // What follows a thousand names its hundreds, also when there are none: "one thousand, no hundred and five".
++        bWhole = false;
++    }
++    if (!nNumber)
++        return;
++    const sal_Int32 nHundreds = nNumber / 100;
++    const sal_Int32 nTens = nNumber / 10 % 10;
++    const sal_Int32 nOnes = nNumber % 10;
++    if (nHundreds || !bWhole)
++    {
++        space();
++        rText.append(OUString::Concat(aDigits[nHundreds]) + u" tr\u0103m");
++    }
++    if (nTens >= 2)
++    {
++        space();
++        rText.append(OUString::Concat(aDigits[nTens]) + u" m\u01B0\u01A1i");
++    }
++    else if (nTens == 1)
++    {
++        space();
++        rText.append(u"m\u01B0\u1EDDi");
++    }
++    else if (nOnes && (nHundreds || !bWhole))
++    {
++        space();
++        rText.append(u"linh");
++    }
++    if (!nOnes)
++        return;
++    space();
++    if (nOnes == 1 && nTens >= 2)
++        rText.append(u"m\u1ED1t");
++    else if (nOnes == 5 && nTens >= 1)
++        rText.append(u"l\u0103m");
++    else
++        rText.append(aDigits[nOnes]);
++}
++
++/// A number from 1 on in the words of English as Word writes them, without "and": one hundred twenty-three.
++static void lcl_formatWordsEnglish(sal_Int32 nNumber, OUStringBuffer& rText)
++{
++    static constexpr std::u16string_view aTo19[] = {
++        u"", u"one", u"two", u"three", u"four", u"five", u"six", u"seven", u"eight", u"nine", u"ten", u"eleven", u"twelve",
++        u"thirteen", u"fourteen", u"fifteen", u"sixteen", u"seventeen", u"eighteen", u"nineteen"
++    };
++    static constexpr std::u16string_view aTens[] = { u"", u"", u"twenty", u"thirty", u"forty", u"fifty", u"sixty", u"seventy", u"eighty", u"ninety" };
++    static constexpr struct { sal_Int32 nValue; std::u16string_view aName; } aUnits[] = {
++        { 1000000000, u"billion" }, { 1000000, u"million" }, { 1000, u"thousand" }, { 100, u"hundred" }
++    };
++    for (const auto& rUnit : aUnits)
++    {
++        if (nNumber < rUnit.nValue)
++            continue;
++        lcl_formatWordsEnglish(nNumber / rUnit.nValue, rText);
++        rText.append(OUString::Concat(u" ") + rUnit.aName);
++        nNumber %= rUnit.nValue;
++        if (nNumber)
++            rText.append(u' ');
++    }
++    if (nNumber >= 20)
++    {
++        rText.append(aTens[nNumber / 10]);
++        if (nNumber % 10)
++            rText.append(OUString::Concat(u"-") + aTo19[nNumber % 10]);
++    }
++    else
++        rText.append(aTo19[nNumber]);
++}
++
+ static
+ Any getPropertyByName( const Sequence<beans::PropertyValue>& aProperties,
+                                                 const char* name )
+@@ -687,7 +869,13 @@ DefaultNumberingProvider::makeNumberingString( const Sequence<beans::PropertyVal
+              prop.Value >>= number;
+      }
+ 
+-     if( number <= 0 )
++     // Quillnest (G-635): a list can begin at nought. The kinds that are made of digits have a sign for it, and Writer
++     // asks for it (lcl_HasOwnNought in sw/source/core/doc/number.cxx).
++     const bool bDigits = numType == i18nutil::WordNumbering::NUMBER_HEX || numType == i18nutil::WordNumbering::NUMBER_IN_DASH
++                          || numType == i18nutil::WordNumbering::NUMBER_THAI || numType == i18nutil::WordNumbering::NUMBER_DIGITS_JA
++                          || numType == i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW
++                          || numType == style::NumberingType::NUMBER_INDIC_DEVANAGARI;
++     if( number < 0 || (number == 0 && !bDigits) )
+           throw IllegalArgumentException();
+ 
+      // start empty
+@@ -1040,6 +1228,67 @@ DefaultNumberingProvider::makeNumberingString( const Sequence<beans::PropertyVal
+                locale.Language = "hu-Hung";
+                break;
+ 
++          // Quillnest: what only Word has.
++          case i18nutil::WordNumbering::NUMBER_HEX:
++               result += OUString::number(number, 16).toAsciiUpperCase();
++               break;
++          case i18nutil::WordNumbering::NUMBER_IN_DASH:
++               result += "- " + OUString::number(number) + " -";
++               break;
++          case i18nutil::WordNumbering::FULLSTOP_NUMBER:
++               result += number <= 20 ? OUString(OUStringChar(sal_Unicode(0x2488 + number - 1))) : OUString::number(number);
++               break;
++          case i18nutil::WordNumbering::PAREN_NUMBER:
++               result += number <= 20 ? OUString(OUStringChar(sal_Unicode(0x2474 + number - 1))) : OUString::number(number);
++               break;
++          case i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS:
++               lcl_formatChars1(table_DevanagariConsonants, std::size(table_DevanagariConsonants), number - 1, result);
++               break;
++          case i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS:
++               lcl_formatChars1(table_DevanagariVowels, std::size(table_DevanagariVowels), number - 1, result);
++               break;
++          case i18nutil::WordNumbering::NUMBER_THAI:
++               result += lcl_formatDigits(number, table_Digits_th);
++               break;
++          case i18nutil::WordNumbering::NUMBER_DIGITS_JA:
++               result += lcl_formatDigits(number, table_Digits_ja);
++               break;
++          case i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW:
++               result += lcl_formatDigits(number, table_Digits_zh_TW);
++               break;
++          case i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH:
++               if (number <= 60)
++                   result += OUStringChar(table_TianGan[(number - 1) % 10]) + OUStringChar(table_DiZi[(number - 1) % 12]);
++               else
++                   result += OUString::number(number);
++               break;
++          case i18nutil::WordNumbering::TEXT_CARDINAL_HI:
++          case i18nutil::WordNumbering::TEXT_CARDINAL_TH:
++          case i18nutil::WordNumbering::TEXT_BAHT:
++          case i18nutil::WordNumbering::TEXT_CARDINAL_VI:
++          case i18nutil::WordNumbering::TEXT_DOLLAR:
++          {
++               OUStringBuffer aWords;
++               if (numType == i18nutil::WordNumbering::TEXT_CARDINAL_HI)
++                   lcl_formatWordsHindi(number, aWords);
++               else if (numType == i18nutil::WordNumbering::TEXT_CARDINAL_VI)
++                   lcl_formatWordsVietnamese(number, aWords);
++               else if (numType == i18nutil::WordNumbering::TEXT_DOLLAR)
++               {
++                   lcl_formatWordsEnglish(number, aWords);
++                   aWords[0] = aWords[0] - 'a' + 'A';
++                   aWords.append(" and 00/100");
++               }
++               else
++               {
++                   lcl_formatWordsThai(number, aWords);
++                   if (numType == i18nutil::WordNumbering::TEXT_BAHT)
++                       aWords.append(u"บาทถ้วน");
++               }
++               result += aWords;
++               break;
++          }
++
+           default:
+                OSL_ASSERT(false);
+                throw IllegalArgumentException();
+@@ -1154,6 +1403,22 @@ const Supported_NumberingType aSupportedTypes[] =
+         {style::NumberingType::ARABIC_ZERO3, "001, 002, 003, ...", LANG_ALL},
+         {style::NumberingType::ARABIC_ZERO4, "0001, 0002, 0003, ...", LANG_ALL},
+         {style::NumberingType::ARABIC_ZERO5, "00001, 00002, 00003, ...", LANG_ALL},
++        // Quillnest: what only Word has. They are named by their first three numbers.
++        {i18nutil::WordNumbering::NUMBER_HEX, "1, 2, ..., 9, A, B, ... (hex)", LANG_ALL},
++        {i18nutil::WordNumbering::NUMBER_IN_DASH, "- 1 -, - 2 -, - 3 -, ...", LANG_ALL},
++        {i18nutil::WordNumbering::FULLSTOP_NUMBER, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::PAREN_NUMBER, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::TEXT_CARDINAL_HI, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::NUMBER_THAI, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::TEXT_CARDINAL_TH, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::TEXT_BAHT, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::TEXT_CARDINAL_VI, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::TEXT_DOLLAR, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::NUMBER_DIGITS_JA, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW, nullptr, LANG_ALL},
++        {i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH, nullptr, LANG_ALL},
+ };
+ const sal_Int32 nSupported_NumberingTypes = std::size(aSupportedTypes);
+ 
+@@ -1191,6 +1456,17 @@ OUString DefaultNumberingProvider::makeNumberingIdentifier(sal_Int16 index)
+                 // Duplicate of NUMBER_LOWER_ZH.
+                 result.append(" (ko)");
+             break;
++            case i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS:
++                // Quillnest: the same first letters as CHARS_NEPALI, which leaves four later ones out.
++                result.append(" (Word)");
++            break;
++            case i18nutil::WordNumbering::NUMBER_DIGITS_JA:
++                // The same first numbers as NUMBER_LOWER_ZH; ten differs.
++                result.append(" (ja-x-digits)");
++            break;
++            case i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW:
++                result.append(" (zh-TW-x-digits)");
++            break;
+             default:
+                 ; // nothing
+         }
+--- /dev/null
++++ b/include/i18nutil/wordnumbering.hxx
+@@ -0,0 +1,57 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++#pragma once
++
++#include <sal/types.h>
++
++// Quillnest: the kinds of numbers that a Word file can ask for and com.sun.star.style.NumberingType
++// does not have. Before, a list, a page or a footnote with one of them was numbered 1, 2, 3, and
++// written back so. They go beside the values of NumberingType wherever a kind of number is kept;
++// they are far above them, so that a later LibreOffice can add kinds of its own. Each is named by
++// what it shows, with Word's name for it behind, because Word calls the letters of the Hindi
++// consonants "hindiVowels" and the vowels "hindiConsonants".
++namespace i18nutil::WordNumbering
++{
++constexpr sal_Int16 FIRST = 200;
++
++/// 1, 2, ..., 9, A, B, C, D, E, F, 10 (hex)
++constexpr sal_Int16 NUMBER_HEX = 200;
++/// - 1 -, - 2 -, - 3 - (numberInDash)
++constexpr sal_Int16 NUMBER_IN_DASH = 201;
++/// U+2488 and on: a number with a full stop in one sign, to 20 (decimalEnclosedFullstop)
++constexpr sal_Int16 FULLSTOP_NUMBER = 202;
++/// U+2474 and on: a number in brackets in one sign, to 20 (decimalEnclosedParen)
++constexpr sal_Int16 PAREN_NUMBER = 203;
++/// U+0915 KA, KHA, GA and on, 37 letters (hindiVowels)
++constexpr sal_Int16 CHARS_DEVANAGARI_CONSONANTS = 204;
++/// U+0905 A, AA, I and on, 18 letters (hindiConsonants)
++constexpr sal_Int16 CHARS_DEVANAGARI_VOWELS = 205;
++/// The words of Hindi for one, two, three (hindiCounting)
++constexpr sal_Int16 TEXT_CARDINAL_HI = 206;
++/// The digits of Thai (thaiNumbers)
++constexpr sal_Int16 NUMBER_THAI = 207;
++/// The words of Thai for one, two, three (thaiCounting)
++constexpr sal_Int16 TEXT_CARDINAL_TH = 208;
++/// The words of Thai for one baht, two baht (bahtText)
++constexpr sal_Int16 TEXT_BAHT = 209;
++/// The words of Vietnamese for one, two, three (vietnameseCounting)
++constexpr sal_Int16 TEXT_CARDINAL_VI = 210;
++/// One and 00/100, Two and 00/100 (dollarText)
++constexpr sal_Int16 TEXT_DOLLAR = 211;
++/// The ten signs of Japan for the digits, with U+3007 for nought: 10 is two signs (japaneseDigitalTenThousand)
++constexpr sal_Int16 NUMBER_DIGITS_JA = 212;
++/// The same with U+25CB for nought (taiwaneseDigital)
++constexpr sal_Int16 NUMBER_DIGITS_ZH_TW = 213;
++/// The sixty pairs of a heavenly stem and an earthly branch (ideographZodiacTraditional)
++constexpr sal_Int16 TIAN_GAN_DI_ZI_ZH = 214;
++
++constexpr sal_Int16 LAST = 214;
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+--- a/sw/source/core/doc/number.cxx
++++ b/sw/source/core/doc/number.cxx
+@@ -24,6 +24,7 @@
+ #include <vcl/font.hxx>
+ #include <editeng/brushitem.hxx>
+ #include <editeng/numitem.hxx>
++#include <i18nutil/wordnumbering.hxx>
+ #include <svl/grabbagitem.hxx>
+ #include <fmtornt.hxx>
+ #include <doc.hxx>
+@@ -845,6 +846,23 @@ void StripNonDelimiter(OUString& rText)
+ }
+ }
+ 
++/// Quillnest (G-635): the kinds of numbers that are made of digits have a sign of their own for nought, where a list
++/// begins at 0. All other kinds show "0" there, as before.
++static bool lcl_HasOwnNought(SvxNumType eType)
++{
++    switch (static_cast<sal_Int16>(eType))
++    {
++        case i18nutil::WordNumbering::NUMBER_IN_DASH:
++        case i18nutil::WordNumbering::NUMBER_THAI:
++        case i18nutil::WordNumbering::NUMBER_DIGITS_JA:
++        case i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW:
++        case css::style::NumberingType::NUMBER_INDIC_DEVANAGARI:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ OUString SwNumRule::MakeNumString( const SwNumberTree::tNumberVector & rNumVector,
+                                  const bool bInclStrings,
+                                  const unsigned int _nRestrictToThisLevel,
+@@ -956,6 +974,8 @@ OUString SwNumRule::MakeNumString( const SwNumberTree::tNumberVector & rNumVecto
+             OUString sReplacement;
+             if (rNumVector[nReplaceLevel])
+                 sReplacement = rNFormat.GetNumStr(rNumVector[nReplaceLevel], aLocale, rMyNFormat.GetIsLegal());
++            else if (lcl_HasOwnNought(rNFormat.GetNumberingType()))
++                sReplacement = rNFormat.GetNumStr(0, aLocale, rMyNFormat.GetIsLegal());
+             else
+                 sReplacement = "0";        // all 0 level are a 0
+ 
+@@ -1015,6 +1035,8 @@ OUString SwNumRule::MakeNumString( const SwNumberTree::tNumberVector & rNumVecto
+ 
+             if (rNumVector[i])
+                 aStr.append(rNFormat.GetNumStr(rNumVector[i], aLocale, rMyNFormat.GetIsLegal()));
++            else if (lcl_HasOwnNought(rNFormat.GetNumberingType()))
++                aStr.append(rNFormat.GetNumStr(0, aLocale, rMyNFormat.GetIsLegal()));
+             else
+                 aStr.append("0");        // all 0 level are a 0
+             if (i != nLevel && !aStr.isEmpty())
+--- a/sw/source/filter/ww8/docxattributeoutput.cxx
++++ b/sw/source/filter/ww8/docxattributeoutput.cxx
+@@ -155,6 +155,7 @@
+ #include <vcl/embeddedfontsmanager.hxx>
+ #include <vcl/vectorgraphicdata.hxx>
+ #include <i18npool/breakiterator.hxx>
++#include <i18nutil/wordnumbering.hxx>
+ 
+ #include <com/sun/star/i18n/ScriptType.hpp>
+ #include <com/sun/star/chart2/XChartDocument.hpp>
+@@ -7768,6 +7769,23 @@ static OString lcl_ConvertNumberingType(sal_Int16 nNumberingType, const SfxItemS
+         case style::NumberingType::CHARS_THAI: aType="thaiLetters"_ostr; break;
+         case style::NumberingType::CHARS_PERSIAN:
+         case style::NumberingType::CHARS_NEPALI: aType="hindiVowels"_ostr; break;
++        // Quillnest: the kinds that only Word has, each under the name it came with.
++        case i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS: aType = "hindiVowels"_ostr; break;
++        case i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS: aType = "hindiConsonants"_ostr; break;
++        case style::NumberingType::NUMBER_INDIC_DEVANAGARI: aType = "hindiNumbers"_ostr; break;
++        case i18nutil::WordNumbering::TEXT_CARDINAL_HI: aType = "hindiCounting"_ostr; break;
++        case i18nutil::WordNumbering::NUMBER_THAI: aType = "thaiNumbers"_ostr; break;
++        case i18nutil::WordNumbering::TEXT_CARDINAL_TH: aType = "thaiCounting"_ostr; break;
++        case i18nutil::WordNumbering::TEXT_BAHT: aType = "bahtText"_ostr; break;
++        case i18nutil::WordNumbering::TEXT_DOLLAR: aType = "dollarText"_ostr; break;
++        case i18nutil::WordNumbering::TEXT_CARDINAL_VI: aType = "vietnameseCounting"_ostr; break;
++        case i18nutil::WordNumbering::NUMBER_IN_DASH: aType = "numberInDash"_ostr; break;
++        case i18nutil::WordNumbering::NUMBER_HEX: aType = "hex"_ostr; break;
++        case i18nutil::WordNumbering::FULLSTOP_NUMBER: aType = "decimalEnclosedFullstop"_ostr; break;
++        case i18nutil::WordNumbering::PAREN_NUMBER: aType = "decimalEnclosedParen"_ostr; break;
++        case i18nutil::WordNumbering::NUMBER_DIGITS_JA: aType = "japaneseDigitalTenThousand"_ostr; break;
++        case i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW: aType = "taiwaneseDigital"_ostr; break;
++        case i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH: aType = "ideographZodiacTraditional"_ostr; break;
+         case style::NumberingType::CHARS_CYRILLIC_UPPER_LETTER_RU:
+         case style::NumberingType::CHARS_CYRILLIC_UPPER_LETTER_N_RU: aType = "russianUpper"_ostr; break;
+         case style::NumberingType::CHARS_CYRILLIC_LOWER_LETTER_RU:
+--- a/sw/source/filter/ww8/rtfattributeoutput.cxx
++++ b/sw/source/filter/ww8/rtfattributeoutput.cxx
+@@ -93,6 +93,7 @@
+ #include <oox/drawingml/drawingmltypes.hxx>
+ #include <oox/mathml/imexport.hxx>
+ #include <com/sun/star/i18n/ScriptType.hpp>
++#include <i18nutil/wordnumbering.hxx>
+ #include <svl/grabbagitem.hxx>
+ #include <svl/itemiter.hxx>
+ #include <svl/whiter.hxx>
+@@ -2051,6 +2052,52 @@ void RtfAttributeOutput::NumberingLevel(sal_uInt8 nLevel, sal_uInt16 nStart,
+         case SVX_NUM_IROHA_HALFWIDTH_JA:
+             nVal = 13;
+             break;
++        // Quillnest: the kinds of numbers that only Word has
++        case i18nutil::WordNumbering::NUMBER_HEX:
++            nVal = 8;
++            break;
++        case i18nutil::WordNumbering::NUMBER_DIGITS_JA:
++            nVal = 17;
++            break;
++        case i18nutil::WordNumbering::FULLSTOP_NUMBER:
++            nVal = 26;
++            break;
++        case i18nutil::WordNumbering::PAREN_NUMBER:
++            nVal = 27;
++            break;
++        case i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH:
++            nVal = 32;
++            break;
++        case i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW:
++            nVal = 36;
++            break;
++        case i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS:
++            nVal = 49;
++            break;
++        case i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS:
++            nVal = 50;
++            break;
++        case i18nutil::WordNumbering::TEXT_CARDINAL_HI:
++            nVal = 52;
++            break;
++        case i18nutil::WordNumbering::NUMBER_THAI:
++            nVal = 54;
++            break;
++        case i18nutil::WordNumbering::TEXT_CARDINAL_TH:
++            nVal = 55;
++            break;
++        case i18nutil::WordNumbering::TEXT_CARDINAL_VI:
++            nVal = 56;
++            break;
++        case i18nutil::WordNumbering::NUMBER_IN_DASH:
++            nVal = 57;
++            break;
++        case style::NumberingType::NUMBER_INDIC_DEVANAGARI:
++            nVal = 51;
++            break;
++        case style::NumberingType::CHARS_THAI:
++            nVal = 53;
++            break;
+         case style::NumberingType::HANGUL_SYLLABLE_KO:
+             nVal = 24;
+             break; // ganada
+--- a/sw/source/filter/ww8/ww8atr.cxx
++++ b/sw/source/filter/ww8/ww8atr.cxx
+@@ -123,6 +123,7 @@
+ #include <breakit.hxx>
+ #include <com/sun/star/i18n/ScriptType.hpp>
+ #include <i18npool/breakiterator.hxx>
++#include <i18nutil/wordnumbering.hxx>
+ #include <unotools/localedatawrapper.hxx>
+ #include <svx/unobrushitemhelper.hxx>
+ #include <tgrditem.hxx>
+@@ -828,6 +829,21 @@ sal_uInt8 WW8Export::GetNumId( sal_uInt16 eNumType )
+     case style::NumberingType::CHARS_PERSIAN:
+     case style::NumberingType::CHARS_NEPALI: nRet = 49; break;
+     case style::NumberingType::CHARS_THAI: nRet = 53; break;
++    // Quillnest: the kinds of numbers that only Word has
++    case i18nutil::WordNumbering::NUMBER_HEX: nRet = 8; break;
++    case i18nutil::WordNumbering::NUMBER_DIGITS_JA: nRet = 17; break;
++    case i18nutil::WordNumbering::FULLSTOP_NUMBER: nRet = 26; break;
++    case i18nutil::WordNumbering::PAREN_NUMBER: nRet = 27; break;
++    case i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH: nRet = 32; break;
++    case i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW: nRet = 36; break;
++    case i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS: nRet = 49; break;
++    case i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS: nRet = 50; break;
++    case i18nutil::WordNumbering::TEXT_CARDINAL_HI: nRet = 52; break;
++    case i18nutil::WordNumbering::NUMBER_THAI: nRet = 54; break;
++    case i18nutil::WordNumbering::TEXT_CARDINAL_TH: nRet = 55; break;
++    case i18nutil::WordNumbering::TEXT_CARDINAL_VI: nRet = 56; break;
++    case i18nutil::WordNumbering::NUMBER_IN_DASH: nRet = 57; break;
++    case style::NumberingType::NUMBER_INDIC_DEVANAGARI: nRet = 51; break;
+     case style::NumberingType::CHARS_CYRILLIC_LOWER_LETTER_N_RU:
+     case style::NumberingType::CHARS_CYRILLIC_LOWER_LETTER_RU: nRet = 58; break;
+     case style::NumberingType::CHARS_CYRILLIC_UPPER_LETTER_N_RU:
+--- a/sw/source/filter/ww8/ww8par3.cxx
++++ b/sw/source/filter/ww8/ww8par3.cxx
+@@ -55,6 +55,7 @@
+ #include <IDocumentMarkAccess.hxx>
+ #include <docsh.hxx>
+ #include <numrule.hxx>
++#include <i18nutil/wordnumbering.hxx>
+ #include <paratr.hxx>
+ #include <charatr.hxx>
+ #include <charfmt.hxx>
+@@ -517,14 +518,18 @@ SvxNumType WW8ListManager::GetSvxNumTypeFromMSONFC(sal_uInt16 nNFC)
+         case 7: // ordinalText
+             nType = SVX_NUM_TEXT_ORDINAL;
+             break;
+-        //case 8: // hex
++        case 8: // hex
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::NUMBER_HEX);
++            break;
+ 
+         case 9:
+             // 0x09, msonfcChiManSty
+             nType = SVX_NUM_SYMBOL_CHICAGO;
+             break;
+         //case 15: // decimalHalfWidth
+-        //case 17: // japaneseDigitalTenThousand
++        case 17: // japaneseDigitalTenThousand
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::NUMBER_DIGITS_JA);
++            break;
+ 
+         case 18: // decimalEnclosedCircle
+         case 28: // decimalEnclosedCircleChinese
+@@ -550,12 +555,13 @@ SvxNumType WW8ListManager::GetSvxNumTypeFromMSONFC(sal_uInt16 nNFC)
+             nType = SVX_NUM_TIAN_GAN_ZH;
+             break;
+         case 31: // ideographZodiac
+-        case 32: // ideographZodiacTraditional
+             nType = SVX_NUM_DI_ZI_ZH;
+             break;
++        case 32: // ideographZodiacTraditional
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH);
++            break;
+         case 33: // taiwaneseCounting
+         case 35:
+-        case 36:
+         case 37:
+         case 11:
+         case 39:
+@@ -564,6 +570,9 @@ SvxNumType WW8ListManager::GetSvxNumTypeFromMSONFC(sal_uInt16 nNFC)
+         case 34:
+             nType = SVX_NUM_NUMBER_UPPER_ZH_TW;
+             break;
++        case 36: // taiwaneseDigital
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW);
++            break;
+         case 38:
+             nType = SVX_NUM_NUMBER_UPPER_ZH;
+             break;
+@@ -589,8 +598,12 @@ SvxNumType WW8ListManager::GetSvxNumTypeFromMSONFC(sal_uInt16 nNFC)
+         case 25:
+             nType = SVX_NUM_HANGUL_JAMO_KO;
+             break;
+-        //case 26: // decimalEnclosedFullstop
+-        //case 27: // decimalEnclosedParen
++        case 26: // decimalEnclosedFullstop
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::FULLSTOP_NUMBER);
++            break;
++        case 27: // decimalEnclosedParen
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::PAREN_NUMBER);
++            break;
+         //case 40: // decimal (Chinese)
+ 
+         case 41: // koreanDigital
+@@ -613,20 +626,34 @@ SvxNumType WW8ListManager::GetSvxNumTypeFromMSONFC(sal_uInt16 nNFC)
+         case 48: // arabicAbjad
+             nType = SVX_NUM_CHARS_ARABIC_ABJAD;
+             break;
+-        case 49: // hindiVowels
+-            nType = SVX_NUM_CHARS_NEPALI;
++        case 49: // hindiVowels: Word counts with ka, kha, ga
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS);
++            break;
++        case 50: // hindiConsonants: Word counts with a, aa, i
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS);
++            break;
++        case 51: // hindiNumbers
++            nType = static_cast<SvxNumType>(css::style::NumberingType::NUMBER_INDIC_DEVANAGARI);
++            break;
++        case 52: // hindiCounting
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::TEXT_CARDINAL_HI);
+             break;
+-        //case 50: // hindiConsonants
+-        //case 51: // hindiNumbers
+-        //case 52: // hindiCounting
+ 
+         case 53: // thaiLetters
+             nType = SVX_NUM_CHARS_THAI;
+             break;
+-        //case 54: // thaiNumbers
+-        //case 55: // thaiCounting
+-        //case 56: // vietnameseCounting
+-        //case 57: // numberInDash
++        case 54: // thaiNumbers
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::NUMBER_THAI);
++            break;
++        case 55: // thaiCounting
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::TEXT_CARDINAL_TH);
++            break;
++        case 56: // vietnameseCounting
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::TEXT_CARDINAL_VI);
++            break;
++        case 57: // numberInDash
++            nType = static_cast<SvxNumType>(i18nutil::WordNumbering::NUMBER_IN_DASH);
++            break;
+ 
+         case 58: // russianLower
+             nType = SVX_NUM_CHARS_CYRILLIC_LOWER_LETTER_RU;
+--- a/sw/source/writerfilter/dmapper/ConversionHelper.cxx
++++ b/sw/source/writerfilter/dmapper/ConversionHelper.cxx
+@@ -26,6 +26,7 @@
+ #include <com/sun/star/lang/Locale.hpp>
+ #include <com/sun/star/text/HoriOrientation.hpp>
+ #include <com/sun/star/style/NumberingType.hpp>
++#include <i18nutil/wordnumbering.hxx>
+ #include <editeng/borderline.hxx>
+ #include <ooxml/resourceids.hxx>
+ #include <rtl/ustrbuf.hxx>
+@@ -588,8 +589,55 @@ sal_Int16 ConvertNumberingType(const sal_Int32 nFmt, const sal_Int16 nDefault)
+         case NS_ooxml::LN_Value_ST_NumberFormat_arabicAbjad:
+             nRet = style::NumberingType::CHARS_ARABIC_ABJAD;
+             break;
++        // Quillnest: Word's "vowels" are the letters KA, KHA, GA, and it counts with four more of them than
++        // CHARS_NEPALI. The kinds below were all numbered 1, 2, 3 before.
+         case NS_ooxml::LN_Value_ST_NumberFormat_hindiVowels:
+-            nRet = style::NumberingType::CHARS_NEPALI;
++            nRet = i18nutil::WordNumbering::CHARS_DEVANAGARI_CONSONANTS;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_hindiConsonants:
++            nRet = i18nutil::WordNumbering::CHARS_DEVANAGARI_VOWELS;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_hindiNumbers:
++            nRet = style::NumberingType::NUMBER_INDIC_DEVANAGARI;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_hindiCounting:
++            nRet = i18nutil::WordNumbering::TEXT_CARDINAL_HI;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_thaiNumbers:
++            nRet = i18nutil::WordNumbering::NUMBER_THAI;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_thaiCounting:
++            nRet = i18nutil::WordNumbering::TEXT_CARDINAL_TH;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_bahtText:
++            nRet = i18nutil::WordNumbering::TEXT_BAHT;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_dollarText:
++            nRet = i18nutil::WordNumbering::TEXT_DOLLAR;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_vietnameseCounting:
++            nRet = i18nutil::WordNumbering::TEXT_CARDINAL_VI;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_numberInDash:
++            nRet = i18nutil::WordNumbering::NUMBER_IN_DASH;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_hex:
++            nRet = i18nutil::WordNumbering::NUMBER_HEX;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_decimalEnclosedFullstop:
++            nRet = i18nutil::WordNumbering::FULLSTOP_NUMBER;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_decimalEnclosedParen:
++            nRet = i18nutil::WordNumbering::PAREN_NUMBER;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_japaneseDigitalTenThousand:
++            nRet = i18nutil::WordNumbering::NUMBER_DIGITS_JA;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_taiwaneseDigital:
++            nRet = i18nutil::WordNumbering::NUMBER_DIGITS_ZH_TW;
++            break;
++        case NS_ooxml::LN_Value_ST_NumberFormat_ideographZodiacTraditional:
++            nRet = i18nutil::WordNumbering::TIAN_GAN_DI_ZI_ZH;
+             break;
+         case NS_ooxml::LN_Value_ST_NumberFormat_japaneseLegal:
+             nRet = style::NumberingType::NUMBER_TRADITIONAL_JA;
+@@ -627,21 +675,7 @@ sal_Int16 ConvertNumberingType(const sal_Int32 nFmt, const sal_Int16 nDefault)
+             break;
+         default: nRet = nDefault;
+     }
+-/*  TODO: Lots of additional values are available - some are supported in the I18 framework
+-    NS_ooxml::LN_Value_ST_NumberFormat_hex = 91685;
+-    NS_ooxml::LN_Value_ST_NumberFormat_decimalHalfWidth = 91692;
+-    NS_ooxml::LN_Value_ST_NumberFormat_japaneseDigitalTenThousand = 91694;
+-    NS_ooxml::LN_Value_ST_NumberFormat_decimalEnclosedFullstop = 91703;
+-    NS_ooxml::LN_Value_ST_NumberFormat_decimalEnclosedParen = 91704;
+-    NS_ooxml::LN_Value_ST_NumberFormat_ideographZodiacTraditional = 91709;
+-    NS_ooxml::LN_Value_ST_NumberFormat_taiwaneseDigital = 91713;
+-    NS_ooxml::LN_Value_ST_NumberFormat_vietnameseCounting = 91721;
+-    NS_ooxml::LN_Value_ST_NumberFormat_numberInDash = 91725;
+-    NS_ooxml::LN_Value_ST_NumberFormat_hindiConsonants = 91731;
+-    NS_ooxml::LN_Value_ST_NumberFormat_hindiNumbers = 91732;
+-    NS_ooxml::LN_Value_ST_NumberFormat_hindiCounting = 91733;
+-    NS_ooxml::LN_Value_ST_NumberFormat_thaiNumbers = 91735;
+-    NS_ooxml::LN_Value_ST_NumberFormat_thaiCounting = 91736;*/
++    // Quillnest: decimalHalfWidth is left, and has the signs of decimal.
+     return nRet;
+ }
+ 
+--- a/sw/source/writerfilter/ooxml/model.xml
++++ b/sw/source/writerfilter/ooxml/model.xml
+@@ -13054,6 +13054,9 @@
+           <value>thaiNumbers</value>
+           <!-- Thai Counting System -->
+           <value>thaiCounting</value>
++          <!-- Quillnest: Thai money in words, and English money in words -->
++          <value>bahtText</value>
++          <value>dollarText</value>
+           <value>custom</value>
+         </choice>
+       </define>
+@@ -18008,6 +18011,8 @@
+       <value tokenid="ooxml:Value_ST_NumberFormat_thaiLetters">thaiLetters</value>
+       <value tokenid="ooxml:Value_ST_NumberFormat_thaiNumbers">thaiNumbers</value>
+       <value tokenid="ooxml:Value_ST_NumberFormat_thaiCounting">thaiCounting</value>
++      <value tokenid="ooxml:Value_ST_NumberFormat_bahtText">bahtText</value>
++      <value tokenid="ooxml:Value_ST_NumberFormat_dollarText">dollarText</value>
+       <value tokenid="ooxml:Value_ST_NumberFormat_custom">custom</value>
+     </resource>
+     <resource name="ST_PageOrientation" resource="List">
+--- a/sw/source/writerfilter/rtftok/rtfdispatchvalue.cxx
++++ b/sw/source/writerfilter/rtftok/rtfdispatchvalue.cxx
+@@ -45,7 +45,7 @@ static int getNumberFormat(int nParam)
+             NS_ooxml::LN_Value_ST_NumberFormat_ordinal,
+             NS_ooxml::LN_Value_ST_NumberFormat_cardinalText,
+             NS_ooxml::LN_Value_ST_NumberFormat_ordinalText,
+-            NS_ooxml::LN_Value_ST_NumberFormat_none, // Undefined in RTF 1.8 spec.
++            NS_ooxml::LN_Value_ST_NumberFormat_hex, // Quillnest: 8 as in the old Word format
+             NS_ooxml::LN_Value_ST_NumberFormat_none, // Undefined in RTF 1.8 spec.
+             NS_ooxml::LN_Value_ST_NumberFormat_ideographDigital,
+             NS_ooxml::LN_Value_ST_NumberFormat_japaneseCounting,
+@@ -85,7 +85,19 @@ static int getNumberFormat(int nParam)
+             NS_ooxml::LN_Value_ST_NumberFormat_hebrew1,
+             NS_ooxml::LN_Value_ST_NumberFormat_arabicAlpha,
+             NS_ooxml::LN_Value_ST_NumberFormat_hebrew2,
+-            NS_ooxml::LN_Value_ST_NumberFormat_arabicAbjad };
++            NS_ooxml::LN_Value_ST_NumberFormat_arabicAbjad,
++            // Quillnest: 49 to 59 as in the old Word format
++            NS_ooxml::LN_Value_ST_NumberFormat_hindiVowels,
++            NS_ooxml::LN_Value_ST_NumberFormat_hindiConsonants,
++            NS_ooxml::LN_Value_ST_NumberFormat_hindiNumbers,
++            NS_ooxml::LN_Value_ST_NumberFormat_hindiCounting,
++            NS_ooxml::LN_Value_ST_NumberFormat_thaiLetters,
++            NS_ooxml::LN_Value_ST_NumberFormat_thaiNumbers,
++            NS_ooxml::LN_Value_ST_NumberFormat_thaiCounting,
++            NS_ooxml::LN_Value_ST_NumberFormat_vietnameseCounting,
++            NS_ooxml::LN_Value_ST_NumberFormat_numberInDash,
++            NS_ooxml::LN_Value_ST_NumberFormat_russianLower,
++            NS_ooxml::LN_Value_ST_NumberFormat_russianUpper };
+     const int nLen = SAL_N_ELEMENTS(aMap);
+     int nValue = 0;
+     if (nParam >= 0 && nParam < nLen)

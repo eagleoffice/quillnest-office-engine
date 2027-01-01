@@ -1,0 +1,100 @@
+A row is as high as its file says.
+
+LibreOffice rounds the height of every row of an Excel file down to a step of 0.75 points, one dot of a screen. Excel
+does not do that on paper: in AverageTaxRates.xlsx 38 rows of 24.95 points stand 201.5 dots of 600 dpi apart (Arial 10,
+103 dots for 12.75 points), not the 199.9 of 24.75 points, and in 56644.xlsx rows of 14.45 points that nobody set are
+116 or 117 dots high, not 115. A row of less than 0.75 points was rounded down to nothing and then got the height of an
+empty row: the six title rows of bug66675.xlsx were 463 dots high, Excel's are 365. For pages like Excel's the height of
+the file is now taken as it is.
+
+A workbook that names Excel for the Mac as its program is rounded down as before. Its heights are whole points, and
+Excel on Windows makes 26 dots of a screen of 20 points: 165 dots on paper in Verdana 10 (48962.xlsx), which the old
+rule gives and the exact height does not. The grid on the screen is not changed.
+
+34 workbooks of the test files have rows whose height is no whole number of dots of a screen.
+
+--- a/sc/source/filter/inc/unitconverter.hxx
++++ b/sc/source/filter/inc/unitconverter.hxx
+@@ -76,6 +76,9 @@
+     /** True when the file is opened only for its pages ("Pages=true" among the load options): columns, rows and cell
+         margins then get the sizes that Excel gives them on paper, which are not those on the screen. */
+     bool                isForPages() const { return mbForPages; }
++    /** True when a row keeps the height of its file on paper. Only in a workbook from a Mac the heights are still
++        rounded down to dots of a screen there, as LibreOffice does it for every file of Excel. */
++    bool                keepsRowHeights();
+     /** Width in digits of a column that has none in the file. */
+     double              getStandardColumn( sal_Int32 nChars ) const;
+     /** What a row height of the file is multiplied with on paper.
+@@ -117,6 +120,7 @@
+     double              mfScreenRow;        /// Height in points of a row in the default font on the screen, or 0.
+     double              mfKnownRowFactor;   /// Measured row factor of the default font, or 0.
+     double              mfScreenDigit;      /// Width of a digit of the default font on the screen in dots.
++    sal_Int8            mnKeepsRowHeights;  /// 1 or 0 for keepsRowHeights(), -1 while nobody asked.
+     sal_Int32           mnNullDate;         /// Nulldate of this workbook (number of days since 0000-01-01).
+ };
+ 
+--- a/sc/source/filter/oox/sheetdatacontext.cxx
++++ b/sc/source/filter/oox/sheetdatacontext.cxx
+@@ -29,6 +29,7 @@
+ #include <biffhelper.hxx>
+ #include <formulaparser.hxx>
+ #include <richstringcontext.hxx>
++#include <unitconverter.hxx>
+ #include <sal/log.hxx>
+ #include <o3tl/string_view.hxx>
+ 
+@@ -320,7 +321,11 @@
+     aModel.mbThickTop     = rAttribs.getBool( XML_thickTop, false );
+     aModel.mbThickBottom  = rAttribs.getBool( XML_thickBot, false );
+ 
+-    if (aModel.mfHeight > 0 && getFilter().isMSODocument())
++    // Quillnest: on paper Excel gives a row the height of its file, also one that is no whole number of dots of a screen:
++    // 38 rows of 24.95 points stand 201.5 dots of 600 dpi apart in Arial 10, not 199.9. A row of less than 0.75 points
++    // is that low, and was as high as an empty row after it had been rounded down to nothing. Only a workbook from a Mac,
++    // whose heights are whole points, is rounded down as before: 20 points are 26 dots of a screen there (48962.xlsx).
++    if (aModel.mfHeight > 0 && getFilter().isMSODocument() && !getUnitConverter().keepsRowHeights())
+     {
+         aModel.mfHeight -= fmod(aModel.mfHeight, 0.75);  //round down to 0.75pt
+     }
+--- a/sc/source/filter/oox/unitconverter.cxx
++++ b/sc/source/filter/oox/unitconverter.cxx
+@@ -24,6 +24,8 @@
+ #include <com/sun/star/awt/SimpleFontMetric.hpp>
+ #include <com/sun/star/awt/XFont.hpp>
+ #include <com/sun/star/beans/XPropertySet.hpp>
++#include <com/sun/star/document/XDocumentProperties.hpp>
++#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+ #include <com/sun/star/sheet/XSpreadsheetDocument.hpp>
+ #include <com/sun/star/util/Date.hpp>
+ #include <com/sun/star/util/DateTime.hpp>
+@@ -170,6 +172,7 @@
+     mfScreenRow( 0.0 ),
+     mfKnownRowFactor( 0.0 ),
+     mfScreenDigit( 7.0 ),
++    mnKeepsRowHeights( -1 ),
+     mnNullDate( lclGetDays( util::Date( 30, 12, 1899 ) ) )
+ {
+     // initialize constant and default coefficients
+@@ -315,6 +318,22 @@
+     return mfScreenRow;
+ }
+ 
++bool UnitConverter::keepsRowHeights()
++{
++    if( mnKeepsRowHeights < 0 )
++    {
++        OUString aProgram;
++        Reference< document::XDocumentPropertiesSupplier > xSupplier( getBaseFilter().getModel(), UNO_QUERY );
++        Reference< document::XDocumentProperties > xProperties;
++        if( xSupplier.is() )
++            xProperties = xSupplier->getDocumentProperties();
++        if( xProperties.is() )
++            aProgram = xProperties->getGenerator();
++        mnKeepsRowHeights = ( mbForPages && aProgram.indexOf( "Macintosh" ) < 0 ) ? 1 : 0;
++    }
++    return mnKeepsRowHeights == 1;
++}
++
+ bool UnitConverter::hasExcelRows( double fDefHeight, bool bCustom ) const
+ {
+     if( !mbForPages )

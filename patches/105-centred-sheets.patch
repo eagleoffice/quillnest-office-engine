@@ -1,0 +1,40 @@
+A centred sheet stands where Excel puts it.
+
+A sheet that is centred on its page, across or down: in Excel's own pages its middle lies three to four dots of 600 dpi
+left of and above the middle between the margins, whatever the scale of the sheet (3.5, 3.0, 3.1 and 4.0 dots in
+47737.xlsx, 62629_toMerge.xlsx, Tables.xlsx and AverageTaxRates.xlsx). For pages like Excel's the margins stand four dots
+further right and down (patch 12), which is where Excel starts the cells of a sheet that is not centred. A centred sheet
+was moved by that too and stood seven dots, 0.84 points, too far right and down. Ten workbooks of the test files have
+centred sheets, with 61 pages.
+
+--- a/sc/source/ui/view/printfun.cxx
++++ b/sc/source/ui/view/printfun.cxx
+@@ -2175,6 +2175,10 @@
+ 
+     tools::Long nLeftSpace = aPageRect.Left();     // Document-Twips
+     tools::Long nTopSpace  = aPageRect.Top();
++    // Quillnest: Excel puts the middle of a centred sheet three to four dots of 600 dpi left of and above the middle between
++    // the margins, at any scale. The margins of its pages stand four dots further right and down here (patch 12), which is
++    // right for a sheet that starts at them and put a centred one seven dots too far right and down.
++    const tools::Long nExcelCentre = rDoc.IsExcelPages() ? tools::Long( 7.0 * 1440.0 / 600.0 * 100.0 / nZoom + 0.5 ) : 0;
+     if ( bCenterHor || bLayoutRTL )
+     {
+         tools::Long nDataWidth = 0;
+@@ -2194,7 +2198,7 @@
+                            pShadowItem->CalcShadowSpace(SvxShadowItemSide::RIGHT);
+         if ( bCenterHor )
+         {
+-            nLeftSpace += ( aPageRect.GetWidth() - nDataWidth ) / 2;        // LTR or RTL
++            nLeftSpace += ( aPageRect.GetWidth() - nDataWidth ) / 2 - nExcelCentre;     // LTR or RTL
+             if (pBorderItem)
+                 nLeftSpace -= lcl_LineTotal(pBorderItem->GetLeft());
+         }
+@@ -2215,7 +2219,7 @@
+         if (pShadowItem && pShadowItem->GetLocation() != SvxShadowLocation::NONE)
+             nDataHeight += pShadowItem->CalcShadowSpace(SvxShadowItemSide::TOP) +
+                            pShadowItem->CalcShadowSpace(SvxShadowItemSide::BOTTOM);
+-        nTopSpace += ( aPageRect.GetHeight() - nDataHeight ) / 2;
++        nTopSpace += ( aPageRect.GetHeight() - nDataHeight ) / 2 - nExcelCentre;
+         if (pBorderItem)
+             nTopSpace -= lcl_LineTotal(pBorderItem->GetTop());
+     }
